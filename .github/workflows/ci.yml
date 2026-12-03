@@ -171,8 +171,8 @@ jobs:
   # `English-only (pull request)` have no branch filter, so a PR targeting some
   # other base would never produce the first two. This repo merges only into
   # `main`, so the difference is currently inert.
-  # `pr-inherit-issue-labels.yml` runs on `pull_request_target` and is not a PR
-  # check.
+  # `pr-inherit-issue-labels.yml` runs on `workflow_run` (its `pull_request`
+  # stage 1 only records the PR number) and is not a PR check.
   #
   # The two English-only jobs are deliberately NOT folded into ci.yml: they need
   # nothing but git and a type-stripping Node (seconds), while
