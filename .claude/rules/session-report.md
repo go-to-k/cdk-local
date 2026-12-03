@@ -54,7 +54,7 @@ initials collide. **The PR inherits them automatically** —
 `.github/workflows/pr-inherit-issue-labels.yml` copies every label of the issues
 a PR closes onto the PR (add-only, minus the release-management family), so
 never hand-add them to a PR. It reads the issue's labels when the PR is opened,
-reopened or its body edited — which is why the label belongs on the ISSUE at
+reopened, pushed to or its body edited — which is why the label belongs on the ISSUE at
 CLAIM time, before the lane's PR exists.
 
 ## Scales

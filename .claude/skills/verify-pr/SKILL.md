@@ -51,8 +51,9 @@ Run each check and report pass/fail.
    - **The row set is not fixed — never compare it against a remembered number,
      never read a rollup as a verdict on the whole set.** Rows arrive in WAVES (a
      `needs:` job has no row until its dependency completes); the set differs by
-     EVENT (`pr-inherit-issue-labels.yml` fires on `pull_request_target`
-     open/edit/reopen only); and a CONFLICTING PR gets no `pull_request` rows at
+     EVENT (`pr-inherit-issue-labels-record.yml` fires on `pull_request`
+     open/edit/reopen/synchronize, and its stage 2 is a `workflow_run` with no
+     PR row); and a CONFLICTING PR gets no `pull_request` rows at
      all, so a blocked PR looks like a short green. Derive what you EXPECT from
      `.github/workflows/` for the event(s) this head saw, and read "no checks
      yet" as "not queued yet".

@@ -21,14 +21,16 @@ name: Issue conventions
 #
 # ## `pull_request` vs `pull_request_target` — the security decision
 #
-# This uses `pull_request`, and the sibling `pr-inherit-issue-labels.yml` uses
-# `pull_request_target`. They differ because their OUTPUTS differ, not by
+# This uses `pull_request` alone, and the sibling `pr-inherit-issue-labels.yml`
+# chains `pull_request` into `workflow_run` (it began on `pull_request_target`,
+# which GitHub's default policy now refuses on public repositories, #1028).
+# They differ because their OUTPUTS differ, not by
 # accident:
 #
 #   - that workflow WRITES (it adds labels to the PR). A fork PR's
 #     `pull_request` token is read-only, so the write would silently no-op on
-#     exactly the PRs a maintainer did not open. It needs
-#     `pull_request_target`'s write token, and it is safe there only because it
+#     exactly the PRs a maintainer did not open. It needs a write token, which
+#     its `workflow_run` stage holds, and it is safe there only because it
 #     executes nothing from the head.
 #   - this job only has to say NO. A failing check run is its entire output, it
 #     needs no write permission at all, and a `pull_request` check appears on
