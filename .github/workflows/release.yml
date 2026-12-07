@@ -16,6 +16,13 @@ name: Release
 # to THIS workflow filename on npmjs.com — do not rename release.yml without
 # updating the trusted publisher config.
 #
+# The publish job runs in the `npm-publish` environment, whose deployment
+# branch policy allows `main` only, and the npm trusted publisher names that
+# environment. Without it the binding is the filename alone: anyone who can
+# push a branch could edit release.yml there to run on that branch and get an
+# OIDC token npm accepts — the push-a-probe-branch route that exfiltrated
+# HashiCorp's release keys in 2026-12.
+#
 # Known behavior: the release PR is created with GITHUB_TOKEN, and GitHub does
 # not trigger `pull_request` workflows for such PRs — so the release PR shows
 # NO CI checks. Its diff is only version/CHANGELOG/manifest; the maintainer
@@ -81,6 +88,7 @@ jobs:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
     runs-on: ubuntu-latest
+    environment: npm-publish
     permissions:
       contents: read
       id-token: write

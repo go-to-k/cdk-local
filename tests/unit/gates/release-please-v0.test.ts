@@ -172,6 +172,11 @@ describe('release-please v0 fence', () => {
     expect(publishJob, 'publish job must carry id-token: write').toMatch(
       /^      id-token: write$/m,
     );
+    // The main-only environment the npm trusted publisher names; without it
+    // a pushed branch could edit this file and publish.
+    expect(publishJob, 'publish job must run in npm-publish').toMatch(
+      /^    environment: npm-publish$/m,
+    );
 
     // The guard's load-bearing refusals. Each arm's body is bounded at its
     // own terminator (the first following `fi` line for the if-arms, `;;`
