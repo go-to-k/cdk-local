@@ -218,11 +218,16 @@ describe('release-please v0 fence', () => {
     // what ships. Also distinct from the header comment's prose mention of
     // npm publish earlier in the file. Indent-exact (8 spaces: a step's
     // `run:` key), consistent with the `if:` / id-token pins above.
-    const publishIndex = publishJob.search(/^        run: npm publish$/m);
+    // Staged, never a direct publish: the version waits for a maintainer's
+    // 2FA approval, the one step a stolen GitHub credential cannot take.
+    const publishIndex = publishJob.search(/^        run: npm stage publish$/m);
     expect(
       publishIndex,
-      'no step whose run is exactly `npm publish` (a flag change must update this pin)',
+      'no step whose run is exactly `npm stage publish` (a flag change must update this pin)',
     ).toBeGreaterThan(-1);
+    expect(publishJob, 'a direct `npm publish` bypasses the staged approval').not.toMatch(
+      /^\s+run: npm publish/m,
+    );
     const guardIndex = publishJob.indexOf('"$MAJOR" != "0"');
     expect(guardIndex, 'v0 guard must run before npm publish').toBeLessThan(publishIndex);
   });
