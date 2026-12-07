@@ -6,11 +6,11 @@ to know to land a change.
 ## Dev environment
 
 cdk-local uses [mise](https://mise.jdx.dev) to pin the dev toolchain
-(Node 24.x, [pnpm](https://pnpm.io), [vite-plus](https://github.com/sapphi-red/vite-plus),
+(Node 26.x, [pnpm](https://pnpm.io), [vite-plus](https://github.com/sapphi-red/vite-plus),
 [markgate](https://github.com/go-to-k/markgate)). At the repo root:
 
 ```bash
-mise install     # installs Node 24.x, pnpm, vp, markgate
+mise install     # installs Node 26.x, pnpm, vp, markgate
 mise trust       # one-time, when you check out a fresh clone
 pnpm install     # workspace deps
 ```
@@ -22,7 +22,8 @@ rejects a newer config outright rather than degrading gracefully.
 The shipped runtime targets **Node.js 22.12 or later** (`package.json`
 `engines`, the `vp pack` target and the CI matrix move together —
 `tests/unit/gates/node-floor-sync.test.ts` pins them to one another); CI
-runs the Node 22.12 / 24 matrix (the first row is the exact floor).
+runs the Node 22.12 / 24 / 26 matrix (the first row is the exact floor,
+the last the dev / CI pin).
 
 ## Build, lint, test
 
@@ -139,7 +140,7 @@ docs: lead getting-started with the interactive picker form
 
 CI's `check-build-test` job runs the same four steps `vp run verify`
 chains; a second job then builds and smoke-runs `dist/cli.js` on Node
-22.12 (the exact floor) and 24. The CHANGELOG and
+22.12 (the exact floor), 24 and 26 (the dev / CI pin). The CHANGELOG and
 GitHub release are produced by release-please when the maintainer
 merges the standing `chore(release)` PR — an ordinary merge to `main`
 only updates that PR and publishes nothing by itself.
