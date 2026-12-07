@@ -9,6 +9,14 @@ const __dirname = dirname(__filename);
 const pkg = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as {
   version: string;
 };
+// The test pool loads a native addon, so it is imported only when vitest runs
+// this config (`VITEST` is set before the config loads). `vp build` and the
+// npm release job never load it.
+const testPool = process.env.VITEST
+  ? (await import('vitest-pool-fastforks')).fastForks({
+      fallback: process.env.GITHUB_ACTIONS ? 'error' : 'forks',
+    })
+  : undefined;
 const sourceOnlyIgnorePatterns = ['**/*', '!src', '!src/**'];
 
 const getVpCommand = (): string => {
@@ -87,7 +95,17 @@ export default defineConfig({
     // why the CI dump step had been reporting "No Node diagnostic report
     // written" for every occurrence and the crash looked native when it was
     // an ordinary non-zero exit.
-    pool: 'forks',
+    //
+    // `vitest-pool-fastforks` isolates each test file as `forks` does, but in
+    // a fresh Node.js environment inside a REUSED child process instead of a
+    // new process, so per-file startup is cheaper. It passes `execArgv` to
+    // every child process, so the report flags above still arm (checked when
+    // the pool was adopted: a test file under it sees them in `process.execArgv`).
+    // It needs Node ^26.11 (`.node-version`); on an older Node it warns and
+    // runs `forks`, so a contributor on Node 24 still gets a correct, slower
+    // run. GitHub Actions refuses instead: a silent fallback there would lose
+    // the speed-up with every check still green.
+    pool: testPool,
     execArgv: ['--report-on-fatalerror', '--report-uncaught-exception'],
     coverage: {
       provider: 'v8',
