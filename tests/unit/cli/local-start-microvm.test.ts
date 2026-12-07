@@ -347,7 +347,14 @@ describe('cdkl start-microvm', () => {
   });
 
   it('--port gives MicroVM i the port base+i', async () => {
-    const base = 47613;
+    // The front doors bind these ports for real, so they sit BELOW every OS's
+    // ephemeral range (Linux 32768-60999, macOS / Windows 49152-65535): an
+    // OS-assigned port (any `listen(0)` or outbound connection in a parallel
+    // test worker) can never land on them. The old base 47613 sat inside
+    // Linux's range, and a worker holding 47614 made the second front door
+    // fail with EADDRINUSE, so only one URL was printed. No other unit test
+    // binds 18450-18451.
+    const base = 18450;
     await boot(['Img', '--count', '2', '--port', String(base)]);
     expect(urls()).toEqual([`http://127.0.0.1:${base}`, `http://127.0.0.1:${base + 1}`]);
     fireSignal('SIGTERM');

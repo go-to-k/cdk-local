@@ -220,7 +220,8 @@ gh pr list --state open --search "chore(release) in:title"   # is one standing?
   context)` so `cdk.json` / `cdk.context.json` / `~/.cdk.json` remain
   the base layer and overrides only win for keys they touch.
 
-- **Node version**: `.node-version` pins to 24.x for dev / CI. `vp pack`
+- **Node version**: `.node-version` pins to 26.x for dev / CI (the
+  unit suite's `vitest-pool-fastforks` pool needs Node ^26.11). `vp pack`
   targets `node22` for the shipped runtime — `package.json` engines
   declares `>=22.12.0` (22.12 is the first 22.x with unflagged
   `require(esm)` and the floor `commander@15` — the next major of the
@@ -629,4 +630,4 @@ decide.
   README's "Programmatic use" pointer.
 - `vite.config.ts` — vp tasks, lint / fmt / pack / test config.
 - `.github/workflows/ci.yml` — CI (`vp run check` + `test` +
-  `test:hooks` + `build`, then a Node 22.12/24 matrix smoke).
+  `test:hooks` + `build`, then a Node 22.12/24/26 matrix smoke).
