@@ -8,6 +8,11 @@ on:
 jobs:
   check-build-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pool: [forks, fastforks]
+        attempt: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -19,7 +24,15 @@ jobs:
 
       - run: vp install --frozen-lockfile
       - run: vp run check
-      - run: vp run test
+      - name: unit tests (${{ matrix.pool }})
+        run: |
+          NODE26=$(vp env exec --node 26.14.0 node -p process.execPath)
+          if [ "${{ matrix.pool }}" = fastforks ]; then export FASTFORKS=1; fi
+          START=$(date +%s)
+          "$NODE26" node_modules/vite-plus/bin/vp test run
+          RC=$?
+          echo "::notice::pool=${{ matrix.pool }} duration=$(( $(date +%s) - START ))s rc=$RC"
+          exit $RC
       - run: vp run test:hooks
       - run: vp run build
 

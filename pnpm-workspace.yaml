@@ -1,0 +1,2 @@
+minimumReleaseAgeExclude:
+  - 'vitest-pool-fastforks@0.1.6'

@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin, type ViteBuilder } from 'vite-plus';
+import { fastForks } from 'vitest-pool-fastforks';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -87,7 +88,7 @@ export default defineConfig({
     // why the CI dump step had been reporting "No Node diagnostic report
     // written" for every occurrence and the crash looked native when it was
     // an ordinary non-zero exit.
-    pool: 'forks',
+    pool: process.env.FASTFORKS ? fastForks({ fallback: 'error' }) : 'forks',
     execArgv: ['--report-on-fatalerror', '--report-uncaught-exception'],
     coverage: {
       provider: 'v8',
