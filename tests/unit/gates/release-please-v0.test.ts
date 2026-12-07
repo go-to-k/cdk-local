@@ -177,6 +177,18 @@ describe('release-please v0 fence', () => {
     expect(publishJob, 'publish job must run in npm-publish').toMatch(
       /^    environment: npm-publish$/m,
     );
+    // Build release-please's computed commit, not whatever the tag points at
+    // (a tag pushed ahead of the release would be adopted), and refuse a tag
+    // that disagrees with it.
+    expect(workflow, 'release-please job must expose its sha').toMatch(
+      /^      sha: \$\{\{ steps\.release\.outputs\.sha \}\}$/m,
+    );
+    expect(publishJob, 'publish must check out the release sha').toMatch(
+      /^          ref: \$\{\{ needs\.release-please\.outputs\.sha \}\}$/m,
+    );
+    expect(publishJob, 'tag-commit guard must refuse a mismatch').toMatch(
+      /if \[ "\$tagged" != "\$SHA" \]; then\n +echo [^\n]*\n +exit 1\n +fi\n/,
+    );
 
     // The guard's load-bearing refusals. Each arm's body is bounded at its
     // own terminator (the first following `fi` line for the if-arms, `;;`
