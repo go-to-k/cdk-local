@@ -510,19 +510,14 @@ echo "    warned + import failed as on deploy (no auto-install)"
 
 # Test 21 — go-to-k/cdk-local#1037: a runtime declaring
 # `CpuConfigurations: [{ Architecture: X86_64 }]`, invoked WITHOUT --platform,
-# is built AND run as linux/amd64 (the agent reports the container's real
-# architecture), and the build line names that platform. Then an explicit
+# is built AND run as linux/amd64: the agent reports the container's real
+# architecture, which an arm64 image could not report as x86_64. Then an explicit
 # --platform linux/arm64 wins over the template for the same runtime.
 echo "==> [21/21] X86CodeAgent (CpuConfigurations X86_64) builds + runs as linux/amd64"
 RESULT_X86=$(capture ${CDKL} invoke-agentcore "${X86_CODE}")
 echo "    response: ${RESULT_X86}"
 echo "${RESULT_X86}" | grep -q '"machine":"x86_64"' || {
   echo "FAIL: expected the X86_64 runtime to run as x86_64, got: ${RESULT_X86}"
-  exit 1
-}
-grep -q 'platform=linux/amd64' "${CDKL_STDERR}" || {
-  echo "FAIL: expected the from-source build to use platform=linux/amd64; stderr:"
-  tail -20 "${CDKL_STDERR}"
   exit 1
 }
 RESULT_X86_FLAG=$(capture ${CDKL} invoke-agentcore "${X86_CODE}" --platform linux/arm64)

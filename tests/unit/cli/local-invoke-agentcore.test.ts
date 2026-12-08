@@ -1001,7 +1001,7 @@ describe('platformToArchitecture', () => {
     expect(platformToArchitecture('linux/arm64')).toBe('arm64');
   });
 
-  it('defaults any other value to arm64 (AgentCore-required arch)', () => {
+  it('defaults any other value to arm64 (the AWS default)', () => {
     expect(platformToArchitecture('something-else')).toBe('arm64');
   });
 });

@@ -26,7 +26,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  *
  * No AWS deploy required. The integ exercises the local-build path:
  * `cdkl invoke-agentcore` finds the asset via the cdk.out asset manifest,
- * `docker build`s it (linux/arm64, the AgentCore-required arch), runs it on
+ * `docker build`s it (linux/arm64: no CpuConfigurations, the AWS default), runs it on
  * 8080, waits for /ping, and POSTs to /invocations. The L2 construct
  * auto-creates the execution role; the default invoke path forwards the
  * developer's shell credentials, so that role is never assumed locally.
