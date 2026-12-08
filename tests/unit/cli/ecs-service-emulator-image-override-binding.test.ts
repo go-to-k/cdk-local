@@ -216,7 +216,7 @@ describe('reload-time --image-override rebuild (issue #262)', () => {
     expect(body).toMatch(/await\s+runImageOverrideBuilds\(\s*new\s+Map\(\[\[target,\s*entry\]\]\),/);
     // #1038 — rebuilt for the platform the re-synthesized task runs as.
     expect(body).toMatch(
-      /runImageOverrideBuilds\(\s*new\s+Map\(\[\[target,\s*entry\]\]\),\s*new\s+Map\(\[\[target,\s*reloadPlatformFor\(target,\s*stacks,\s*options\.platform\)\]\]\)/
+      /runImageOverrideBuilds\(\s*new\s+Map\(\[\[target,\s*entry\]\]\),\s*new\s+Map\(\[\s*\[\s*target,\s*await\s+reloadPlatformFor\(\{[\s\S]*?livePlatform:\s*livePlatformForTarget\(perTarget,\s*target,\s*options\.platform\)/
     );
     // It must precede the per-target classifier / skip / roll loop.
     const rebuildIdx = body.search(/await\s+runImageOverrideBuilds\(/);
@@ -431,6 +431,17 @@ describe('ecs-service-emulator --image-override key canonicalization (issue #659
     expect(helper).toMatch(/pinnedAliases,\s*perTarget\s*\)/);
     expect(helper).toMatch(/resolveImageOverrides\(\{\s*rawFlags,/);
     expect(helper).toMatch(/enforceImageOverrideOrphans\(rawFlags, overrides\)/);
+  });
+
+  it('a soft-reload roll whose platform changed becomes a rebuild (#1038)', () => {
+    const source = readFileSync(EMULATOR_SOURCE, 'utf-8');
+    expect(source).toMatch(
+      /verdict = promoteSoftReloadOnPlatformChange\(\s*verdict,\s*resolveEcsTaskPlatform\(newService\.task,\s*options\.platform\),\s*resolveEcsTaskPlatform\(controller\.service\.task,\s*options\.platform\)\s*\)/
+    );
+    // ...before the replica loop reads it.
+    expect(source.indexOf('verdict = promoteSoftReloadOnPlatformChange(')).toBeLessThan(
+      source.indexOf("if (verdict.kind === 'soft-reload') {\n      logger.info(")
+    );
   });
 
   it('builds each override for the platform its service task runs as (#1038)', () => {

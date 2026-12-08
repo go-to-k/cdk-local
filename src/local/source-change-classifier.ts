@@ -271,3 +271,22 @@ export function classifySourceChange(
     newAssetSourceDir: ctx.newAssetSourceDir,
   };
 }
+
+/**
+ * A `--watch` soft reload copies new source into the LIVE container (an AgentCore
+ * container, or an ECS replica), so it cannot change the container's architecture. When the re-synthesized runtime
+ * resolves a different platform than the live container runs, promote the
+ * verdict to a rebuild (go-to-k/cdk-local#1037, #1038). Any other verdict passes
+ * through unchanged.
+ */
+export function promoteSoftReloadOnPlatformChange(
+  verdict: ReloadVerdict,
+  freshPlatform: string | undefined,
+  livePlatform: string | undefined
+): ReloadVerdict {
+  if (verdict.kind !== 'soft-reload' || freshPlatform === livePlatform) return verdict;
+  return {
+    kind: 'rebuild',
+    reason: `the platform changed (${livePlatform ?? 'host'} -> ${freshPlatform ?? 'host'}); a soft reload cannot change the container architecture`,
+  };
+}

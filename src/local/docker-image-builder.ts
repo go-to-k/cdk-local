@@ -49,6 +49,13 @@ export interface BuildContainerImageOptions {
   assetOutdir?: string;
   /** The workload the image is built for (see `BuildDockerImageOptions.workload`). */
   workload?: AwsEmulatorWorkload;
+  /**
+   * The exact docker platform to build for, when the caller runs the
+   * container at a `--platform` override rather than at `architecture`
+   * (go-to-k/cdk-local#1038). Wins over `architecture` for both the build
+   * and the local tag, so the build and the run cannot diverge.
+   */
+  platform?: string;
 }
 
 /**
@@ -65,8 +72,10 @@ export async function buildContainerImage(
   cdkOutDir: string,
   options: BuildContainerImageOptions
 ): Promise<string> {
-  const tag = computeLocalTag(asset.source, options.architecture);
-  const platform = architectureToPlatform(options.architecture);
+  const platform = options.platform ?? architectureToPlatform(options.architecture);
+  // A platform that IS one of the two architectures keeps that architecture's
+  // tag; any other override is keyed by the platform string itself.
+  const tag = computeLocalTag(asset.source, platformTagKey(platform));
   const logger = getLogger().child('local-invoke-build');
 
   if (options.noBuild === true) {
@@ -128,6 +137,13 @@ export function architectureToPlatform(architecture: 'x86_64' | 'arm64'): string
   return architecture === 'arm64' ? 'linux/arm64' : 'linux/amd64';
 }
 
+/** The tag key of a build platform: the Lambda architecture name when it is one, else the platform. */
+function platformTagKey(platform: string): string {
+  if (platform === 'linux/amd64') return 'x86_64';
+  if (platform === 'linux/arm64') return 'arm64';
+  return platform;
+}
+
 /**
  * The `-<arch>` suffix a deterministic local image tag carries for the build
  * platform (#1038): `linux/arm64` -> `-arm64`, `linux/arm64/v8` ->
@@ -141,16 +157,6 @@ export function platformTagSuffix(platform: string | undefined): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
   return arch ? `-${arch}` : '';
-}
-
-/**
- * The inverse of {@link architectureToPlatform}, for a caller whose run
- * platform is a `--platform` override: the build must take the SAME
- * architecture the container runs as (#1038). `linux/arm64*` -> `arm64`,
- * anything else -> `x86_64`.
- */
-export function platformToArchitecture(platform: string): 'x86_64' | 'arm64' {
-  return platform.startsWith('linux/arm64') ? 'arm64' : 'x86_64';
 }
 
 /**
@@ -230,10 +236,7 @@ export function resetEmulationWarningsForTesting(): void {
  * / `cacheFrom` / etc. changes also bust the local cache as expected, plus
  * the build `architecture` when the caller passes it.
  */
-export function computeLocalTag(
-  source: DockerImageAssetSource,
-  architecture?: 'x86_64' | 'arm64'
-): string {
+export function computeLocalTag(source: DockerImageAssetSource, architecture?: string): string {
   const hash = createHash('sha256');
   // Field-tagged fingerprint: prepend each field's name so adding new fields
   // later doesn't shift the digest for old shapes.

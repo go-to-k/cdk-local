@@ -1151,20 +1151,7 @@ async function serveStartApi(
     // ran the local build or ECR pull before this point), so the
     // ContainerPool can `docker run` against it without any further
     // pull step.
-    // Keyed by image AND platform: each pull fetches the variant the pool's
-    // `docker run --platform` runs (#1038), so an arm64 and an x86_64 Lambda
-    // on the same runtime pull both variants.
-    const distinctImages = new Map<string, { image: string; platform: string }>();
-    for (const spec of specs.values()) {
-      if (spec.kind === 'zip') {
-        const image = resolveRuntimeImage(spec.lambda.runtime);
-        const platform = architectureToPlatform(spec.lambda.architecture);
-        distinctImages.set(`${image}\0${platform}`, { image, platform });
-      }
-    }
-    for (const { image, platform } of distinctImages.values()) {
-      await pullImage(image, options.pull === false, platform);
-    }
+    await prepullZipBaseImages(specs.values(), options.pull === false);
 
     return {
       routes: routesWithAuth,
@@ -2912,6 +2899,28 @@ export async function buildContainerSpec(args: {
     }),
   };
   return spec;
+}
+
+/**
+ * Pull every distinct ZIP base image the pool will run, once per image AND
+ * platform: each pull fetches the variant the pool's `docker run --platform`
+ * runs (#1038), so an arm64 and an x86_64 Lambda on the same runtime pull both
+ * variants. Exported for unit testing.
+ */
+export async function prepullZipBaseImages(
+  specs: Iterable<ContainerSpec>,
+  skipPull: boolean
+): Promise<void> {
+  const distinct = new Map<string, { image: string; platform: string }>();
+  for (const spec of specs) {
+    if (spec.kind !== 'zip') continue;
+    const image = resolveRuntimeImage(spec.lambda.runtime);
+    const platform = architectureToPlatform(spec.lambda.architecture);
+    distinct.set(`${image}\0${platform}`, { image, platform });
+  }
+  for (const { image, platform } of distinct.values()) {
+    await pullImage(image, skipPull, platform);
+  }
 }
 
 /**

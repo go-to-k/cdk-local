@@ -9,11 +9,7 @@ import {
   runDetached,
   streamLogs,
 } from './docker-runner.js';
-import {
-  architectureToPlatform,
-  buildContainerImage,
-  platformToArchitecture,
-} from './docker-image-builder.js';
+import { architectureToPlatform, buildContainerImage } from './docker-image-builder.js';
 import { pullEcrImage, parseEcrUri } from './ecr-puller.js';
 import { invokeRie, waitForRieReady } from './rie-client.js';
 import { resolveRieWrap } from './rie-mount.js';
@@ -210,9 +206,10 @@ async function resolveContainerImagePlan(
     const entry = manifest ? getDockerImageBySourceHash(manifest, lambda.imageUri) : undefined;
     if (entry) {
       imageRef = await buildContainerImage(entry.asset, cdkOutDir, {
-        // The architecture `docker run --platform` below uses, override
+        architecture: lambda.architecture,
+        // The exact platform `docker run --platform` below uses, override
         // included, so the build and the run cannot diverge (#1038).
-        architecture: platformToArchitecture(platform),
+        platform,
         // The containment bound for `source.directory` (go-to-k/cdk-local#745).
         assetOutdir: assetPathDirs(lambda.stack).assetOutdir,
         workload: { logicalId: lambda.logicalId, cdkPath: readCdkPathOrUndefined(lambda.resource) },

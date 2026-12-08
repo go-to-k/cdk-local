@@ -121,9 +121,14 @@ describe('resolveAndBuildImageOverrides peek binding (state-warning dedup)', () 
     // and handles its own resolution errors as DEBUG; it must NOT also emit the
     // user-facing state WARN, which the real boot path emits once. Lock that the
     // peek's buildEcsImageResolutionContext call passes the suppress flag.
-    const peekStart = SOURCE.indexOf('async function resolveAndBuildImageOverrides');
+    // The peek lives in `peekServiceForTarget` (#1038: shared with the reload
+    // platform lookup); the boot pass must route through it.
+    const bootStart = SOURCE.indexOf('async function resolveAndBuildImageOverrides');
+    expect(bootStart).toBeGreaterThan(-1);
+    expect(SOURCE.slice(bootStart, bootStart + 3000)).toContain('await peekServiceForTarget(');
+    const peekStart = SOURCE.indexOf('async function peekServiceForTarget');
     expect(peekStart).toBeGreaterThan(-1);
-    const peekBody = SOURCE.slice(peekStart, peekStart + 3000);
+    const peekBody = SOURCE.slice(peekStart, peekStart + 2000);
     expect(peekBody).toContain('buildEcsImageResolutionContext');
     expect(peekBody).toContain('suppressStateWarning: true');
   });

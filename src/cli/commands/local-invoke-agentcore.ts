@@ -49,9 +49,13 @@ import { createFileWatcher, type FileWatcher } from '../../local/file-watcher.js
 import { createReloadQueue, stopWatchReloads, type ReloadQueue } from '../../local/reload-queue.js';
 import {
   classifySourceChange,
+  promoteSoftReloadOnPlatformChange,
   type ReloadAssetContext,
   type ReloadVerdict,
 } from '../../local/source-change-classifier.js';
+
+// Kept reachable from this module (start-agentcore and tests import it here).
+export { promoteSoftReloadOnPlatformChange };
 import { createWatchPredicates } from './local-start-api.js';
 import {
   createLocalStateProvider,
@@ -2038,25 +2042,6 @@ export function resolveAgentCorePlatform(
   if (arch === 'X86_64') return { platform: 'linux/amd64', source: 'template' };
   if (arch === 'ARM64') return { platform: 'linux/arm64', source: 'template' };
   return { platform: 'linux/arm64', source: 'unresolved' };
-}
-
-/**
- * A `--watch` soft reload copies new source into the LIVE container, so it
- * cannot change the container's architecture. When the re-synthesized runtime
- * resolves a different platform than the live container runs, promote the
- * verdict to a rebuild (go-to-k/cdk-local#1037). Any other verdict passes
- * through unchanged.
- */
-export function promoteSoftReloadOnPlatformChange(
-  verdict: ReloadVerdict,
-  freshPlatform: string,
-  livePlatform: string
-): ReloadVerdict {
-  if (verdict.kind !== 'soft-reload' || freshPlatform === livePlatform) return verdict;
-  return {
-    kind: 'rebuild',
-    reason: `the platform changed (${livePlatform} -> ${freshPlatform}); a soft reload cannot change the container architecture`,
-  };
 }
 
 /**

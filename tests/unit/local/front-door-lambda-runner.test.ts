@@ -392,7 +392,7 @@ describe('createFrontDoorLambdaRunner — container-image Lambda under the mount
       platformOverride: 'linux/amd64',
     });
     await runner.start();
-    expect(buildContainerImageMock.mock.calls[0]![2]).toMatchObject({ architecture: 'x86_64' });
+    expect(buildContainerImageMock.mock.calls[0]![2]).toMatchObject({ platform: 'linux/amd64' });
     expect(runDetachedMock.mock.calls[0]![0].platform).toBe('linux/amd64');
   });
 
