@@ -519,6 +519,30 @@ describe('runImageOverrideBuilds argv shape (issue #238, T1)', () => {
     expect(opts.env?.BUILDX_NO_DEFAULT_ATTESTATIONS).toBe('1');
   });
 
+  it('builds for the platform the target runs as and keys the tag by it (#1038)', async () => {
+    const dockerfile = makeTmpDockerfile('Dockerfile.platform');
+    const entry = {
+      dockerfile,
+      contextDir: path.dirname(dockerfile),
+      buildArgs: new Map<string, string>(),
+      buildSecrets: new Map<string, string>(),
+    };
+    const overrides = new Map([['AppService', entry]]);
+    const arm = await runImageOverrideBuilds(overrides, new Map([['AppService', 'linux/arm64']]));
+    const amd = await runImageOverrideBuilds(overrides, new Map([['AppService', 'linux/amd64']]));
+    const host = await runImageOverrideBuilds(overrides);
+    const argvs = runDockerStreamingMock.mock.calls.map((c) => c[0] as string[]);
+    const platformOf = (a: string[]): string | undefined => {
+      const i = a.indexOf('--platform');
+      return i >= 0 ? a[i + 1] : undefined;
+    };
+    expect(argvs.map(platformOf)).toEqual(['linux/arm64', 'linux/amd64', undefined]);
+    const tags = [arm, amd, host].map((m) => m.get('AppService'));
+    expect(new Set(tags).size).toBe(3);
+    // A host-arch build keeps the tag it had before the platform was keyed in.
+    expect(host.get('AppService')).toBe(buildImageOverrideTag('AppService', entry));
+  });
+
   it('passes a per-target progressLabel through to runDockerStreaming so the multi-minute build animates', async () => {
     const dockerfile = makeTmpDockerfile('Dockerfile.progress');
     const overrides = new Map([

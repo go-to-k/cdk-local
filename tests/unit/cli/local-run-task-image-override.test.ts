@@ -100,6 +100,29 @@ describe('resolveRunTaskImageOverride (issue #388)', () => {
     );
   });
 
+  it('builds the override for the platform the task runs as (#1038)', async () => {
+    hoisted.parseImageOverrideFlags.mockReturnValue(
+      rawFlags({ explicit: new Map([['MyStack/MyTaskDef', './Dockerfile']]) })
+    );
+    hoisted.resolveImageOverrides.mockResolvedValue(new Map([['MyStack/MyTaskDef', {}]]));
+    const arm = {
+      ...task([container('app', 'ecr', true)]),
+      runtimePlatform: { cpuArchitecture: 'ARM64', operatingSystemFamily: 'LINUX' },
+    } as unknown as ResolvedEcsTask;
+    const platformArg = async (platform?: string): Promise<unknown> => {
+      hoisted.runImageOverrideBuilds.mockClear();
+      await resolveRunTaskImageOverride({
+        task: arm,
+        target: 'MyStack/MyTaskDef',
+        options: { imageOverride: ['./Dockerfile'], ...(platform && { platform }) },
+      });
+      const byTarget = hoisted.runImageOverrideBuilds.mock.calls[0]![1] as Map<string, unknown>;
+      return byTarget.get('MyStack/MyTaskDef');
+    };
+    expect(await platformArg()).toBe('linux/arm64');
+    expect(await platformArg('linux/amd64')).toBe('linux/amd64');
+  });
+
   it('classifies a public-registry image as pinned (parity with the ecr pin)', async () => {
     hoisted.resolveImageOverrides.mockResolvedValue(new Map());
     const result = await resolveRunTaskImageOverride({

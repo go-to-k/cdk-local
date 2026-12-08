@@ -213,7 +213,11 @@ describe('reload-time --image-override rebuild (issue #262)', () => {
     // The re-build call must exist AND walk `imageOverrideMap`
     // entries (per-target so one failure doesn't abort siblings).
     expect(body).toMatch(/for\s*\(\s*const\s+\[target,\s*entry\]\s+of\s+imageOverrideMap\.entries/);
-    expect(body).toMatch(/await\s+runImageOverrideBuilds\(\s*new\s+Map\(\[\[target,\s*entry\]\]\)\s*\)/);
+    expect(body).toMatch(/await\s+runImageOverrideBuilds\(\s*new\s+Map\(\[\[target,\s*entry\]\]\),/);
+    // #1038 — rebuilt for the platform the re-synthesized task runs as.
+    expect(body).toMatch(
+      /runImageOverrideBuilds\(\s*new\s+Map\(\[\[target,\s*entry\]\]\),\s*new\s+Map\(\[\[target,\s*reloadPlatformFor\(target,\s*stacks,\s*options\.platform\)\]\]\)/
+    );
     // It must precede the per-target classifier / skip / roll loop.
     const rebuildIdx = body.search(/await\s+runImageOverrideBuilds\(/);
     const rollLoopIdx = body.indexOf('for (const pt of perTarget)');
@@ -427,6 +431,12 @@ describe('ecs-service-emulator --image-override key canonicalization (issue #659
     expect(helper).toMatch(/pinnedAliases,\s*perTarget\s*\)/);
     expect(helper).toMatch(/resolveImageOverrides\(\{\s*rawFlags,/);
     expect(helper).toMatch(/enforceImageOverrideOrphans\(rawFlags, overrides\)/);
+  });
+
+  it('builds each override for the platform its service task runs as (#1038)', () => {
+    expect(helper).toMatch(
+      /resolveEcsTaskPlatform\(service\.task,\s*options\.platform\)[\s\S]*?runImageOverrideBuilds\(overrides,\s*platformByTarget\)/
+    );
   });
 
   it('enforces --strict-overrides before the override builds (and so before any boot)', () => {

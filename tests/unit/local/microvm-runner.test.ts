@@ -22,6 +22,12 @@ describe('microvmImageTag', () => {
       'cdkl-microvm-abcdef0123456789'
     );
   });
+
+  it('carries the build platform so two architectures never share a tag (#1038)', () => {
+    const artifact = { contextDir: '/x', assetHash: 'ABCDEF0123456789FFFF' };
+    expect(microvmImageTag(artifact, 'linux/amd64')).toBe('cdkl-microvm-abcdef0123456789-amd64');
+    expect(microvmImageTag(artifact, 'linux/arm64')).toBe('cdkl-microvm-abcdef0123456789-arm64');
+  });
 });
 
 const config = (

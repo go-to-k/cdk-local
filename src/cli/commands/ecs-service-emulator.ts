@@ -87,6 +87,7 @@ import type { StackInfo } from '../../synthesis/assembly-reader.js';
 import {
   cleanupEcsRun,
   parseHostPortOverrides,
+  resolveEcsTaskPlatform,
   type RunEcsTaskOptions,
 } from '../../local/ecs-task-runner.js';
 import { candidateTargetStack } from '../stack-matcher.js';
@@ -1274,7 +1275,11 @@ export async function reloadAllServices(args: {
   for (const [target, entry] of imageOverrideMap.entries()) {
     if (reloadCancelled(signal, logger)) return;
     try {
-      const oneTagMap = await runImageOverrideBuilds(new Map([[target, entry]]));
+      // #1038 — rebuild for the platform the re-synthesized task runs as.
+      const oneTagMap = await runImageOverrideBuilds(
+        new Map([[target, entry]]),
+        new Map([[target, reloadPlatformFor(target, stacks, options.platform)]])
+      );
       const newTag = oneTagMap.get(target);
       if (newTag !== undefined) imageOverrideTags.set(target, newTag);
     } catch (err) {
@@ -3337,6 +3342,28 @@ export async function resolveSharedSidecarCredentials(options: {
 }
 
 /**
+ * #1038 — the platform a reloaded service target's task runs as, from the
+ * re-synthesized template (`--platform` > `RuntimePlatform`). A target that no
+ * longer resolves yields `undefined` (host architecture): its roll is refused
+ * below anyway ("no longer resolves to a service").
+ */
+function reloadPlatformFor(
+  target: string,
+  stacks: StackInfo[],
+  platformFlag: string | undefined
+): string | undefined {
+  if (platformFlag) return platformFlag;
+  try {
+    const service = resolveEcsServiceTarget(target, stacks, undefined, {
+      suppressLoadBalancerWarning: true,
+    });
+    return resolveEcsTaskPlatform(service.task, undefined);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Issue #238 — boot-time `--image-override` resolution + build pass.
  * Walks every booted service target's representative container image
  * to identify the pinned set (ECR / public-registry pin — the same
@@ -3498,7 +3525,16 @@ async function resolveAndBuildImageOverrides(args: {
   // from the freshly-built image. Without retention, the reload reuses
   // the stale boot-time tag and the user's source edit silently never
   // reaches the running container.
-  const tags = await runImageOverrideBuilds(overrides);
+  // #1038 — each override is built for the platform its service's task RUNS
+  // as (`--platform` > `RuntimePlatform`), the value the runner hands to
+  // `docker run`.
+  const platformByTarget = new Map(
+    resolvedForPeek.map(({ target, service }) => [
+      target,
+      resolveEcsTaskPlatform(service.task, options.platform),
+    ])
+  );
+  const tags = await runImageOverrideBuilds(overrides, platformByTarget);
   return { tags, overrides };
 }
 

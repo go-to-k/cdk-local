@@ -39,6 +39,8 @@ vi.mock('../../../src/utils/docker-cmd.js', async () => {
 
 import {
   architectureToPlatform,
+  platformTagSuffix,
+  platformToArchitecture,
   buildContainerImage,
   resetEmulationWarningsForTesting,
   warnIfEmulatedPlatform,
@@ -66,6 +68,19 @@ describe('architectureToPlatform', () => {
   });
   it('maps arm64 to linux/arm64', () => {
     expect(architectureToPlatform('arm64')).toBe('linux/arm64');
+  });
+});
+
+describe('platformToArchitecture / platformTagSuffix (#1038)', () => {
+  it('maps a run platform back to the build architecture', () => {
+    expect(platformToArchitecture('linux/amd64')).toBe('x86_64');
+    expect(platformToArchitecture('linux/arm64')).toBe('arm64');
+    expect(platformToArchitecture('linux/arm64/v8')).toBe('arm64');
+  });
+  it('renders a tag-safe suffix, empty for no platform', () => {
+    expect(platformTagSuffix('linux/arm64')).toBe('-arm64');
+    expect(platformTagSuffix('linux/arm64/v8')).toBe('-arm64-v8');
+    expect(platformTagSuffix(undefined)).toBe('');
   });
 });
 

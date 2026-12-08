@@ -129,6 +129,31 @@ export function architectureToPlatform(architecture: 'x86_64' | 'arm64'): string
 }
 
 /**
+ * The `-<arch>` suffix a deterministic local image tag carries for the build
+ * platform (#1038): `linux/arm64` -> `-arm64`, `linux/arm64/v8` ->
+ * `-arm64-v8`; `''` when no platform is set (a host-architecture build).
+ */
+export function platformTagSuffix(platform: string | undefined): string {
+  if (!platform) return '';
+  const arch = platform
+    .toLowerCase()
+    .replace(/^linux\//, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return arch ? `-${arch}` : '';
+}
+
+/**
+ * The inverse of {@link architectureToPlatform}, for a caller whose run
+ * platform is a `--platform` override: the build must take the SAME
+ * architecture the container runs as (#1038). `linux/arm64*` -> `arm64`,
+ * anything else -> `x86_64`.
+ */
+export function platformToArchitecture(platform: string): 'x86_64' | 'arm64' {
+  return platform.startsWith('linux/arm64') ? 'arm64' : 'x86_64';
+}
+
+/**
  * The Docker `--platform` value matching the host CPU arch.
  *
  * `process.arch` is `arm64` on Apple Silicon and `x64` on Intel/amd64

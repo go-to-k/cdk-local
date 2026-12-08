@@ -1151,14 +1151,19 @@ async function serveStartApi(
     // ran the local build or ECR pull before this point), so the
     // ContainerPool can `docker run` against it without any further
     // pull step.
-    const distinctImages = new Set<string>();
+    // Keyed by image AND platform: each pull fetches the variant the pool's
+    // `docker run --platform` runs (#1038), so an arm64 and an x86_64 Lambda
+    // on the same runtime pull both variants.
+    const distinctImages = new Map<string, { image: string; platform: string }>();
     for (const spec of specs.values()) {
       if (spec.kind === 'zip') {
-        distinctImages.add(resolveRuntimeImage(spec.lambda.runtime));
+        const image = resolveRuntimeImage(spec.lambda.runtime);
+        const platform = architectureToPlatform(spec.lambda.architecture);
+        distinctImages.set(`${image}\0${platform}`, { image, platform });
       }
     }
-    for (const image of distinctImages) {
-      await pullImage(image, options.pull === false);
+    for (const { image, platform } of distinctImages.values()) {
+      await pullImage(image, options.pull === false, platform);
     }
 
     return {
@@ -2950,6 +2955,8 @@ export async function resolveContainerImageForStartApi(
   logger.info(`No matching cdk.out asset for ${lambda.imageUri}; falling back to ECR pull...`);
   const imageRef = await pullEcrImage(lambda.imageUri, {
     skipPull,
+    // The variant the pool's `docker run --platform` runs (#1038).
+    platform: architectureToPlatform(lambda.architecture),
     workload: { logicalId: lambda.logicalId, cdkPath: readCdkPathOrUndefined(lambda.resource) },
     ...(profile !== undefined && { profile }),
     ...(options?.ecrRoleArn !== undefined && { ecrRoleArn: options.ecrRoleArn }),

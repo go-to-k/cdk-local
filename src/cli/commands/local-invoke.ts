@@ -800,6 +800,8 @@ export async function resolveContainerImagePlan(
     );
     imageRef = await pullEcrImage(lambda.imageUri, {
       skipPull: options.pull === false,
+      // The variant `docker run --platform` runs (#1038).
+      platform,
       ...(options.region !== undefined && { region: options.region }),
       ...(options.ecrRoleArn !== undefined && { ecrRoleArn: options.ecrRoleArn }),
       ...(options.profile !== undefined && { profile: options.profile }),

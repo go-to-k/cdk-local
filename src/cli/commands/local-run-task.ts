@@ -57,6 +57,7 @@ import {
   cleanupEcsRun,
   createEcsRunState,
   parseHostPortOverrides,
+  resolveEcsTaskPlatform,
   runEcsTask,
   type EcsRunState,
   type RunEcsTaskOptions,
@@ -1117,6 +1118,7 @@ export async function resolveRunTaskImageOverride(args: {
     | 'imageContext'
     | 'interactiveOverrides'
     | 'strictOverrides'
+    | 'platform'
   >;
   cwd?: string;
 }): Promise<RunTaskImageOverrideResult> {
@@ -1177,7 +1179,11 @@ export async function resolveRunTaskImageOverride(args: {
 
   if (overrides.size === 0) return { pinnedUncovered: pinned };
 
-  const tags = await runImageOverrideBuilds(overrides);
+  // #1038 — build for the platform the task runs as.
+  const tags = await runImageOverrideBuilds(
+    overrides,
+    new Map([[target, resolveEcsTaskPlatform(task, options.platform)]])
+  );
   const tag = tags.get(target);
   if (tag !== undefined && essential !== undefined) {
     return { imageOverrideByContainer: new Map([[essential.name, tag]]) };

@@ -50,6 +50,8 @@ describe('resolveContainerImageForStartApi — ECR-pull --profile forwarding', (
     await resolveContainerImageForStartApi(lambda, false, 'mates_dev');
     expect(pullMock).toHaveBeenCalledWith(lambda.imageUri, {
       skipPull: false,
+      // The variant `docker run --platform` runs (#1038).
+      platform: 'linux/amd64',
       profile: 'mates_dev',
       workload: { logicalId: 'ImgFn', cdkPath: 'S/ImgFn/Resource' },
     });
@@ -60,6 +62,8 @@ describe('resolveContainerImageForStartApi — ECR-pull --profile forwarding', (
     await resolveContainerImageForStartApi(lambda, true);
     expect(pullMock).toHaveBeenCalledWith(lambda.imageUri, {
       skipPull: true,
+      // The variant `docker run --platform` runs (#1038).
+      platform: 'linux/amd64',
       workload: { logicalId: 'ImgFn', cdkPath: 'S/ImgFn/Resource' },
     });
   });

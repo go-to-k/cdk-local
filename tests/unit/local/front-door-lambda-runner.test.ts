@@ -48,6 +48,23 @@ vi.mock('../../../src/local/ecr-puller.js', () => ({
 }));
 vi.mock('../../../src/local/rie-mount.js', () => ({ resolveRieWrap: rieWrapMock }));
 
+// #1038: the IMAGE plan's local-build branch (only reached when a test gives
+// the Lambda an asset manifest path).
+const buildContainerImageMock = vi.hoisted(() => vi.fn(async () => 'cdkl-invoke-built'));
+vi.mock('../../../src/local/docker-image-builder.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/local/docker-image-builder.js')>()),
+  buildContainerImage: buildContainerImageMock,
+}));
+vi.mock('../../../src/assets/asset-manifest-loader.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/assets/asset-manifest-loader.js')>()),
+  AssetManifestLoader: class {
+    async loadStackManifest(): Promise<unknown> {
+      return { dockerImages: {} };
+    }
+  },
+  getDockerImageBySourceHash: vi.fn(() => ({ hash: 'h', asset: { source: { directory: 'd' } } })),
+}));
+
 vi.mock('../../../src/local/runtime-image.js', () => ({
   resolveRuntimeImage: vi.fn(() => 'public.ecr.aws/lambda/nodejs:20'),
   resolveRuntimeCodeMountPath: vi.fn(() => '/var/task'),
@@ -350,6 +367,33 @@ describe('createFrontDoorLambdaRunner — container-image Lambda under the mount
     expect(runArgs.entryPoint).toEqual([RIE]);
     expect(runArgs.cmd).toEqual(['/custom', '-x', 'h']);
     expect(runArgs.workingDir).toBe('/w');
+  });
+
+  it('pulls and runs the --platform override, not the declared architecture (#1038)', async () => {
+    const { pullEcrImage } = await import('../../../src/local/ecr-puller.js');
+    vi.mocked(pullEcrImage).mockClear();
+    const runner = createFrontDoorLambdaRunner(imageLambda(), {
+      containerHost: '127.0.0.1',
+      platformOverride: 'linux/amd64',
+    });
+    await runner.start();
+    expect(vi.mocked(pullEcrImage).mock.calls[0]![1]).toMatchObject({ platform: 'linux/amd64' });
+    expect(runDetachedMock.mock.calls[0]![0].platform).toBe('linux/amd64');
+  });
+
+  it('builds a local asset for the --platform override it runs as (#1038)', async () => {
+    buildContainerImageMock.mockClear();
+    const lambda = {
+      ...imageLambda(),
+      stack: { stackName: 'S', assetManifestPath: '/cdk.out/S.assets.json' },
+    } as unknown as ResolvedLambda;
+    const runner = createFrontDoorLambdaRunner(lambda, {
+      containerHost: '127.0.0.1',
+      platformOverride: 'linux/amd64',
+    });
+    await runner.start();
+    expect(buildContainerImageMock.mock.calls[0]![2]).toMatchObject({ architecture: 'x86_64' });
+    expect(runDetachedMock.mock.calls[0]![0].platform).toBe('linux/amd64');
   });
 
   it('keeps the ImageConfig shape when no wrap resolves', async () => {
