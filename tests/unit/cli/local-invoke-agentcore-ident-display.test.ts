@@ -61,7 +61,7 @@ describe('invoke-agentcore renders runtime logical id and asset hash (#761)', ()
         runtime('ChatAgent', {
           codeArtifact: { runtime: 'PYTHON_3_13', entryPoint: ['a.py'], codeAssetHash: 'h123' },
         }),
-        imageOpts
+        imageOpts, 'linux/arm64'
       )
     );
     expect(msg).toContain('AgentCore Runtime ChatAgent code bundle (asset h123) was not found ');
@@ -73,16 +73,16 @@ describe('invoke-agentcore renders runtime logical id and asset hash (#761)', ()
         runtime("Chat' Agent\u001b[2K", {
           codeArtifact: { runtime: 'PYTHON_3_13', entryPoint: ['a.py'], codeAssetHash: "h' 1\nx" },
         }),
-        imageOpts
+        imageOpts, 'linux/arm64'
       )
     );
     expect(msg).toContain(`AgentCore Runtime "Chat' Agent [2K" code bundle (asset "h' 1 x") was not found `);
   });
 
   it('neither artifact: plain and forging', async () => {
-    const plain = await messageOf(resolveAgentCoreImage(runtime('ChatAgent'), imageOpts));
+    const plain = await messageOf(resolveAgentCoreImage(runtime('ChatAgent'), imageOpts, 'linux/arm64'));
     expect(plain).toBe('AgentCore Runtime ChatAgent has neither a container image nor a code artifact to run.');
-    const forged = await messageOf(resolveAgentCoreImage(runtime("A' b"), imageOpts));
+    const forged = await messageOf(resolveAgentCoreImage(runtime("A' b"), imageOpts, 'linux/arm64'));
     expect(forged).toBe(`AgentCore Runtime "A' b" has neither a container image nor a code artifact to run.`);
   });
 

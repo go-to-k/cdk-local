@@ -362,6 +362,20 @@ describe('buildContainerImage', () => {
       ).rejects.toThrow(/not in local registry.*--no-build is set/);
     });
 
+    it('never matches an image built for the other architecture (#1037)', async () => {
+      const source = { source: { directory: 'asset.arch' } };
+      const x86 = await buildContainerImage(source, '/cdk.out', {
+        architecture: 'x86_64',
+        noBuild: true,
+      });
+      const arm = await buildContainerImage(source, '/cdk.out', {
+        architecture: 'arm64',
+        noBuild: true,
+      });
+      expect(x86).not.toBe(arm);
+      expect(mockRunDocker.mock.calls.map((c) => (c[0] as string[])[2])).toEqual([x86, arm]);
+    });
+
     it('reuses the same tag noBuild produces as a no-noBuild build', async () => {
       const built = await buildContainerImage(
         { source: { directory: 'asset.match' } },

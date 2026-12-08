@@ -80,7 +80,10 @@ import {
   deriveOldAssetHash,
   loadAgentCoreAssetContext,
   parseTimeoutMs,
+  promoteSoftReloadOnPlatformChange,
+  resolveAgentCoreBootPlatform,
   resolveAgentCoreImage,
+  resolveAgentCorePlatform,
   resolveAgentCoreSigV4Context,
   resolveFromS3BucketIntrinsic,
   softReloadAgentContainer,
@@ -463,7 +466,18 @@ async function serveAgentCore(
   // Resolve a fromS3 bundle's intrinsic bucket before the image step.
   await resolveFromS3BucketIntrinsic(resolved, stateProvider, loadedState, imageContext, options);
 
-  const image = await resolveAgentCoreImage(resolved, options, loadedState, stateProvider);
+  // One platform for the image build AND `docker run` (#1037).
+  const platform = resolveAgentCoreBootPlatform(options, resolved);
+  // The platform of the LIVE container: a `--watch` soft reload keeps the
+  // container, so a changed platform forces a rebuild instead (#1037).
+  let livePlatform = platform;
+  const image = await resolveAgentCoreImage(
+    resolved,
+    options,
+    platform,
+    loadedState,
+    stateProvider
+  );
   const { env: dockerEnv, sensitiveEnvKeys } = await buildContainerEnv(
     resolved,
     options,
@@ -495,7 +509,7 @@ async function serveAgentCore(
         cmd: [],
         hostPort: bootPort,
         host: containerHost,
-        platform: options.platform,
+        platform,
         name: containerName,
         // MCP / A2A publish the host port to 8000 / 9000 (HTTP / AGUI -> 8080).
         ...(plan.containerPort !== undefined && { containerPort: plan.containerPort }),
@@ -684,6 +698,11 @@ async function serveAgentCore(
           });
           if (assetCtx?.newAssetHash !== undefined) nextAssetHash = assetCtx.newAssetHash;
           verdict = classifySourceChange(changedPaths, assetCtx);
+          verdict = promoteSoftReloadOnPlatformChange(
+            verdict,
+            resolveAgentCorePlatform(options.platform, freshResolved.resource).platform,
+            livePlatform
+          );
           logger.info(
             `Detected source change (${changedPaths.length} path(s)); verdict=${verdict.kind} (${verdict.reason}).`
           );
@@ -732,9 +751,12 @@ async function serveAgentCore(
               await removeContainer(containerId);
               containerId = undefined;
             }
+            // Re-resolved against the new synth: an edited Architecture is followed.
+            const newPlatform = resolveAgentCoreBootPlatform(options, freshResolved);
             const newImage = await resolveAgentCoreImage(
               freshResolved,
               options,
+              newPlatform,
               freshLoaded,
               stateProvider
             );
@@ -762,11 +784,12 @@ async function serveAgentCore(
               cmd: [],
               hostPort: newPort,
               host: containerHost,
-              platform: options.platform,
+              platform: newPlatform,
               name: newName,
               ...(plan.containerPort !== undefined && { containerPort: plan.containerPort }),
               ...(newSensitive.size > 0 && { sensitiveEnvKeys: newSensitive }),
             });
+            livePlatform = newPlatform;
             stopLogs = streamLogs(containerId);
             containerHostPort = newPort;
             await waitReady(newPort);
@@ -924,11 +947,10 @@ export function addStartAgentCoreSpecificOptions(cmd: Command): Command {
     .addOption(
       new Option(
         '--platform <platform>',
-        'docker --platform for the agent container (linux/amd64 or linux/arm64). ' +
-          'Defaults to linux/arm64 because the cloud AgentCore Runtime requires arm64.'
-      )
-        .choices(['linux/amd64', 'linux/arm64'])
-        .default('linux/arm64')
+        'docker --platform for the agent container (linux/amd64 or linux/arm64). Default: from the ' +
+          "runtime's CpuConfigurations Architecture (X86_64 -> linux/amd64; ARM64, absent or " +
+          'not a literal -> linux/arm64). Used for both the image build and docker run.'
+      ).choices(['linux/amd64', 'linux/arm64'])
     )
     .addOption(
       new Option(

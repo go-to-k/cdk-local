@@ -26,7 +26,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  *
  * No AWS deploy required. The integ exercises the local-build path:
  * `cdkl invoke-agentcore` finds the asset via the cdk.out asset manifest,
- * `docker build`s it (linux/arm64, the AgentCore-required arch), runs it on
+ * `docker build`s it (linux/arm64: no CpuConfigurations, the AWS default), runs it on
  * 8080, waits for /ping, and POSTs to /invocations. The L2 construct
  * auto-creates the execution role; the default invoke path forwards the
  * developer's shell credentials, so that role is never assumed locally.
@@ -106,6 +106,22 @@ export class LocalInvokeAgentCoreStack extends cdk.Stack {
       }),
       environmentVariables: { GREETING: 'hello-from-code' },
     });
+
+    // The same source bundle declared as an X86_64 runtime
+    // (`CpuConfigurations: [{ Architecture: X86_64 }]`, go-to-k/cdk-local#1037).
+    // With no `--platform`, cdkl builds AND runs it as linux/amd64; the agent
+    // reports `platform.machine()` so verify.sh asserts the real architecture.
+    const x86CodeAgent = new Runtime(this, 'X86CodeAgent', {
+      agentRuntimeArtifact: AgentRuntimeArtifact.fromCodeAsset({
+        path: path.join(__dirname, '../code-agent'),
+        runtime: AgentCoreRuntime.PYTHON_3_12,
+        entrypoint: ['app.py'],
+      }),
+      environmentVariables: { GREETING: 'hello-from-x86' },
+    });
+    (x86CodeAgent.node.defaultChild as cdk.CfnResource).addPropertyOverride('CpuConfigurations', [
+      { Architecture: 'X86_64' },
+    ]);
 
     // A CodeConfiguration bundle that DECLARES a third-party dependency
     // (requirements.txt: requests) but does NOT vendor it. The AgentCore

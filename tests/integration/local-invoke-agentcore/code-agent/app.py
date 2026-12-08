@@ -6,10 +6,12 @@
 # HTTP contract on 0.0.0.0:8080:
 #   GET  /ping        -> 200 {"status":"Healthy"}
 #   POST /invocations -> echoes the request body + the injected GREETING env var
+#                        + the container's architecture (platform.machine())
 # Uses only the Python stdlib. Startup logs go to stderr so the host's stdout
 # carries only the cdkl result line.
 import json
 import os
+import platform
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -46,7 +48,17 @@ class Handler(BaseHTTPRequestHandler):
             echoed = json.loads(body or "{}")
         except json.JSONDecodeError:
             echoed = body
-        self._json(200, {"echoed": echoed, "greeting": GREETING, "runtime": "python-code"})
+        # `machine` is the architecture the container actually runs as, so
+        # verify.sh can assert the platform cdkl derived from CpuConfigurations.
+        self._json(
+            200,
+            {
+                "echoed": echoed,
+                "greeting": GREETING,
+                "runtime": "python-code",
+                "machine": platform.machine(),
+            },
+        )
 
 
 if __name__ == "__main__":

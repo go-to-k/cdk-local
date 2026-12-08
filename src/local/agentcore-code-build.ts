@@ -52,7 +52,10 @@ export interface BuildAgentCoreCodeImageOptions {
   runtime: string;
   /** `CodeConfiguration.EntryPoint` argv. */
   entryPoint: string[];
-  /** Drives `--platform` (AgentCore requires arm64). */
+  /**
+   * Drives `docker build --platform` and is part of the local tag, so
+   * `--no-build` never reuses an image built for the other architecture.
+   */
   architecture: 'x86_64' | 'arm64';
   /** Skip the build and require the deterministic tag to already be cached. */
   noBuild?: boolean;
@@ -82,7 +85,8 @@ export async function buildAgentCoreCodeImage(
     options.sourceDir,
     options.runtime,
     options.entryPoint,
-    dockerfile
+    dockerfile,
+    options.architecture
   );
   const platform = options.architecture === 'x86_64' ? 'linux/amd64' : 'linux/arm64';
 
@@ -236,16 +240,22 @@ async function pythonManifestDeclaringDeps(
   return undefined;
 }
 
-/** Deterministic local tag, stable for identical source + runtime + entrypoint. */
+/**
+ * Deterministic local tag, stable for identical source + runtime + entrypoint
+ * + architecture. `architecture` is part of the fingerprint so an image built
+ * for one architecture is never reused (e.g. by `--no-build`) for the other
+ * (go-to-k/cdk-local#1037). It is optional only to keep the exported signature
+ * source-compatible; every in-package caller passes it.
+ */
 export function computeCodeImageTag(
   sourceDir: string,
   runtime: string,
   entryPoint: string[],
-  dockerfile: string
+  dockerfile: string,
+  architecture?: 'x86_64' | 'arm64'
 ): string {
-  const hash = createHash('sha256')
-    .update([sourceDir, runtime, entryPoint.join(' '), dockerfile].join('\0'))
-    .digest('hex')
-    .slice(0, 16);
+  const parts = [sourceDir, runtime, entryPoint.join(' '), dockerfile];
+  if (architecture !== undefined) parts.push(`architecture=${architecture}`);
+  const hash = createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 16);
   return `${getEmbedConfig().resourceNamePrefix}-agentcore-code-${hash}`;
 }

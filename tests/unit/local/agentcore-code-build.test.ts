@@ -181,6 +181,16 @@ describe('buildAgentCoreCodeImage', () => {
     expect(isImageInLocalCacheMock).toHaveBeenCalledWith(tag);
   });
 
+  it('with noBuild never matches an image cached for the other architecture (#1037)', async () => {
+    isImageInLocalCacheMock.mockResolvedValue(true);
+    const base = { sourceDir: '/s', runtime: 'PYTHON_3_12', entryPoint: ['app.py'], noBuild: true };
+    const arm = await buildAgentCoreCodeImage({ ...base, architecture: 'arm64' });
+    const x86 = await buildAgentCoreCodeImage({ ...base, architecture: 'x86_64' });
+    expect(arm).not.toBe(x86);
+    expect(isImageInLocalCacheMock).toHaveBeenNthCalledWith(1, arm);
+    expect(isImageInLocalCacheMock).toHaveBeenNthCalledWith(2, x86);
+  });
+
   it('with noBuild throws when the tag is not cached', async () => {
     isImageInLocalCacheMock.mockResolvedValue(false);
     await expect(
