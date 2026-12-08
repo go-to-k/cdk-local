@@ -87,6 +87,7 @@ const {
   resolveAgentCorePlatform,
   resolveAgentCoreBootPlatform,
   resolveAgentCoreImage,
+  promoteSoftReloadOnPlatformChange,
 } = await import('../../../src/cli/commands/local-invoke-agentcore.js');
 const { createLocalStartAgentCoreCommand } = await import(
   '../../../src/cli/commands/local-start-agentcore.js'
@@ -315,13 +316,13 @@ describe('build and run receive the same resolved platform (#1037)', () => {
 // The `--watch` rebuild closures are inline in the command bodies (no seam to
 // drive them without a live file watcher), so their wiring is pinned on the
 // source the way `watch-shutdown-wiring.test.ts` pins the shutdown order.
-describe('--watch rebuild re-resolves the platform and threads it to build and run (#1037)', () => {
-  const read = (name: string): string =>
-    readFileSync(
-      fileURLToPath(new URL(`../../../src/cli/commands/${name}`, import.meta.url)),
-      'utf8'
-    );
+const read = (name: string): string =>
+  readFileSync(
+    fileURLToPath(new URL(`../../../src/cli/commands/${name}`, import.meta.url)),
+    'utf8'
+  );
 
+describe('--watch rebuild re-resolves the platform and threads it to build and run (#1037)', () => {
   for (const [file, resolvedVar] of [
     ['local-invoke-agentcore.ts', 'newResolved'],
     ['local-start-agentcore.ts', 'freshResolved'],
@@ -338,4 +339,39 @@ describe('--watch rebuild re-resolves the platform and threads it to build and r
       expect(src).toMatch(rebuild);
     });
   }
+});
+
+describe('a --watch soft reload is promoted to a rebuild when the platform changed (#1037)', () => {
+  const soft = {
+    kind: 'soft-reload' as const,
+    reason: 'source only',
+    newAssetSourceDir: '/cdk.out/asset.new',
+  };
+
+  it('promotes when the re-synthesized runtime resolves another platform', () => {
+    const v = promoteSoftReloadOnPlatformChange(soft, 'linux/amd64', 'linux/arm64');
+    expect(v.kind).toBe('rebuild');
+  });
+
+  it('keeps the soft reload when the platform is unchanged, and leaves a rebuild alone', () => {
+    expect(promoteSoftReloadOnPlatformChange(soft, 'linux/arm64', 'linux/arm64')).toBe(soft);
+    const rebuild = { kind: 'rebuild' as const, reason: 'x' };
+    expect(promoteSoftReloadOnPlatformChange(rebuild, 'linux/amd64', 'linux/arm64')).toBe(rebuild);
+  });
+
+  // Both reload closures are inline; pin that each consults the helper against
+  // the LIVE platform and advances it after a rebuild.
+  it('both commands consult it and track the live platform', () => {
+    const invoke = read('local-invoke-agentcore.ts');
+    expect(invoke).toMatch(
+      /verdict = promoteSoftReloadOnPlatformChange\(\s*verdict,[\s\S]*?livePlatform\s*\)/
+    );
+    expect(invoke).toMatch(/if \(rebuiltPlatform !== undefined\) livePlatform = rebuiltPlatform;/);
+    expect(invoke).toMatch(/platform: newPlatform,\s*\};/);
+    const start = read('local-start-agentcore.ts');
+    expect(start).toMatch(
+      /verdict = promoteSoftReloadOnPlatformChange\(\s*verdict,[\s\S]*?livePlatform\s*\)/
+    );
+    expect(start).toContain('livePlatform = newPlatform;');
+  });
 });

@@ -670,6 +670,7 @@ async function localInvokeAgentCoreCommand(
           synthesizer,
           synthOpts,
           stacks,
+          platform,
           ...(authorization && { authorization }),
           registerStop: (stop) => {
             stopWatch = stop;
@@ -751,7 +752,12 @@ async function localInvokeAgentCoreCommand(
               ...(newSensitive.size > 0 && { sensitiveEnvKeys: newSensitive }),
             });
             stopLogs = streamLogs(containerId);
-            return { containerId, hostPort: newHostPort, stacks: newStacks };
+            return {
+              containerId,
+              hostPort: newHostPort,
+              stacks: newStacks,
+              platform: newPlatform,
+            };
           },
           softReload: async (newSourceDir) => {
             if (!containerId) {
@@ -2035,6 +2041,25 @@ export function resolveAgentCorePlatform(
 }
 
 /**
+ * A `--watch` soft reload copies new source into the LIVE container, so it
+ * cannot change the container's architecture. When the re-synthesized runtime
+ * resolves a different platform than the live container runs, promote the
+ * verdict to a rebuild (go-to-k/cdk-local#1037). Any other verdict passes
+ * through unchanged.
+ */
+export function promoteSoftReloadOnPlatformChange(
+  verdict: ReloadVerdict,
+  freshPlatform: string,
+  livePlatform: string
+): ReloadVerdict {
+  if (verdict.kind !== 'soft-reload' || freshPlatform === livePlatform) return verdict;
+  return {
+    kind: 'rebuild',
+    reason: `the platform changed (${livePlatform} -> ${freshPlatform}); a soft reload cannot change the container architecture`,
+  };
+}
+
+/**
  * Resolve the platform for ONE boot of an AgentCore runtime and log where it
  * came from. The caller hands the returned value to BOTH
  * {@link resolveAgentCoreImage} (the build architecture) and `docker run
@@ -2356,7 +2381,13 @@ export async function runAgentCoreWatchLoop(args: {
    */
   rebuild: (
     signal?: AbortSignal
-  ) => Promise<{ containerId: string; hostPort: number; stacks: StackInfo[] }>;
+  ) => Promise<{ containerId: string; hostPort: number; stacks: StackInfo[]; platform?: string }>;
+  /**
+   * The platform the live container was booted with (#1037). A soft reload
+   * keeps the container, so when a re-synth resolves a different platform
+   * the firing is promoted to a rebuild. Absent, no promotion is attempted.
+   */
+  platform?: string;
   /**
    * Soft-reload the agent container in place. `docker cp` the
    * freshly-synthed asset directory contents into the existing
@@ -2400,6 +2431,7 @@ export async function runAgentCoreWatchLoop(args: {
 
   let currentHostPort = args.hostPort;
   let currentStacks = args.stacks;
+  let livePlatform = args.platform;
 
   // Reload queue: serialize reload events so two rapid edits don't run
   // two rebuilds in parallel, and coalesce firings that land during a
@@ -2451,10 +2483,11 @@ export async function runAgentCoreWatchLoop(args: {
       let verdict: ReloadVerdict = { kind: 'rebuild', reason: 'classifier not consulted' };
       let assetCtx: ReloadAssetContext | undefined;
       try {
+        let freshStacks: StackInfo[] | undefined;
         if (args.__classifierContext) {
           assetCtx = await args.__classifierContext(changedPaths);
         } else {
-          const { stacks: freshStacks } = await args.synthesizer.synthesize(args.synthOpts);
+          ({ stacks: freshStacks } = await args.synthesizer.synthesize(args.synthOpts));
           const oldAssetHash = await deriveOldAssetHash({
             resolvedTarget: args.resolvedTarget,
             resolved: args.resolved,
@@ -2472,6 +2505,16 @@ export async function runAgentCoreWatchLoop(args: {
           });
         }
         verdict = classifySourceChange(changedPaths, assetCtx);
+        if (verdict.kind === 'soft-reload' && livePlatform !== undefined && freshStacks) {
+          verdict = promoteSoftReloadOnPlatformChange(
+            verdict,
+            resolveAgentCorePlatform(
+              args.options.platform,
+              resolveAgentCoreTarget(args.resolvedTarget, freshStacks).resource
+            ).platform,
+            livePlatform
+          );
+        }
         logger.info(
           `Detected source change (${changedPaths.length} path(s)); verdict=${verdict.kind} (${verdict.reason}).`
         );
@@ -2512,9 +2555,11 @@ export async function runAgentCoreWatchLoop(args: {
             containerId: _newId,
             hostPort: newHostPort,
             stacks: newStacks,
+            platform: rebuiltPlatform,
           } = await args.rebuild(signal);
           currentHostPort = newHostPort;
           currentStacks = newStacks;
+          if (rebuiltPlatform !== undefined) livePlatform = rebuiltPlatform;
           logger.info(`Reload: rebuilt the agent container.`);
         }
       } catch (err) {

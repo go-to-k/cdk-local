@@ -80,8 +80,10 @@ import {
   deriveOldAssetHash,
   loadAgentCoreAssetContext,
   parseTimeoutMs,
+  promoteSoftReloadOnPlatformChange,
   resolveAgentCoreBootPlatform,
   resolveAgentCoreImage,
+  resolveAgentCorePlatform,
   resolveAgentCoreSigV4Context,
   resolveFromS3BucketIntrinsic,
   softReloadAgentContainer,
@@ -466,6 +468,9 @@ async function serveAgentCore(
 
   // One platform for the image build AND `docker run` (#1037).
   const platform = resolveAgentCoreBootPlatform(options, resolved);
+  // The platform of the LIVE container: a `--watch` soft reload keeps the
+  // container, so a changed platform forces a rebuild instead (#1037).
+  let livePlatform = platform;
   const image = await resolveAgentCoreImage(
     resolved,
     options,
@@ -693,6 +698,11 @@ async function serveAgentCore(
           });
           if (assetCtx?.newAssetHash !== undefined) nextAssetHash = assetCtx.newAssetHash;
           verdict = classifySourceChange(changedPaths, assetCtx);
+          verdict = promoteSoftReloadOnPlatformChange(
+            verdict,
+            resolveAgentCorePlatform(options.platform, freshResolved.resource).platform,
+            livePlatform
+          );
           logger.info(
             `Detected source change (${changedPaths.length} path(s)); verdict=${verdict.kind} (${verdict.reason}).`
           );
@@ -779,6 +789,7 @@ async function serveAgentCore(
               ...(plan.containerPort !== undefined && { containerPort: plan.containerPort }),
               ...(newSensitive.size > 0 && { sensitiveEnvKeys: newSensitive }),
             });
+            livePlatform = newPlatform;
             stopLogs = streamLogs(containerId);
             containerHostPort = newPort;
             await waitReady(newPort);
