@@ -436,7 +436,7 @@ describe('ecs-service-emulator --image-override key canonicalization (issue #659
   it('a soft-reload roll whose platform changed becomes a rebuild (#1038)', () => {
     const source = readFileSync(EMULATOR_SOURCE, 'utf-8');
     expect(source).toMatch(
-      /verdict = promoteSoftReloadOnPlatformChange\(\s*verdict,\s*resolveEcsTaskPlatform\(newService\.task,\s*options\.platform\),\s*resolveEcsTaskPlatform\(controller\.service\.task,\s*options\.platform\)\s*\)/
+      /verdict = promoteSoftReloadOnPlatformChange\(\s*verdict,\s*resolveEcsTaskPlatform\(newService\.task,\s*options\.platform\),\s*liveReplicaPlatform\(controller,\s*options\.platform\)\s*\)/
     );
     // ...before the replica loop reads it.
     expect(source.indexOf('verdict = promoteSoftReloadOnPlatformChange(')).toBeLessThan(

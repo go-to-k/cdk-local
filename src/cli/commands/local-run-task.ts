@@ -1,4 +1,5 @@
 import { readEnvVarsFileText } from '../../local/env-resolver.js';
+import { resolveEcsTaskPlatform } from '../../local/ecs-task-platform.js';
 import path from 'node:path';
 import {
   addAwsEndpointOptions,
@@ -57,7 +58,6 @@ import {
   cleanupEcsRun,
   createEcsRunState,
   parseHostPortOverrides,
-  resolveEcsTaskPlatform,
   runEcsTask,
   type EcsRunState,
   type RunEcsTaskOptions,

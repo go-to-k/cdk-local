@@ -29,6 +29,9 @@ import {
 } from './docker-runner.js';
 import { attachContainerLogStreamer, type ContainerLogStopper } from './container-log-streamer.js';
 import { platformTagSuffix, warnIfEmulatedPlatform } from './docker-image-builder.js';
+import { resolveEcsTaskPlatform } from './ecs-task-platform.js';
+
+export { resolveEcsTaskPlatform };
 import { buildDockerImage } from '../assets/docker-build.js';
 import { assetPathDirs } from './lambda-resolver.js';
 import { isImageInLocalCache, pullEcrImage } from './ecr-puller.js';
@@ -1178,25 +1181,6 @@ export async function prepareImages(
     out.set(container.name, image);
     logger.debug(`Container ${displayIdent(container.name)} image=${displayIdent(image)}`);
   }
-}
-
-/**
- * The docker platform for every container of an ECS task, resolved once and
- * shared by the image step (build / pull) and `docker run` (#1038): an
- * explicit `--platform` wins, else `RuntimePlatform.CpuArchitecture`
- * (`ARM64` -> `linux/arm64`, `X86_64` -> `linux/amd64`), else `undefined` —
- * no `--platform` at all, so docker uses the host's architecture (and a
- * build uses the asset's own `platform`, when it declares one).
- */
-export function resolveEcsTaskPlatform(
-  task: Pick<ResolvedEcsTask, 'runtimePlatform'>,
-  platformOverride: string | undefined
-): string | undefined {
-  if (platformOverride) return platformOverride;
-  if (task.runtimePlatform) {
-    return task.runtimePlatform.cpuArchitecture === 'ARM64' ? 'linux/arm64' : 'linux/amd64';
-  }
-  return undefined;
 }
 
 /**

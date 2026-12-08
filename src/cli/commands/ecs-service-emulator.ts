@@ -1,4 +1,5 @@
 import { readEnvVarsFileText } from '../../local/env-resolver.js';
+import { resolveEcsTaskPlatform } from '../../local/ecs-task-platform.js';
 import {
   addAwsEndpointOptions,
   collectRepeated,
@@ -88,7 +89,6 @@ import type { StackInfo } from '../../synthesis/assembly-reader.js';
 import {
   cleanupEcsRun,
   parseHostPortOverrides,
-  resolveEcsTaskPlatform,
   type RunEcsTaskOptions,
 } from '../../local/ecs-task-runner.js';
 import { candidateTargetStack } from '../stack-matcher.js';
@@ -1758,7 +1758,7 @@ async function rollOneTarget(args: {
     verdict = promoteSoftReloadOnPlatformChange(
       verdict,
       resolveEcsTaskPlatform(newService.task, options.platform),
-      resolveEcsTaskPlatform(controller.service.task, options.platform)
+      liveReplicaPlatform(controller, options.platform)
     );
 
     // Snapshot the active replicas (non-shutting-down) BEFORE the roll
@@ -3361,17 +3361,36 @@ export async function resolveSharedSidecarCredentials(options: {
   return resolveHostDefaultCredentials();
 }
 
-/** The platform the live replicas of `target` run as (`--platform` > `RuntimePlatform`). */
+/**
+ * #1038 — the platform the LIVE replicas of a service run as: the first
+ * non-shutting-down replica's `deployedPlatform` stamp (set on every boot,
+ * including each rolled replica). `controller.service` is the boot-time
+ * descriptor and never updates across reloads, so it is only the fallback for
+ * a replica without a stamp (a host that hand-builds the run state).
+ * Exported for unit testing.
+ */
+export function liveReplicaPlatform(
+  controller: {
+    service: ResolvedEcsService;
+    runState: {
+      replicas: ReadonlyArray<{ shuttingDown?: boolean; deployedPlatform?: string | undefined }>;
+    };
+  },
+  platformFlag: string | undefined
+): string | undefined {
+  const live = controller.runState.replicas.find((r) => !r.shuttingDown);
+  if (live && 'deployedPlatform' in live) return live.deployedPlatform;
+  return resolveEcsTaskPlatform(controller.service.task, platformFlag);
+}
+
+/** {@link liveReplicaPlatform} for a target, or the flag when it has no live controller. */
 function livePlatformForTarget(
-  perTarget: ReadonlyArray<{
-    boot: { target: string };
-    controller?: { service: ResolvedEcsService };
-  }>,
+  perTarget: ReadonlyArray<{ boot: { target: string }; controller?: ServiceController }>,
   target: string,
   platformFlag: string | undefined
 ): string | undefined {
-  const service = perTarget.find((pt) => pt.boot.target === target)?.controller?.service;
-  return service ? resolveEcsTaskPlatform(service.task, platformFlag) : platformFlag;
+  const controller = perTarget.find((pt) => pt.boot.target === target)?.controller;
+  return controller ? liveReplicaPlatform(controller, platformFlag) : platformFlag;
 }
 
 /**

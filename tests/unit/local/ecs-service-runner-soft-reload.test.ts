@@ -825,6 +825,24 @@ describe('softReloadReplica (Phase 4 of issue #214)', () => {
     await controller.shutdown();
   });
 
+  it('stamps the platform each replica boots with (#1038)', async () => {
+    const pool = new FrontDoorEndpointPool();
+    const registry = new CloudMapRegistry();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const opts = fakeOptions(pool, registry) as any;
+    const svc = fakeService();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (svc.task as any).runtimePlatform = { cpuArchitecture: 'ARM64', operatingSystemFamily: 'LINUX' };
+    const armCtl = await startEcsService(svc, opts, createServiceRunState());
+    expect(armCtl.runState.replicas[0]!.deployedPlatform).toBe('linux/arm64');
+    await armCtl.shutdown();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const flagged = { ...opts, taskOptions: { ...opts.taskOptions, platformOverride: 'linux/amd64' } } as any;
+    const amdCtl = await startEcsService(svc, flagged, createServiceRunState());
+    expect(amdCtl.runState.replicas[0]!.deployedPlatform).toBe('linux/amd64');
+    await amdCtl.shutdown();
+  });
+
   it('stamps lastDeployedAssetHash after a successful soft-reload (closes the chatty oldHash loop)', async () => {
     const pool = new FrontDoorEndpointPool();
     const registry = new CloudMapRegistry();

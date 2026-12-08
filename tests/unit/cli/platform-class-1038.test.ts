@@ -11,7 +11,12 @@ vi.mock('../../../src/local/docker-runner.js', async (importOriginal) => ({
 }));
 
 const { prepullZipBaseImages } = await import('../../../src/cli/commands/local-start-api.js');
-const { reloadPlatformFor } = await import('../../../src/cli/commands/ecs-service-emulator.js');
+const { reloadPlatformFor, liveReplicaPlatform } = await import(
+  '../../../src/cli/commands/ecs-service-emulator.js'
+);
+const { promoteSoftReloadOnPlatformChange } = await import(
+  '../../../src/local/source-change-classifier.js'
+);
 const { getLogger } = await import('../../../src/utils/logger.js');
 
 beforeEach(() => pullImageMock.mockClear());
@@ -85,5 +90,38 @@ describe('reloadPlatformFor (#1038)', () => {
         peek: (async () => undefined) as never,
       })
     ).toBe('linux/amd64');
+  });
+});
+
+describe('liveReplicaPlatform: the live platform survives rolls (#1038)', () => {
+  const service = (cpu: 'ARM64' | 'X86_64') =>
+    ({
+      task: { runtimePlatform: { cpuArchitecture: cpu, operatingSystemFamily: 'LINUX' } },
+    }) as never;
+  const soft = { kind: 'soft-reload' as const, reason: 's', newAssetSourceDir: '/d' };
+
+  it('reads the live replica stamp, not the boot-time descriptor', () => {
+    // Booted ARM64; a roll moved the replicas to amd64.
+    const ctl = { service: service('ARM64'), runState: { replicas: [{ deployedPlatform: 'linux/amd64' }] } };
+    expect(liveReplicaPlatform(ctl, undefined)).toBe('linux/amd64');
+  });
+
+  it('A -> B -> A: switching back is still a rebuild, the replicas run B', () => {
+    const ctl = { service: service('ARM64'), runState: { replicas: [{ deployedPlatform: 'linux/amd64' }] } };
+    const v = promoteSoftReloadOnPlatformChange(soft, 'linux/arm64', liveReplicaPlatform(ctl, undefined));
+    expect(v.kind).toBe('rebuild');
+    // And a later edit that keeps B stays a soft reload.
+    expect(
+      promoteSoftReloadOnPlatformChange(soft, 'linux/amd64', liveReplicaPlatform(ctl, undefined)).kind
+    ).toBe('soft-reload');
+  });
+
+  it('skips a shutting-down replica, and falls back to the descriptor without a stamp', () => {
+    const ctl = {
+      service: service('X86_64'),
+      runState: { replicas: [{ shuttingDown: true, deployedPlatform: 'linux/arm64' }, {}] },
+    };
+    expect(liveReplicaPlatform(ctl, undefined)).toBe('linux/amd64');
+    expect(liveReplicaPlatform({ ...ctl, runState: { replicas: [] } }, 'linux/arm64')).toBe('linux/arm64');
   });
 });
