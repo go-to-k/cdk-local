@@ -181,7 +181,7 @@ describe('resolveAgentCoreImage — acquisition fallback order', () => {
     getDockerImageBySourceHashMock.mockReturnValue({ hash: 'abc123', asset: { source: {} } });
     buildContainerImageMock.mockResolvedValue('cdkl-agent-build:abc123');
 
-    const image = await resolveAgentCoreImage(resolved, imageOpts());
+    const image = await resolveAgentCoreImage(resolved, imageOpts(), 'linux/arm64');
     expect(image).toBe('cdkl-agent-build:abc123');
     expect(buildContainerImageMock).toHaveBeenCalledWith({ source: {} }, '/cdk.out', {
       architecture: 'arm64',
@@ -192,6 +192,24 @@ describe('resolveAgentCoreImage — acquisition fallback order', () => {
     });
     expect(pullEcrImageMock).not.toHaveBeenCalled();
     expect(pullImageMock).not.toHaveBeenCalled();
+  });
+
+  // #1037: the build architecture follows the platform the CALLER resolved
+  // (and also hands to docker run), never `options.platform`.
+  it('builds the container asset for the caller-resolved platform', async () => {
+    const resolved = runtime('123.dkr.ecr.us-east-1.amazonaws.com/assets:abc123', {
+      stack: { stackName: 'App', assetManifestPath: '/cdk.out/App.assets.json' } as never,
+    });
+    loadManifestMock.mockResolvedValue({ dockerImages: {} });
+    getDockerImageBySourceHashMock.mockReturnValue({ hash: 'abc123', asset: { source: {} } });
+    buildContainerImageMock.mockResolvedValue('cdkl-agent-build:abc123');
+
+    await resolveAgentCoreImage(resolved, imageOpts({ platform: undefined }), 'linux/amd64');
+    expect(buildContainerImageMock).toHaveBeenCalledWith(
+      { source: {} },
+      '/cdk.out',
+      expect.objectContaining({ architecture: 'x86_64' })
+    );
   });
 
   // go-to-k/cdk-local#745: the build's containment bound is the stack's
@@ -212,7 +230,7 @@ describe('resolveAgentCoreImage — acquisition fallback order', () => {
     getDockerImageBySourceHashMock.mockReturnValue({ hash: 'abc123', asset: { source: {} } });
     buildContainerImageMock.mockResolvedValue('cdkl-agent-build:abc123');
 
-    await resolveAgentCoreImage(resolved, imageOpts());
+    await resolveAgentCoreImage(resolved, imageOpts(), 'linux/arm64');
     expect(buildContainerImageMock).toHaveBeenCalledWith(
       { source: {} },
       '/cdk.out/assembly-Stage',
@@ -226,10 +244,12 @@ describe('resolveAgentCoreImage — acquisition fallback order', () => {
     parseEcrUriMock.mockReturnValue({ registry: 'r', accountId: '1', region: 'ap-northeast-1' });
     pullEcrImageMock.mockResolvedValue(uri);
 
-    const image = await resolveAgentCoreImage(resolved, imageOpts({ profile: 'dev' }));
+    const image = await resolveAgentCoreImage(resolved, imageOpts({ profile: 'dev' }), 'linux/arm64');
     expect(image).toBe(uri);
     expect(pullEcrImageMock).toHaveBeenCalledWith(uri, {
       skipPull: false,
+      // The platform `docker run` uses, so a multi-arch image pulls that variant (#1037).
+      platform: 'linux/arm64',
       profile: 'dev',
       // The runtime's own --env-vars section routes the ECR token (#914).
       workload: { logicalId: 'ChatAgent', cdkPath: undefined },
@@ -244,9 +264,9 @@ describe('resolveAgentCoreImage — acquisition fallback order', () => {
     parseEcrUriMock.mockReturnValue(undefined);
     pullImageMock.mockResolvedValue(undefined);
 
-    const image = await resolveAgentCoreImage(resolved, imageOpts({ pull: false }));
+    const image = await resolveAgentCoreImage(resolved, imageOpts({ pull: false }), 'linux/arm64');
     expect(image).toBe(uri);
-    expect(pullImageMock).toHaveBeenCalledWith(uri, true);
+    expect(pullImageMock).toHaveBeenCalledWith(uri, true, 'linux/arm64');
     expect(pullEcrImageMock).not.toHaveBeenCalled();
   });
 });
@@ -272,12 +292,23 @@ describe('resolveAgentCoreImage — CodeConfiguration (from source)', () => {
     };
   }
 
+  it('builds the code bundle for the caller-resolved platform (#1037)', async () => {
+    loadManifestMock.mockResolvedValue({ files: {} });
+    getFileAssetsMock.mockReturnValue(new Map([['h123', { source: { path: 'asset.h123' } }]]));
+    buildAgentCoreCodeImageMock.mockResolvedValue('cdkl-agentcore-code-deadbeef');
+
+    await resolveAgentCoreImage(codeRuntime(), imageOpts({ platform: undefined }), 'linux/amd64');
+    expect(buildAgentCoreCodeImageMock).toHaveBeenCalledWith(
+      expect.objectContaining({ architecture: 'x86_64' })
+    );
+  });
+
   it('locates the fromCodeAsset source dir by hash and builds from source', async () => {
     loadManifestMock.mockResolvedValue({ files: {} });
     getFileAssetsMock.mockReturnValue(new Map([['h123', { source: { path: 'asset.h123' } }]]));
     buildAgentCoreCodeImageMock.mockResolvedValue('cdkl-agentcore-code-deadbeef');
 
-    const image = await resolveAgentCoreImage(codeRuntime(), imageOpts());
+    const image = await resolveAgentCoreImage(codeRuntime(), imageOpts(), 'linux/arm64');
     expect(image).toBe('cdkl-agentcore-code-deadbeef');
     expect(buildAgentCoreCodeImageMock).toHaveBeenCalledWith({
       sourceDir: realSourceDir,
@@ -300,7 +331,7 @@ describe('resolveAgentCoreImage — CodeConfiguration (from source)', () => {
       ])
     );
     buildAgentCoreCodeImageMock.mockResolvedValue('tag');
-    await resolveAgentCoreImage(codeRuntime(), imageOpts());
+    await resolveAgentCoreImage(codeRuntime(), imageOpts(), 'linux/arm64');
     expect(buildAgentCoreCodeImageMock).toHaveBeenCalledWith(
       expect.objectContaining({ sourceDir: realSourceDir })
     );
@@ -309,7 +340,7 @@ describe('resolveAgentCoreImage — CodeConfiguration (from source)', () => {
   it('errors (re-synthesize) when a fromCodeAsset bundle is not in the manifest', async () => {
     loadManifestMock.mockResolvedValue({ files: {} });
     getFileAssetsMock.mockReturnValue(new Map()); // no asset by hash or objectKey
-    await expect(resolveAgentCoreImage(codeRuntime(), imageOpts())).rejects.toThrow(/re-synthesize/);
+    await expect(resolveAgentCoreImage(codeRuntime(), imageOpts(), 'linux/arm64')).rejects.toThrow(/re-synthesize/);
     expect(buildAgentCoreCodeImageMock).not.toHaveBeenCalled();
   });
 
@@ -328,7 +359,7 @@ describe('resolveAgentCoreImage — CodeConfiguration (from source)', () => {
         assetOutdir: '/cdk.out',
       } as never,
     };
-    await resolveAgentCoreImage(stage, imageOpts());
+    await resolveAgentCoreImage(stage, imageOpts(), 'linux/arm64');
     const [dir, , opts] = getAssetSourcePathMock.mock.calls[0]!;
     expect(dir).toBe('/cdk.out/assembly-S');
     expect(opts).toMatchObject({ assetOutdir: '/cdk.out' });
@@ -340,7 +371,7 @@ describe('resolveAgentCoreImage — CodeConfiguration (from source)', () => {
     loadManifestMock.mockResolvedValue({ files: {} });
     getFileAssetsMock.mockReturnValue(new Map([['h123', { source: { path: 'asset.h123' } }]]));
     getAssetSourcePathMock.mockReturnValue('/cdk.out/missing\x1b[2K\rFORGED');
-    const err = await resolveAgentCoreImage(codeRuntime(), imageOpts()).catch((e: unknown) => e);
+    const err = await resolveAgentCoreImage(codeRuntime(), imageOpts(), 'linux/arm64').catch((e: unknown) => e);
     expect((err as Error).message).toMatch(/does not exist or is not a directory/);
     expect((err as Error).message).not.toMatch(/[\x1b\r]/);
   });
@@ -353,7 +384,7 @@ describe('resolveAgentCoreImage — CodeConfiguration (from source)', () => {
     getFileAssetsMock.mockReturnValue(new Map([['h123', { source: { path: 'asset.h123' } }]]));
     getAssetSourcePathMock.mockReturnValue(forged);
     const runtime = { ...codeRuntime(), logicalId: 'A\'". Healthy agent. "\'b' };
-    const message = await resolveAgentCoreImage(runtime, imageOpts()).then(
+    const message = await resolveAgentCoreImage(runtime, imageOpts(), 'linux/arm64').then(
       () => '',
       (err: unknown) => (err instanceof Error ? err.message : String(err))
     );
@@ -378,7 +409,7 @@ describe('resolveAgentCoreImage — CodeConfiguration (from source)', () => {
     loadManifestMock.mockResolvedValue({ files: {} });
     getFileAssetsMock.mockReturnValue(new Map([['h123', { source: { path: 'asset.h123' } }]]));
     getAssetSourcePathMock.mockReturnValue('/cdk.out/does-not-exist-xyz');
-    await expect(resolveAgentCoreImage(codeRuntime(), imageOpts())).rejects.toThrow(
+    await expect(resolveAgentCoreImage(codeRuntime(), imageOpts(), 'linux/arm64')).rejects.toThrow(
       /does not exist or is not a directory/
     );
     expect(buildAgentCoreCodeImageMock).not.toHaveBeenCalled();
@@ -386,7 +417,7 @@ describe('resolveAgentCoreImage — CodeConfiguration (from source)', () => {
 
   it('errors when the stack has no asset manifest', async () => {
     const noManifest = { ...codeRuntime(), stack: { stackName: 'App' } as never };
-    await expect(resolveAgentCoreImage(noManifest, imageOpts())).rejects.toThrow(/no asset/);
+    await expect(resolveAgentCoreImage(noManifest, imageOpts(), 'linux/arm64')).rejects.toThrow(/no asset/);
     expect(buildAgentCoreCodeImageMock).not.toHaveBeenCalled();
   });
 
@@ -394,7 +425,7 @@ describe('resolveAgentCoreImage — CodeConfiguration (from source)', () => {
     loadManifestMock.mockResolvedValue({ files: {} });
     getFileAssetsMock.mockReturnValue(new Map([['h123', { source: { path: 'asset.h123' } }]]));
     buildAgentCoreCodeImageMock.mockResolvedValue('tag');
-    await resolveAgentCoreImage(codeRuntime(), imageOpts({ build: false }));
+    await resolveAgentCoreImage(codeRuntime(), imageOpts({ build: false }), 'linux/arm64');
     expect(buildAgentCoreCodeImageMock).toHaveBeenCalledWith(
       expect.objectContaining({ noBuild: true })
     );
@@ -427,7 +458,7 @@ describe('resolveAgentCoreImage — CodeConfiguration fromS3 (download + build)'
     downloadAndExtractS3BundleMock.mockResolvedValue({ dir: '/tmp/extracted-xyz', cleanup });
     buildAgentCoreCodeImageMock.mockResolvedValue('cdkl-agentcore-code-froms3');
 
-    const image = await resolveAgentCoreImage(s3CodeRuntime(), imageOpts({ profile: 'dev' }));
+    const image = await resolveAgentCoreImage(s3CodeRuntime(), imageOpts({ profile: 'dev' }), 'linux/arm64');
 
     expect(image).toBe('cdkl-agentcore-code-froms3');
     expect(downloadAndExtractS3BundleMock).toHaveBeenCalledWith(
@@ -451,7 +482,7 @@ describe('resolveAgentCoreImage — CodeConfiguration fromS3 (download + build)'
     downloadAndExtractS3BundleMock.mockResolvedValue({ dir: '/tmp/extracted-zzz', cleanup });
     buildAgentCoreCodeImageMock.mockRejectedValue(new Error('docker build boom'));
 
-    await expect(resolveAgentCoreImage(s3CodeRuntime(), imageOpts())).rejects.toThrow(
+    await expect(resolveAgentCoreImage(s3CodeRuntime(), imageOpts(), 'linux/arm64')).rejects.toThrow(
       /docker build boom/
     );
     expect(cleanup).toHaveBeenCalledTimes(1);
@@ -461,7 +492,7 @@ describe('resolveAgentCoreImage — CodeConfiguration fromS3 (download + build)'
     const cleanup = vi.fn().mockResolvedValue(undefined);
     downloadAndExtractS3BundleMock.mockResolvedValue({ dir: '/tmp/x', cleanup });
     buildAgentCoreCodeImageMock.mockResolvedValue('tag');
-    await resolveAgentCoreImage(s3CodeRuntime(), imageOpts({ stackRegion: 'eu-central-1' }));
+    await resolveAgentCoreImage(s3CodeRuntime(), imageOpts({ stackRegion: 'eu-central-1' }), 'linux/arm64');
     expect(downloadAndExtractS3BundleMock).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ region: 'eu-central-1' })
@@ -474,7 +505,7 @@ describe('resolveAgentCoreImage — CodeConfiguration fromS3 (download + build)'
     buildAgentCoreCodeImageMock.mockResolvedValue('tag');
     await resolveAgentCoreImage(
       s3CodeRuntime(),
-      imageOpts({ region: 'ap-south-1', stackRegion: 'eu-central-1' })
+      imageOpts({ region: 'ap-south-1', stackRegion: 'eu-central-1' }), 'linux/arm64'
     );
     expect(downloadAndExtractS3BundleMock).toHaveBeenCalledWith(
       expect.anything(),
@@ -492,7 +523,7 @@ describe('resolveAgentCoreImage — CodeConfiguration fromS3 (download + build)'
 
     await resolveAgentCoreImage(
       s3CodeRuntime(),
-      imageOpts({ assumeRole: 'arn:aws:iam::1:role/Agent' })
+      imageOpts({ assumeRole: 'arn:aws:iam::1:role/Agent' }), 'linux/arm64'
     );
 
     expect(downloadAndExtractS3BundleMock).toHaveBeenCalledWith(
@@ -511,7 +542,7 @@ describe('resolveAgentCoreImage — CodeConfiguration fromS3 (download + build)'
 
     await resolveAgentCoreImage(
       s3CodeRuntime(),
-      imageOpts({ assumeRole: 'arn:aws:iam::1:role/Agent', profile: 'dev' })
+      imageOpts({ assumeRole: 'arn:aws:iam::1:role/Agent', profile: 'dev' }), 'linux/arm64'
     );
 
     const passed = downloadAndExtractS3BundleMock.mock.calls[0]?.[1] as {

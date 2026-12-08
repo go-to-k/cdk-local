@@ -135,6 +135,12 @@ export interface EcrPullOptions {
    * the `Parameters` exceptions alone decide.
    */
   workload?: AwsEmulatorWorkload;
+  /**
+   * `docker pull --platform` (e.g. `linux/arm64`). Pass the same platform the
+   * caller hands to `docker run`, so a multi-arch image pulls the variant
+   * that runs (go-to-k/cdk-local#1037). Absent, docker picks the host's arch.
+   */
+  platform?: string;
 }
 
 /** The `AWS_ENDPOINT_URL_<ID>` suffix of the ECR client (its SDK `serviceId`, `ECR`). */
@@ -390,7 +396,8 @@ export async function pullEcrImage(imageUri: string, options: EcrPullOptions): P
 
   logger.info(`Pulling ${canonicalUri}...`);
   try {
-    await runDockerForeground(['pull', canonicalUri], { env: dockerEnv });
+    const platformArgs = options.platform ? ['--platform', options.platform] : [];
+    await runDockerForeground(['pull', ...platformArgs, canonicalUri], { env: dockerEnv });
   } catch (err) {
     const e = err as Error;
     throw new LocalInvokeBuildError(`docker pull ${canonicalUri} failed: ${e.message}`);

@@ -65,7 +65,7 @@ export async function buildContainerImage(
   cdkOutDir: string,
   options: BuildContainerImageOptions
 ): Promise<string> {
-  const tag = computeLocalTag(asset.source);
+  const tag = computeLocalTag(asset.source, options.architecture);
   const platform = architectureToPlatform(options.architecture);
   const logger = getLogger().child('local-invoke-build');
 
@@ -202,9 +202,13 @@ export function resetEmulationWarningsForTesting(): void {
  * that DOES change them gets a fresh tag (the old tag stays around in
  * `docker images` but harmlessly). The fingerprint covers the full CDK
  * `DockerImageSource` schema so `dockerBuildSecrets` / `dockerBuildContexts`
- * / `cacheFrom` / etc. changes also bust the local cache as expected.
+ * / `cacheFrom` / etc. changes also bust the local cache as expected, plus
+ * the build `architecture` when the caller passes it.
  */
-export function computeLocalTag(source: DockerImageAssetSource): string {
+export function computeLocalTag(
+  source: DockerImageAssetSource,
+  architecture?: 'x86_64' | 'arm64'
+): string {
   const hash = createHash('sha256');
   // Field-tagged fingerprint: prepend each field's name so adding new fields
   // later doesn't shift the digest for old shapes.
@@ -222,6 +226,11 @@ export function computeLocalTag(source: DockerImageAssetSource): string {
   pushField(hash, 'dockerOutputs', (source.dockerOutputs ?? []).join('\x1f'));
   pushField(hash, 'cacheFrom', (source.cacheFrom ?? []).map((o) => JSON.stringify(o)).join('\x1f'));
   pushField(hash, 'cacheTo', source.cacheTo ? JSON.stringify(source.cacheTo) : '');
+  // The `--platform` the image is built for (go-to-k/cdk-local#1037): without
+  // it, `--no-build` reuses an image built for the other architecture after a
+  // workload's architecture changes. Appended last and only when given, so the
+  // digest of an arch-less call is unchanged.
+  if (architecture !== undefined) pushField(hash, 'architecture', architecture);
   return `${getEmbedConfig().resourceNamePrefix}-invoke-${hash.digest('hex').slice(0, 16)}`;
 }
 

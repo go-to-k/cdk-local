@@ -181,8 +181,13 @@ export interface LocalInvokeAgentCoreOptions {
   pull: boolean;
   build: boolean;
   containerHost: string;
-  /** `--platform <linux/amd64|linux/arm64>`. Defaults to AgentCore's required arm64. */
-  platform: string;
+  /**
+   * `--platform <linux/amd64|linux/arm64>`. `undefined` when not passed: the
+   * runtime's `CpuConfigurations[0].Architecture` then decides (`X86_64` ->
+   * `linux/amd64`, `ARM64` / absent / not a literal -> `linux/arm64`); see
+   * {@link resolveAgentCorePlatform} (go-to-k/cdk-local#1037).
+   */
+  platform?: string;
   /**
    * `--ws`: use the HTTP-protocol agent's bidirectional `/ws` WebSocket
    * endpoint (on 8080) instead of `POST /invocations` — send `--event` as the
@@ -557,7 +562,15 @@ async function localInvokeAgentCoreCommand(
     // every cross-stack intrinsic the env path supports is supported here too.
     await resolveFromS3BucketIntrinsic(resolved, stateProvider, loadedState, imageContext, options);
 
-    const image = await resolveAgentCoreImage(resolved, options, loadedState, stateProvider);
+    // One platform for the image build AND `docker run` (#1037).
+    const platform = resolveAgentCoreBootPlatform(options, resolved);
+    const image = await resolveAgentCoreImage(
+      resolved,
+      options,
+      platform,
+      loadedState,
+      stateProvider
+    );
 
     const { env: dockerEnv, sensitiveEnvKeys } = await buildContainerEnv(
       resolved,
@@ -594,7 +607,7 @@ async function localInvokeAgentCoreCommand(
           cmd: [],
           hostPort,
           host: containerHost,
-          platform: options.platform,
+          platform,
           name: containerName,
           ...(containerPort !== undefined && { containerPort }),
           // Keep decrypted SecureString SSM env values off the `docker run` argv.
@@ -695,9 +708,12 @@ async function localInvokeAgentCoreCommand(
               newImageContext,
               options
             );
+            // Re-resolved against the new synth: an edited Architecture is followed.
+            const newPlatform = resolveAgentCoreBootPlatform(options, newResolved);
             const newImage = await resolveAgentCoreImage(
               newResolved,
               options,
+              newPlatform,
               newLoaded,
               stateProvider
             );
@@ -730,7 +746,7 @@ async function localInvokeAgentCoreCommand(
               cmd: [],
               hostPort: newHostPort,
               host: containerHost,
-              platform: options.platform,
+              platform: newPlatform,
               name: newName,
               ...(newSensitive.size > 0 && { sensitiveEnvKeys: newSensitive }),
             });
@@ -1078,15 +1094,20 @@ export async function resolveHostCredentialsForSigV4(
  * state for the fromS3 download. `stateProvider` enables the issue-#187
  * live-fallback to `bedrock-agentcore-control:GetAgentRuntime` when the
  * static state lookup misses.
+ *
+ * `platform` is the one the caller resolved with
+ * {@link resolveAgentCoreBootPlatform} and also hands to `docker run`, so the
+ * build and the run cannot diverge (go-to-k/cdk-local#1037).
  */
 export async function resolveAgentCoreImage(
   resolved: ResolvedAgentCoreRuntime,
   options: LocalInvokeAgentCoreOptions,
+  platform: string,
   loaded?: LocalStateRecord,
   stateProvider?: LocalStateProvider
 ): Promise<string> {
   const logger = getLogger();
-  const architecture = platformToArchitecture(options.platform);
+  const architecture = platformToArchitecture(platform);
 
   if (resolved.codeArtifact) {
     return resolveAgentCoreCodeImage(
@@ -1134,6 +1155,8 @@ export async function resolveAgentCoreImage(
     logger.info(`Pulling agent image from ECR: ${containerUri}`);
     return pullEcrImage(containerUri, {
       skipPull: options.pull === false,
+      // The variant `docker run --platform` will run (#1037).
+      platform,
       ...(options.region !== undefined && { region: options.region }),
       ...(options.ecrRoleArn !== undefined && { ecrRoleArn: options.ecrRoleArn }),
       ...(options.profile !== undefined && { profile: options.profile }),
@@ -1144,7 +1167,7 @@ export async function resolveAgentCoreImage(
     });
   }
 
-  await pullImage(containerUri, options.pull === false);
+  await pullImage(containerUri, options.pull === false, platform);
   return containerUri;
 }
 
@@ -1971,6 +1994,71 @@ export function emitA2aResult(result: A2aInvokeResult): void {
 /** Map a `--platform` value to the architecture `buildContainerImage` expects. */
 export function platformToArchitecture(platform: string): 'x86_64' | 'arm64' {
   return platform === 'linux/amd64' ? 'x86_64' : 'arm64';
+}
+
+/** Where {@link resolveAgentCorePlatform} took the platform from. */
+export type AgentCorePlatformSource = 'flag' | 'template' | 'default' | 'unresolved';
+
+/**
+ * The docker `--platform` for an AgentCore runtime (go-to-k/cdk-local#1037).
+ * An explicit `--platform` always wins. Otherwise the runtime's own
+ * `CpuConfigurations[0].Architecture` decides: `X86_64` -> `linux/amd64`,
+ * `ARM64` -> `linux/arm64`. Absent (or `[]`, or an entry without
+ * `Architecture`), it is `linux/arm64`, the AWS default for a runtime that
+ * declares none. A value that is not a literal (an intrinsic, or a string this
+ * mapping does not know) also falls back to `linux/arm64`, reported as
+ * `unresolved` so the caller can warn.
+ */
+export function resolveAgentCorePlatform(
+  explicit: string | undefined,
+  resource: { Properties?: Record<string, unknown> } | undefined
+): { platform: string; source: AgentCorePlatformSource } {
+  if (explicit !== undefined) return { platform: explicit, source: 'flag' };
+  const cpu = resource?.Properties?.['CpuConfigurations'];
+  if (cpu === undefined) return { platform: 'linux/arm64', source: 'default' };
+  // `CpuConfigurations` itself an intrinsic (e.g. `Fn::If`) is not a list.
+  if (!Array.isArray(cpu)) return { platform: 'linux/arm64', source: 'unresolved' };
+  if (cpu.length === 0) return { platform: 'linux/arm64', source: 'default' };
+  const first: unknown = cpu[0];
+  if (first === null || typeof first !== 'object' || Array.isArray(first)) {
+    return { platform: 'linux/arm64', source: 'unresolved' };
+  }
+  // The entry itself an intrinsic (`{ "Fn::If": [...] }`) carries no literal arch.
+  if (Object.keys(first).some((k) => k === 'Ref' || k.startsWith('Fn::'))) {
+    return { platform: 'linux/arm64', source: 'unresolved' };
+  }
+  const arch = (first as Record<string, unknown>)['Architecture'];
+  if (arch === undefined) return { platform: 'linux/arm64', source: 'default' };
+  if (arch === 'X86_64') return { platform: 'linux/amd64', source: 'template' };
+  if (arch === 'ARM64') return { platform: 'linux/arm64', source: 'template' };
+  return { platform: 'linux/arm64', source: 'unresolved' };
+}
+
+/**
+ * Resolve the platform for ONE boot of an AgentCore runtime and log where it
+ * came from. The caller hands the returned value to BOTH
+ * {@link resolveAgentCoreImage} (the build architecture) and `docker run
+ * --platform`, so the two cannot diverge. Called again on every `--watch`
+ * rebuild against the re-synthesized runtime, so an edited Architecture is
+ * followed. The warning names only the logical id and the chosen platform,
+ * never the template value.
+ */
+export function resolveAgentCoreBootPlatform(
+  options: { platform?: string | undefined },
+  resolved: { logicalId: string; resource: { Properties?: Record<string, unknown> } }
+): string {
+  const { platform, source } = resolveAgentCorePlatform(options.platform, resolved.resource);
+  const logger = getLogger();
+  if (source === 'unresolved') {
+    logger.warn(
+      `AgentCore runtime ${displayIdent(resolved.logicalId)}: CpuConfigurations Architecture is not a ` +
+        `literal X86_64 / ARM64, so the container is built and run as ${platform} (the AWS default). ` +
+        'Pass --platform linux/amd64 for an X86_64 runtime.'
+    );
+  } else if (source === 'template') {
+    logger.debug(`Platform ${platform} from the runtime's CpuConfigurations Architecture.`);
+  }
+  return platform;
 }
 
 function forwardAwsEnv(
@@ -2898,13 +2986,10 @@ export function addInvokeAgentCoreSpecificOptions(cmd: Command): Command {
     .addOption(
       new Option(
         '--platform <platform>',
-        'docker --platform for the agent container (linux/amd64 or linux/arm64). ' +
-          'Defaults to linux/arm64 because the cloud AgentCore Runtime requires arm64. ' +
-          'Override to linux/amd64 only when iterating against an amd64 dev container locally; ' +
-          'note the image will not run on the cloud runtime as-is.'
-      )
-        .choices(['linux/amd64', 'linux/arm64'])
-        .default('linux/arm64')
+        'docker --platform for the agent container (linux/amd64 or linux/arm64). Default: from the ' +
+          "runtime's CpuConfigurations Architecture (X86_64 -> linux/amd64; ARM64, absent or " +
+          'not a literal -> linux/arm64). Used for both the image build and docker run.'
+      ).choices(['linux/amd64', 'linux/arm64'])
     )
     .addOption(
       new Option(

@@ -107,6 +107,22 @@ export class LocalInvokeAgentCoreStack extends cdk.Stack {
       environmentVariables: { GREETING: 'hello-from-code' },
     });
 
+    // The same source bundle declared as an X86_64 runtime
+    // (`CpuConfigurations: [{ Architecture: X86_64 }]`, go-to-k/cdk-local#1037).
+    // With no `--platform`, cdkl builds AND runs it as linux/amd64; the agent
+    // reports `platform.machine()` so verify.sh asserts the real architecture.
+    const x86CodeAgent = new Runtime(this, 'X86CodeAgent', {
+      agentRuntimeArtifact: AgentRuntimeArtifact.fromCodeAsset({
+        path: path.join(__dirname, '../code-agent'),
+        runtime: AgentCoreRuntime.PYTHON_3_12,
+        entrypoint: ['app.py'],
+      }),
+      environmentVariables: { GREETING: 'hello-from-x86' },
+    });
+    (x86CodeAgent.node.defaultChild as cdk.CfnResource).addPropertyOverride('CpuConfigurations', [
+      { Architecture: 'X86_64' },
+    ]);
+
     // A CodeConfiguration bundle that DECLARES a third-party dependency
     // (requirements.txt: requests) but does NOT vendor it. The AgentCore
     // managed runtime does not install deps at runtime, so cdkl builds + runs
