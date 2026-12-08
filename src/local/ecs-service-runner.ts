@@ -1,4 +1,5 @@
 import { getLogger } from '../utils/logger.js';
+import { resolveEcsTaskPlatform } from './ecs-task-platform.js';
 import { singleFlight } from '../utils/single-flight.js';
 import {
   cleanupEcsRun,
@@ -336,6 +337,15 @@ export interface ServiceReplicaInstance {
    * branch.
    */
   lastDeployedAssetHash?: string | undefined;
+  /**
+   * #1038 — the docker platform this replica was booted with (`--platform` >
+   * `RuntimePlatform`; `undefined` = the host's). Stamped on every boot, the
+   * way {@link lastDeployedAssetHash} is, because `controller.service` is the
+   * boot-time descriptor and never updates across rolling reloads. A
+   * `--watch` reload compares it with the re-synthesized task's platform: a
+   * soft reload cannot change a container's architecture.
+   */
+  deployedPlatform?: string | undefined;
   /**
    * Last error from a failed run, if any. Surfaced in the shutdown
    * summary so users know why a degraded service ended up degraded.
@@ -896,6 +906,10 @@ async function bootReplica(
   // updates across rolling reloads). Undefined when the image isn't
   // a CDK asset — the classifier already routes those to rebuild.
   instance.lastDeployedAssetHash = pickEssentialAssetHash(service);
+  instance.deployedPlatform = resolveEcsTaskPlatform(
+    service.task,
+    options.taskOptions.platformOverride
+  );
 }
 
 /**

@@ -6,7 +6,7 @@
 # command that builds one -- used to leave the tag behind on every run. Eight
 # fixtures did, across four tag namespaces:
 #
-#   cdkl-run-task-<assetHash16>        src/local/ecs-task-runner.ts
+#   cdkl-run-task-<assetHash16>[-<arch>] src/local/ecs-task-runner.ts
 #   cdkl-override-<svc>-<hash>:local   src/local/image-override-engine.ts
 #   cdkl-invoke-<hash16>               src/local/docker-image-builder.ts
 #   cdkl-agentcore-code-<hash>         src/local/agentcore-code-build.ts

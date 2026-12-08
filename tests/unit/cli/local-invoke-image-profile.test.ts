@@ -56,6 +56,8 @@ describe('resolveContainerImagePlan — ECR-pull --profile forwarding', () => {
 
     expect(pullMock).toHaveBeenCalledWith(lambda.imageUri, {
       skipPull: false,
+      // The variant `docker run --platform` runs (#1038).
+      platform: 'linux/amd64',
       profile: 'mates_dev',
       workload: { logicalId: 'ImgFn', cdkPath: 'S/ImgFn/Resource' },
     });
@@ -69,6 +71,8 @@ describe('resolveContainerImagePlan — ECR-pull --profile forwarding', () => {
 
     expect(pullMock).toHaveBeenCalledWith(lambda.imageUri, {
       skipPull: false,
+      // The variant `docker run --platform` runs (#1038).
+      platform: 'linux/amd64',
       workload: { logicalId: 'ImgFn', cdkPath: 'S/ImgFn/Resource' },
     });
   });

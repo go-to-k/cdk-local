@@ -28,7 +28,10 @@ import {
   SENSITIVE_ENV_KEYS,
 } from './docker-runner.js';
 import { attachContainerLogStreamer, type ContainerLogStopper } from './container-log-streamer.js';
-import { warnIfEmulatedPlatform } from './docker-image-builder.js';
+import { platformTagSuffix, warnIfEmulatedPlatform } from './docker-image-builder.js';
+import { resolveEcsTaskPlatform } from './ecs-task-platform.js';
+
+export { resolveEcsTaskPlatform };
 import { buildDockerImage } from '../assets/docker-build.js';
 import { assetPathDirs } from './lambda-resolver.js';
 import { isImageInLocalCache, pullEcrImage } from './ecr-puller.js';
@@ -1180,12 +1183,28 @@ export async function prepareImages(
   }
 }
 
+/**
+ * The deterministic local tag of an ECS CDK-asset image:
+ * `<prefix>-run-task-<assetHash16>[-<arch>]`. The architecture suffix is the
+ * build platform (`linux/arm64` -> `arm64`); absent when the build takes the
+ * host's architecture.
+ */
+export function ecsAssetImageTag(
+  assetHash: string | undefined,
+  buildPlatform: string | undefined
+): string {
+  return `${getEmbedConfig().resourceNamePrefix}-run-task-${(assetHash ?? 'single').slice(0, 16)}${platformTagSuffix(buildPlatform)}`;
+}
+
 async function prepareOneImage(
   task: ResolvedEcsTask,
   container: ResolvedEcsContainer,
   options: RunEcsTaskOptions
 ): Promise<string> {
   const image: ResolvedEcsImage = container.image;
+  // The SAME platform `buildDockerRunArgs` hands to `docker run`, so the
+  // image is built / pulled for the architecture it runs as (#1038).
+  const platform = resolveEcsTaskPlatform(task, options.platformOverride);
   switch (image.kind) {
     case 'same-stack-ecr':
       // Issue #847 — no URI to pull. The CLI paths refuse this before any
@@ -1193,12 +1212,13 @@ async function prepareOneImage(
       // that calls the runner directly.
       throw new EcsTaskRunnerError(image.unresolvedReason);
     case 'public': {
-      await pullImage(image.uri, options.skipPull);
+      await pullImage(image.uri, options.skipPull, platform);
       return image.uri;
     }
     case 'ecr': {
       return pullEcrImage(image.uri, {
         skipPull: options.skipPull,
+        ...(platform !== undefined && { platform }),
         workload: { containerName: container.name },
         ...(options.region !== undefined && { region: options.region }),
         ...(options.ecrRoleArn !== undefined && { ecrRoleArn: options.ecrRoleArn }),
@@ -1236,7 +1256,11 @@ async function prepareOneImage(
             'Re-synthesize the CDK app and retry.'
         );
       }
-      const tag = `${getEmbedConfig().resourceNamePrefix}-run-task-${(image.assetHash ?? 'single').slice(0, 16)}`;
+      // The build platform is the run platform when one is resolved, else the
+      // asset's own `platform` (what `buildDockerImage` falls back to), else
+      // the host's. It is part of the tag so `--no-build` never reuses an
+      // image built for another architecture (#1038).
+      const tag = ecsAssetImageTag(image.assetHash, platform ?? asset.source.platform);
       // Issue #249 / C8 — `--no-build` short-circuit. Skip docker build
       // entirely when the deterministic local tag is already in the
       // registry from an earlier run; error with an actionable message
@@ -1279,7 +1303,7 @@ async function prepareOneImage(
         // The containment bound for `source.directory`: the app's outdir,
         // Stage-aware (go-to-k/cdk-local#745).
         assetOutdir: assetPathDirs(task.stack).assetOutdir,
-        ...(options.platformOverride !== undefined && { platform: options.platformOverride }),
+        ...(platform !== undefined && { platform }),
         wrapError: (stderr: string) =>
           new LocalInvokeBuildError(
             `docker build failed for ECS container ${displayIdent(container.name)} ` +
@@ -1717,13 +1741,7 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     }
   }
 
-  let resolvedPlatform: string | undefined;
-  if (opts.platformOverride) {
-    resolvedPlatform = opts.platformOverride;
-  } else if (task.runtimePlatform) {
-    resolvedPlatform =
-      task.runtimePlatform.cpuArchitecture === 'ARM64' ? 'linux/arm64' : 'linux/amd64';
-  }
+  const resolvedPlatform = resolveEcsTaskPlatform(task, opts.platformOverride);
   if (resolvedPlatform) {
     both('--platform', resolvedPlatform);
     // An ECS task container threads `--platform` too (RuntimePlatform /

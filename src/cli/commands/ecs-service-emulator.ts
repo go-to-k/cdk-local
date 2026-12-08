@@ -1,4 +1,5 @@
 import { readEnvVarsFileText } from '../../local/env-resolver.js';
+import { resolveEcsTaskPlatform } from '../../local/ecs-task-platform.js';
 import {
   addAwsEndpointOptions,
   collectRepeated,
@@ -78,6 +79,7 @@ import {
 import type { ResolvedEcsService } from '../../local/ecs-service-resolver.js';
 import {
   classifySourceChange,
+  promoteSoftReloadOnPlatformChange,
   type ReloadAssetContext,
   type ReloadVerdict,
 } from '../../local/source-change-classifier.js';
@@ -1274,7 +1276,23 @@ export async function reloadAllServices(args: {
   for (const [target, entry] of imageOverrideMap.entries()) {
     if (reloadCancelled(signal, logger)) return;
     try {
-      const oneTagMap = await runImageOverrideBuilds(new Map([[target, entry]]));
+      // #1038 — rebuild for the platform the re-synthesized task runs as.
+      const oneTagMap = await runImageOverrideBuilds(
+        new Map([[target, entry]]),
+        new Map([
+          [
+            target,
+            await reloadPlatformFor({
+              target,
+              stacks,
+              options,
+              extraStateProviders,
+              logger,
+              livePlatform: livePlatformForTarget(perTarget, target, options.platform),
+            }),
+          ],
+        ])
+      );
       const newTag = oneTagMap.get(target);
       if (newTag !== undefined) imageOverrideTags.set(target, newTag);
     } catch (err) {
@@ -1692,10 +1710,10 @@ async function rollOneTarget(args: {
     profileCredsFile,
     frontDoorPools,
     suppressLoadBalancerWarning,
-    verdict,
     imageOverrideTag,
     logger,
   } = args;
+  let { verdict } = args;
 
   const { stateProvider, stateProviderFor } = await createTargetStateProviders(
     newBoot.target,
@@ -1735,6 +1753,13 @@ async function rollOneTarget(args: {
       return;
     }
     const { service: newService, runnerOpts: newRunnerOpts } = resolved;
+    // #1038 — a soft reload keeps the replica's container, so it cannot move
+    // it to another architecture: a changed platform rolls a rebuild instead.
+    verdict = promoteSoftReloadOnPlatformChange(
+      verdict,
+      resolveEcsTaskPlatform(newService.task, options.platform),
+      liveReplicaPlatform(controller, options.platform)
+    );
 
     // Snapshot the active replicas (non-shutting-down) BEFORE the roll
     // so subsequent `controller.runState.replicas.push(shadow)` doesn't
@@ -3337,6 +3362,109 @@ export async function resolveSharedSidecarCredentials(options: {
 }
 
 /**
+ * #1038 — the platform the LIVE replicas of a service run as: the first
+ * non-shutting-down replica's `deployedPlatform` stamp (set on every boot,
+ * including each rolled replica). `controller.service` is the boot-time
+ * descriptor and never updates across reloads, so it is only the fallback for
+ * a replica without a stamp (a host that hand-builds the run state).
+ * Exported for unit testing.
+ */
+export function liveReplicaPlatform(
+  controller: {
+    service: ResolvedEcsService;
+    runState: {
+      replicas: ReadonlyArray<{ shuttingDown?: boolean; deployedPlatform?: string | undefined }>;
+    };
+  },
+  platformFlag: string | undefined
+): string | undefined {
+  const live = controller.runState.replicas.find((r) => !r.shuttingDown);
+  if (live && 'deployedPlatform' in live) return live.deployedPlatform;
+  return resolveEcsTaskPlatform(controller.service.task, platformFlag);
+}
+
+/** {@link liveReplicaPlatform} for a target, or the flag when it has no live controller. */
+function livePlatformForTarget(
+  perTarget: ReadonlyArray<{ boot: { target: string }; controller?: ServiceController }>,
+  target: string,
+  platformFlag: string | undefined
+): string | undefined {
+  const controller = perTarget.find((pt) => pt.boot.target === target)?.controller;
+  return controller ? liveReplicaPlatform(controller, platformFlag) : platformFlag;
+}
+
+/**
+ * Resolve one service target WITH its image-resolution context (so
+ * `--from-cfn-stack` substitutions apply and an intrinsic the resolver needs
+ * deployed state for does not throw), suppressing the warnings the real boot
+ * path emits once. `undefined` on any failure (logged at debug). Used by the
+ * `--image-override` pinned-set peek and by #1038's reload platform lookup.
+ */
+async function peekServiceForTarget(
+  target: string,
+  stacks: StackInfo[],
+  options: EcsServiceEmulatorOptions,
+  extraStateProviders: ExtraStateProviders | undefined,
+  logger: ReturnType<typeof getLogger>
+): Promise<ResolvedEcsService | undefined> {
+  const candidate = pickCandidateStack(target, stacks);
+  const stateProvider = createLocalStateProvider(
+    options,
+    candidate?.stackName ?? '',
+    await resolveCfnFallbackRegion(options, candidate?.region),
+    extraStateProviders,
+    { workload: UNNAMED_WORKLOAD }
+  );
+  try {
+    // Suppress the "needs deployed state" WARN here: this is a peek (its own
+    // errors are DEBUG, below), and the real boot path emits the WARN once.
+    const imageContext: EcsImageResolutionContext | undefined =
+      await buildEcsImageResolutionContext(target, stacks, options, stateProvider, {
+        suppressStateWarning: true,
+      });
+    return resolveEcsServiceTarget(target, stacks, imageContext, {
+      suppressLoadBalancerWarning: true,
+    });
+  } catch (err) {
+    logger.debug(
+      `Service peek failed for ${displayStackName(target)}: ${err instanceof Error ? err.message : String(err)}.`
+    );
+    return undefined;
+  } finally {
+    if (stateProvider) stateProvider.dispose();
+  }
+}
+
+/**
+ * #1038 — the platform an `--image-override` is rebuilt for on a `--watch`
+ * reload: the one the re-synthesized task runs as (`--platform` >
+ * `RuntimePlatform`), resolved exactly as the boot does. When the fresh
+ * resolution fails, the platform the LIVE replicas run as (`livePlatform`).
+ * Exported for unit testing.
+ */
+export async function reloadPlatformFor(args: {
+  target: string;
+  stacks: StackInfo[];
+  options: EcsServiceEmulatorOptions;
+  extraStateProviders: ExtraStateProviders | undefined;
+  logger: ReturnType<typeof getLogger>;
+  livePlatform: string | undefined;
+  /** Test seam; defaults to {@link peekServiceForTarget}. */
+  peek?: typeof peekServiceForTarget;
+}): Promise<string | undefined> {
+  if (args.options.platform) return args.options.platform;
+  const peek = args.peek ?? peekServiceForTarget;
+  const service = await peek(
+    args.target,
+    args.stacks,
+    args.options,
+    args.extraStateProviders,
+    args.logger
+  );
+  return service ? resolveEcsTaskPlatform(service.task, undefined) : args.livePlatform;
+}
+
+/**
  * Issue #238 — boot-time `--image-override` resolution + build pass.
  * Walks every booted service target's representative container image
  * to identify the pinned set (ECR / public-registry pin — the same
@@ -3376,36 +3504,14 @@ async function resolveAndBuildImageOverrides(args: {
   // a public-registry pin in the resolved template.
   const resolvedForPeek: Array<{ target: string; service: ResolvedEcsService }> = [];
   for (const target of perTarget) {
-    const candidate = pickCandidateStack(target, stacks);
-    const stateProvider = createLocalStateProvider(
+    const service = await peekServiceForTarget(
+      target,
+      stacks,
       options,
-      candidate?.stackName ?? '',
-      await resolveCfnFallbackRegion(options, candidate?.region),
       extraStateProviders,
-      { workload: UNNAMED_WORKLOAD }
+      logger
     );
-    let imageContext: EcsImageResolutionContext | undefined;
-    let service: ResolvedEcsService | undefined;
-    try {
-      // Suppress the "needs deployed state" WARN here: this is the pre-boot
-      // classification peek (its own errors are DEBUG, line below), and the
-      // real boot path emits the WARN once. Without this the user sees it twice.
-      imageContext = await buildEcsImageResolutionContext(target, stacks, options, stateProvider, {
-        suppressStateWarning: true,
-      });
-      service = resolveEcsServiceTarget(target, stacks, imageContext, {
-        suppressLoadBalancerWarning: true,
-      });
-    } catch (err) {
-      logger.debug(
-        `--image-override peek failed for ${displayStackName(target)}: ${err instanceof Error ? err.message : String(err)}.`
-      );
-      continue;
-    } finally {
-      if (stateProvider) stateProvider.dispose();
-    }
-    if (!service) continue;
-    resolvedForPeek.push({ target, service });
+    if (service) resolvedForPeek.push({ target, service });
   }
   const pinnedEntries = listPinnedTargets(resolvedForPeek);
   const pinnedTargets: string[] = pinnedEntries.map((e) => e.target);
@@ -3498,7 +3604,16 @@ async function resolveAndBuildImageOverrides(args: {
   // from the freshly-built image. Without retention, the reload reuses
   // the stale boot-time tag and the user's source edit silently never
   // reaches the running container.
-  const tags = await runImageOverrideBuilds(overrides);
+  // #1038 — each override is built for the platform its service's task RUNS
+  // as (`--platform` > `RuntimePlatform`), the value the runner hands to
+  // `docker run`.
+  const platformByTarget = new Map(
+    resolvedForPeek.map(({ target, service }) => [
+      target,
+      resolveEcsTaskPlatform(service.task, options.platform),
+    ])
+  );
+  const tags = await runImageOverrideBuilds(overrides, platformByTarget);
   return { tags, overrides };
 }
 

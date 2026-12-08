@@ -1151,15 +1151,7 @@ async function serveStartApi(
     // ran the local build or ECR pull before this point), so the
     // ContainerPool can `docker run` against it without any further
     // pull step.
-    const distinctImages = new Set<string>();
-    for (const spec of specs.values()) {
-      if (spec.kind === 'zip') {
-        distinctImages.add(resolveRuntimeImage(spec.lambda.runtime));
-      }
-    }
-    for (const image of distinctImages) {
-      await pullImage(image, options.pull === false);
-    }
+    await prepullZipBaseImages(specs.values(), options.pull === false);
 
     return {
       routes: routesWithAuth,
@@ -2910,6 +2902,28 @@ export async function buildContainerSpec(args: {
 }
 
 /**
+ * Pull every distinct ZIP base image the pool will run, once per image AND
+ * platform: each pull fetches the variant the pool's `docker run --platform`
+ * runs (#1038), so an arm64 and an x86_64 Lambda on the same runtime pull both
+ * variants. Exported for unit testing.
+ */
+export async function prepullZipBaseImages(
+  specs: Iterable<ContainerSpec>,
+  skipPull: boolean
+): Promise<void> {
+  const distinct = new Map<string, { image: string; platform: string }>();
+  for (const spec of specs) {
+    if (spec.kind !== 'zip') continue;
+    const image = resolveRuntimeImage(spec.lambda.runtime);
+    const platform = architectureToPlatform(spec.lambda.architecture);
+    distinct.set(`${image}\0${platform}`, { image, platform });
+  }
+  for (const { image, platform } of distinct.values()) {
+    await pullImage(image, skipPull, platform);
+  }
+}
+
+/**
  * Resolve a container Lambda's local docker image — local build from
  * `cdk.out` asset manifest first, ECR-pull fallback when the asset
  * manifest has no matching entry. Mirrors `cdkl invoke`'s
@@ -2950,6 +2964,8 @@ export async function resolveContainerImageForStartApi(
   logger.info(`No matching cdk.out asset for ${lambda.imageUri}; falling back to ECR pull...`);
   const imageRef = await pullEcrImage(lambda.imageUri, {
     skipPull,
+    // The variant the pool's `docker run --platform` runs (#1038).
+    platform: architectureToPlatform(lambda.architecture),
     workload: { logicalId: lambda.logicalId, cdkPath: readCdkPathOrUndefined(lambda.resource) },
     ...(profile !== undefined && { profile }),
     ...(options?.ecrRoleArn !== undefined && { ecrRoleArn: options.ecrRoleArn }),

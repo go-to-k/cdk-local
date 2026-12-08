@@ -39,6 +39,7 @@ vi.mock('../../../src/utils/docker-cmd.js', async () => {
 
 import {
   architectureToPlatform,
+  platformTagSuffix,
   buildContainerImage,
   resetEmulationWarningsForTesting,
   warnIfEmulatedPlatform,
@@ -66,6 +67,14 @@ describe('architectureToPlatform', () => {
   });
   it('maps arm64 to linux/arm64', () => {
     expect(architectureToPlatform('arm64')).toBe('linux/arm64');
+  });
+});
+
+describe('platformTagSuffix (#1038)', () => {
+  it('renders a tag-safe suffix, empty for no platform', () => {
+    expect(platformTagSuffix('linux/arm64')).toBe('-arm64');
+    expect(platformTagSuffix('linux/arm64/v8')).toBe('-arm64-v8');
+    expect(platformTagSuffix(undefined)).toBe('');
   });
 });
 
@@ -360,6 +369,28 @@ describe('buildContainerImage', () => {
           { architecture: 'x86_64', noBuild: true }
         )
       ).rejects.toThrow(/not in local registry.*--no-build is set/);
+    });
+
+    it('builds and keys the tag by an explicit platform override (#1038)', async () => {
+      const source = { source: { directory: 'asset.override' } };
+      const amd = await buildContainerImage(source, '/cdk.out', { architecture: 'arm64', noBuild: true });
+      const sameAsAmd = await buildContainerImage(source, '/cdk.out', {
+        architecture: 'x86_64',
+        noBuild: true,
+      });
+      const v7 = await buildContainerImage(source, '/cdk.out', {
+        architecture: 'arm64',
+        platform: 'linux/arm/v7',
+        noBuild: true,
+      });
+      const amdViaPlatform = await buildContainerImage(source, '/cdk.out', {
+        architecture: 'arm64',
+        platform: 'linux/amd64',
+        noBuild: true,
+      });
+      // `platform: linux/amd64` is the x86_64 build, whatever `architecture` says.
+      expect(amdViaPlatform).toBe(sameAsAmd);
+      expect(new Set([amd, sameAsAmd, v7]).size).toBe(3);
     });
 
     it('never matches an image built for the other architecture (#1037)', async () => {

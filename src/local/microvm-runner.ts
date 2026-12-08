@@ -7,6 +7,7 @@ import { CdkLocalError, LocalInvokeBuildError } from '../utils/error-handler.js'
 import { displayToolOutput } from '../utils/ident-display.js';
 import { getLogger } from '../utils/logger.js';
 import { getEmbedConfig } from './embed-config.js';
+import { platformTagSuffix } from './docker-image-builder.js';
 import { removeContainer } from './docker-runner.js';
 import { probeHttp } from './web-function-runner.js';
 import {
@@ -35,9 +36,13 @@ const execFileAsync = promisify(execFile);
 /** The default deadline of the `/terminate` hook when `TerminateTimeoutInSeconds` is unset. */
 export const DEFAULT_TERMINATE_HOOK_TIMEOUT_MS = 10_000;
 
-/** The deterministic local tag of a MicroVM image, keyed by its code asset's hash. */
-export function microvmImageTag(artifact: MicrovmCodeArtifact): string {
-  return `${getEmbedConfig().resourceNamePrefix}-microvm-${artifact.assetHash.slice(0, 16).toLowerCase()}`;
+/**
+ * The deterministic local tag of a MicroVM image, keyed by its code asset's
+ * hash and the build platform (#1038), so builds for two architectures never
+ * share a tag.
+ */
+export function microvmImageTag(artifact: MicrovmCodeArtifact, platform?: string): string {
+  return `${getEmbedConfig().resourceNamePrefix}-microvm-${artifact.assetHash.slice(0, 16).toLowerCase()}${platformTagSuffix(platform)}`;
 }
 
 /**
@@ -51,7 +56,7 @@ export async function buildMicrovmImage(opts: {
   /** `--no-build-cache`: build with `--no-cache`. */
   noCache: boolean;
 }): Promise<string> {
-  const tag = microvmImageTag(opts.artifact);
+  const tag = microvmImageTag(opts.artifact, opts.platform);
   const parent = dirname(opts.artifact.contextDir);
   getLogger().info(
     `Building MicroVM image ${tag}${opts.platform ? ` (platform=${opts.platform})` : ''}...`

@@ -1111,7 +1111,11 @@ function makeEntryFromPath(
  * programming error (or the Dockerfile vanished between resolve and
  * build, which is a race the user wants to know about).
  */
-export function buildImageOverrideTag(serviceTarget: string, entry: ImageOverrideEntry): string {
+export function buildImageOverrideTag(
+  serviceTarget: string,
+  entry: ImageOverrideEntry,
+  platform?: string
+): string {
   const hash = createHash('sha256');
   hash.update('dockerfile=');
   hash.update(entry.dockerfile);
@@ -1151,6 +1155,13 @@ export function buildImageOverrideTag(serviceTarget: string, entry: ImageOverrid
     hash.update('\0context=');
     hash.update(entry.contextDir);
   }
+  // #1038 — the `--platform` the image is built for, so `docker run` never
+  // reuses an override built for another architecture. Hashed only when
+  // set, so a host-arch build keeps the tag it had before.
+  if (platform !== undefined) {
+    hash.update('\0platform=');
+    hash.update(platform);
+  }
   const svcSlug = serviceTarget
     .replace(/[^A-Za-z0-9]+/g, '-')
     .slice(0, 24)
@@ -1188,7 +1199,14 @@ export function buildImageOverrideTag(serviceTarget: string, entry: ImageOverrid
  * value — a cleanup-step error never replaces it.
  */
 export async function runImageOverrideBuilds(
-  overrides: ImageOverrideMap
+  overrides: ImageOverrideMap,
+  /**
+   * #1038 — per target, the docker platform its task RUNS as (resolved by
+   * `resolveEcsTaskPlatform`: `--platform` > `RuntimePlatform`). The build
+   * uses the same value and keys the tag by it. Absent / `undefined` for a
+   * target: no `--platform` (the host's architecture), as before.
+   */
+  platformByTarget?: ReadonlyMap<string, string | undefined>
 ): Promise<Map<string, string>> {
   const logger = getLogger();
   const out = new Map<string, string>();
@@ -1198,8 +1216,10 @@ export async function runImageOverrideBuilds(
   // `builtTags` is the rollback bookkeeping.
   const builtTags: string[] = [];
   for (const [target, entry] of overrides.entries()) {
-    const tag = buildImageOverrideTag(target, entry);
+    const platform = platformByTarget?.get(target);
+    const tag = buildImageOverrideTag(target, entry, platform);
     const args: string[] = ['build', '--tag', tag, '--file', entry.dockerfile];
+    if (platform !== undefined) args.push('--platform', platform);
     for (const [k, v] of entry.buildArgs.entries()) {
       args.push('--build-arg', `${k}=${v}`);
     }
