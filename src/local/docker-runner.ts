@@ -1050,6 +1050,7 @@ export function appendEnvFlags(
   // env cannot carry stays on the argv rather than being dropped, since the
   // user asked for it.
   const expandedKeys = envVarsExpandedKeys();
+  const filledOnArgv: string[] = [];
   for (const [k, v] of Object.entries(env)) {
     const expanded = expandedKeys.has(k) && !isMalformedEnvKey(k) && !isDockerClientEnvKey(k);
     if (sensitiveKeys.has(k) || expanded) {
@@ -1063,9 +1064,40 @@ export function appendEnvFlags(
       defineOwnKey(passthrough, k, v);
     } else {
       args.push('-e', `${k}=${v}`);
+      if (expandedKeys.has(k)) filledOnArgv.push(k);
     }
   }
+  warnFilledOnArgv(filledOnArgv);
   return { passthrough, collisions };
+}
+
+/** `${NAME}`-filled keys already warned about by {@link warnFilledOnArgv} in this process. */
+const filledOnArgvWarned = new Set<string>();
+
+/** Test-only: forget which keys {@link warnFilledOnArgv} warned about. */
+export function resetFilledOnArgvWarningsForTest(): void {
+  filledOnArgvWarned.clear();
+}
+
+/**
+ * Warn, once per process per key, that an `--env-vars` value a `${NAME}`
+ * reference filled went onto the `docker run` command line after all: its
+ * name is one the container client reads (`HTTPS_PROXY`, `DOCKER_*`, ...) or
+ * cannot travel without its value, so it could not be kept off the command
+ * line (go-to-k/cdkd#7993). A proxy URL with a password is the likely case.
+ * Names only, never a value.
+ */
+function warnFilledOnArgv(keys: readonly string[]): void {
+  const fresh = [...new Set(keys)].filter((k) => !filledOnArgvWarned.has(k));
+  if (fresh.length === 0) return;
+  for (const k of fresh) filledOnArgvWarned.add(k);
+  getLogger().warn(
+    `--env-vars value(s) ${fresh.map((k) => displayIdent(k)).join(', ')} came from the ` +
+      `environment through \${NAME} but are passed on the docker run command line, where other ` +
+      `local processes can read them: the name is one the container client reads itself ` +
+      `(such as HTTPS_PROXY), or cannot travel without its value. If the value is a secret, give ` +
+      `the variable another name.`
+  );
 }
 
 /**

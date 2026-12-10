@@ -2,6 +2,7 @@ import { afterEach, describe, it, expect, vi } from 'vite-plus/test';
 import {
   appendEnvFlags,
   execEnvForSecrets,
+  resetFilledOnArgvWarningsForTest,
   redactAwsCredentialsInArgs,
   SENSITIVE_ENV_KEYS,
 } from '../../../src/local/docker-runner.js';
@@ -9,6 +10,7 @@ import {
   expandEnvVarsReferences,
   resetEnvVarsFileTextsForTest,
 } from '../../../src/local/env-resolver.js';
+import { getLogger } from '../../../src/utils/logger.js';
 
 describe('appendEnvFlags', () => {
   it('routes sensitive keys through the value-less `-e KEY` form, others inline', () => {
@@ -189,7 +191,9 @@ describe('execEnvForSecrets docker-client / malformed key guard (issue #772)', (
 describe('appendEnvFlags: --env-vars values filled by ${NAME} (go-to-k/cdkd#7993)', () => {
   afterEach(() => {
     resetEnvVarsFileTextsForTest();
+    resetFilledOnArgvWarningsForTest();
     vi.unstubAllEnvs();
+    vi.restoreAllMocks();
   });
 
   it('keeps an expanded value off the argv without the caller listing it', () => {
@@ -208,13 +212,22 @@ describe('appendEnvFlags: --env-vars values filled by ${NAME} (go-to-k/cdkd#7993
     expect(collisions).toEqual([]);
   });
 
-  it('delivers an expanded value whose name the spawn env cannot carry on the argv', () => {
-    vi.stubEnv('CDKL_TEST_PW', '/opt/bin');
-    expandEnvVarsReferences(JSON.stringify({ app: { PATH: '${CDKL_TEST_PW}' } }));
+  it('delivers an expanded value whose name the spawn env cannot carry on the argv, warning once by name', () => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    vi.stubEnv('CDKL_TEST_PW', 'http://user:pw@proxy:3128');
+    expandEnvVarsReferences(JSON.stringify({ app: { HTTPS_PROXY: '${CDKL_TEST_PW}' } }));
     const args: string[] = [];
-    const { passthrough, collisions } = appendEnvFlags(args, { PATH: '/opt/bin' }, new Set());
-    expect(args).toEqual(['-e', 'PATH=/opt/bin']);
+    const env = { HTTPS_PROXY: 'http://user:pw@proxy:3128' };
+    const { passthrough, collisions } = appendEnvFlags(args, env, new Set());
+    expect(args).toEqual(['-e', 'HTTPS_PROXY=http://user:pw@proxy:3128']);
     expect(passthrough).toEqual({});
     expect(collisions).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    const text = String(warn.mock.calls[0]?.[0]);
+    expect(text).toContain('HTTPS_PROXY');
+    expect(text).toContain('passed on the docker run command line');
+    expect(text).not.toContain('user:pw');
+    appendEnvFlags([], env, new Set());
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 });
