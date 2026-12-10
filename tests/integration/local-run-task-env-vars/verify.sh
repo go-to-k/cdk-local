@@ -55,6 +55,8 @@ fi
 #   - DROP_ME       : null -> CLEAR the template key
 #   - __proto__     : a key literally named `__proto__` must be delivered, not
 #                     dropped by Object.prototype's setter (issue #769)
+#   - FROM_ENV / EMBEDDED : `${NAME}` expanded from cdkl's own environment
+#                     (go-to-k/cdkd#7993); LITERAL_REF : `$${NAME}` escape
 # (KEEP_ME is intentionally NOT mentioned so it survives from the template.)
 ENV_FILE=$(mktemp)
 OUT_FILE=$(mktemp)
@@ -63,7 +65,10 @@ cat > "${ENV_FILE}" <<'JSON'
   "Parameters": {
     "ADDED_BY_FLAG": "added-value",
     "DROP_ME": null,
-    "__proto__": "proto-added"
+    "__proto__": "proto-added",
+    "FROM_ENV": "${CDKL_INTEG_FROM_ENV}",
+    "EMBEDDED": "pre-${CDKL_INTEG_FROM_ENV}-post",
+    "LITERAL_REF": "$${CDKL_INTEG_FROM_ENV}"
   }
 }
 JSON
@@ -71,7 +76,7 @@ JSON
 echo "==> Running env-probe task with --env-vars overlay"
 # Run synchronously so `cdkl run-task` waits for the essential container to
 # exit; the env dump lands on stdout with the [probe] prefix.
-${CDKL} run-task CdkLocalRunTaskEnvVarsFixture/EnvProbeTask \
+CDKL_INTEG_FROM_ENV=from-env-value ${CDKL} run-task CdkLocalRunTaskEnvVarsFixture/EnvProbeTask \
   --env-vars "${ENV_FILE}" --no-pull --container-host 127.0.0.1 \
   > "${OUT_FILE}" 2>&1
 
@@ -105,5 +110,24 @@ if grep -q 'DROP_ME=null' "${OUT_FILE}"; then
   dump_and_fail "DROP_ME was stringified to \"null\" instead of being deleted"
 fi
 
+echo "==> Asserting \${NAME} references were expanded from cdkl's environment (go-to-k/cdkd#7993)"
+grep -q '\[probe\] FROM_ENV=from-env-value$' "${OUT_FILE}" \
+  || dump_and_fail "expected '[probe] FROM_ENV=from-env-value' (whole-value reference)"
+grep -q '\[probe\] EMBEDDED=pre-from-env-value-post$' "${OUT_FILE}" \
+  || dump_and_fail "expected '[probe] EMBEDDED=pre-from-env-value-post' (embedded reference)"
+grep -qF '[probe] LITERAL_REF=${CDKL_INTEG_FROM_ENV}' "${OUT_FILE}" \
+  || dump_and_fail "expected '[probe] LITERAL_REF=\${CDKL_INTEG_FROM_ENV}' (\$\${NAME} escape)"
+
+echo "==> Asserting an unset reference refuses the run without starting the container"
+if env -u CDKL_INTEG_FROM_ENV ${CDKL} run-task CdkLocalRunTaskEnvVarsFixture/EnvProbeTask \
+  --env-vars "${ENV_FILE}" --no-pull --container-host 127.0.0.1 > "${OUT_FILE}" 2>&1; then
+  dump_and_fail "run-task succeeded although CDKL_INTEG_FROM_ENV is unset"
+fi
+grep -q 'references the environment variable CDKL_INTEG_FROM_ENV, which is not set' "${OUT_FILE}" \
+  || dump_and_fail "expected the unset-reference error naming CDKL_INTEG_FROM_ENV"
+if grep -q '\[probe\]' "${OUT_FILE}"; then
+  dump_and_fail "the container ran although the --env-vars file could not be expanded"
+fi
+
 echo ""
-echo "==> local-run-task-env-vars test passed (add / __proto__ / keep / null-clear)"
+echo "==> local-run-task-env-vars test passed (add / __proto__ / keep / null-clear / \${NAME})"

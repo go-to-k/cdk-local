@@ -109,7 +109,9 @@ Shared across all subcommands:
   to iterate faster.
 - `--env-vars <file>` — SAM-compatible JSON override:
   `{"LogicalId":{"KEY":"VALUE"}, "Parameters":{...}}`. `null` clears a
-  key. Top-level keys accept the **CFn logical ID** (exact match) OR
+  key. `${NAME}` in a value is replaced with cdk-local's own environment
+  variable `NAME` (unset is an error; `$${NAME}` is the literal `${NAME}`).
+  Top-level keys accept the **CFn logical ID** (exact match) OR
   the **CDK construct path** from `Metadata['aws:cdk:path']`
   (prefix-matched, so `MyStack/Fn` also catches
   `MyStack/Fn/Resource`); for ECS containers the key is the
@@ -711,7 +713,7 @@ valid one.
 | --- | --- | --- |
 | `-e, --event <file>` | `{}` | JSON event payload file. |
 | `--event-stdin` | off | Read event JSON from stdin (mutually exclusive with `--event`). |
-| `--env-vars <file>` | — | JSON env-var overrides, SAM-compatible shape: `{"LogicalId":{"KEY":"VALUE"}}` plus an optional top-level `"Parameters"` block applied to every invoke. `null` clears a key. |
+| `--env-vars <file>` | — | JSON env-var overrides, SAM-compatible shape: `{"LogicalId":{"KEY":"VALUE"}}` plus an optional top-level `"Parameters"` block applied to every invoke. `null` clears a key. `${NAME}` in a value reads cdk-local's own environment variable `NAME` (unset is an error; `$${NAME}` is the literal text). |
 | `--no-pull` | off | Skip `docker pull`. Semantics differ by code path: **ZIP Lambdas** — skip pulling the public Lambda base image. **Container Lambdas, local-build path** — no-op for the image itself (docker build's default does not refresh the FROM cache). **Container Lambdas, ECR-pull fallback** — skip `docker pull` AND error if the image is not in the local cache (re-run without `--no-pull` or pre-pull manually). **Either kind of container Lambda** — also skip pulling the image the Runtime Interface Emulator is copied out of (see [Images without the Runtime Interface Emulator](#images-without-the-runtime-interface-emulator)). |
 | `--no-build` | off | Skip `docker build` on the **Container Lambdas, local-build path** (`Code.ImageUri`). Requires the deterministic `cdkl-invoke-<hash>` tag to already be in the local docker registry from a prior `cdkl invoke` (or manual `docker build`); errors clearly when missing. **No-op for ZIP Lambdas** (no docker build runs there) AND for the **Container Lambdas, ECR-pull fallback** (use `--no-pull` to control that path). Compatible with `--no-pull`. |
 | `--ecr-role-arn <arn>` | — | Role ARN to assume before authenticating against ECR on the **Container Lambdas, ECR-pull fallback** path. Issues `sts:AssumeRole` via the CLI's resolved credentials (honoring `--profile`) and uses the resulting temp creds for `ecr:GetAuthorizationToken` + `docker pull`. Required for cross-account pulls when the caller's identity does not already have direct cross-account access. Same-account / same-region pulls do not need this flag; cross-account without the flag falls back to the caller's credentials (succeeds when an IAM resource policy on the ECR repo grants the caller directly, else AWS surfaces `AccessDenied`). No-op when `--no-pull` is set. |
