@@ -295,7 +295,7 @@ importers:
         version: 2.1.0
       ws:
         specifier: ^8.20.0
-        version: 8.22.2
+        version: 8.23.1
     devDependencies:
       '@types/graphlib':
         specifier: ^2.1.12
@@ -330,6 +330,1160 @@ importers:
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
+
+  assets/demo-gif/sample-app:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.260.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      aws-cdk:
+        specifier: ^2.169.0
+        version: 2.1149.0
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-ecs-assume-role:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-ecs-service-connect:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.260.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-agentcore:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.257.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-agentcore-from-cfn:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.257.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-agentcore-froms3:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.257.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-agentcore-froms3-from-cfn:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.257.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-assume-role:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-buildkit:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-container:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-dotnet:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-from-cfn-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-from-cfn-stack-large-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-from-cfn-stack-multi-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-java:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-layers:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-nested-stack-from-cfn-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-provided:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-python:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-ruby:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-invoke-stage:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-list:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-nested-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-run-task:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-run-task-awsvpc:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-run-task-ecr-pull:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-run-task-env-vars:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-run-task-from-cfn-stack-producer-secret:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-run-task-multi-container:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-agentcore:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.257.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb-auth:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb-auth-jwks:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb-cognito-from-cfn-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb-https:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb-lambda:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb-redirect:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb-routing:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb-routing-conditions:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb-watch:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-alb-websocket:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.2
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+      ws:
+        specifier: ^8.21.0
+        version: 8.23.1
+
+  tests/integration/local-start-alb-weighted:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-api:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-api-all-stacks:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-api-cognito-jwt:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-api-container:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-api-from-cfn-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-api-http-proxy:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-api-rest-v1-non-proxy:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-api-user-pool-authorizer:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-api-watch:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-api-websocket:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+      ws:
+        specifier: ^8.18.0
+        version: 8.23.1
+
+  tests/integration/local-start-cloudfront:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.274.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-cloudfront-edge:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-cloudfront-extbucket-from-cfn-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-cloudfront-kvs-from-cfn-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-cloudfront-lambda-url:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-cloudfront-lambda-url-from-cfn-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-cloudfront-s3-from-cfn-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-microvm:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.274.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-microvm-from-cfn:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.274.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      aws-cdk:
+        specifier: 2.1145.0
+        version: 2.1145.0
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-service:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-service-image-override:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-service-watch:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-service-watch-fast:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-service-watch-multi:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-web-function:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.274.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-start-web-function-from-cfn:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.274.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      aws-cdk:
+        specifier: 2.1145.0
+        version: 2.1145.0
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-studio:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
+
+  tests/integration/local-studio-from-cfn-stack:
+    dependencies:
+      aws-cdk-lib:
+        specifier: ^2.169.0
+        version: 2.276.0(constructs@10.8.1)
+      constructs:
+        specifier: ^10.0.0
+        version: 10.8.1
+    devDependencies:
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      typescript:
+        specifier: ^5.0.0
+        version: 5.9.3
 
 packages:
 
@@ -1176,6 +2330,9 @@ packages:
   '@types/jsdom@28.0.3':
     resolution: {integrity: sha512-/HQ2uFoetFTXuye8vzIcHw2z6Fwi7Hi/qcgC+RoS9NCyewiqxhVGqlG+ViGB6lkax481R6dmhf1I7lIGlzJStQ==}
 
+  '@types/node@20.19.43':
+    resolution: {integrity: sha512-6oYBAi5ikg4Pl+kGsoYtawUMBT2zZMCvPNF7pVLnHZfd1zf38DRiWn/gT01RYCdUqkv7Fhr+C9ot4/tb+2sVvA==}
+
   '@types/node@22.20.5':
     resolution: {integrity: sha512-U2+DNr+wSjpsTS/wZGYHq7GcwfuSmKiKvoPvK22zwTlRhU91yOniN4qRR5KhIjvif7ysw/dz/hKmfDH0Ris4aA==}
 
@@ -1611,6 +2768,16 @@ packages:
       - semver
       - yaml
       - mime-types
+
+  aws-cdk@2.1145.0:
+    resolution: {integrity: sha512-kV3vJCQX5XvlyVvmRHH79Nn2kOmDicN1WSFGkSaZXsNaDdNj2Re25yehsp+L2ixv0VCm0/HLLmYSoehmVPDkJg==}
+    engines: {node: '>= 18.0.0'}
+    hasBin: true
+
+  aws-cdk@2.1149.0:
+    resolution: {integrity: sha512-Cj6iGj/lVCf8iSFNZeSjpTbh42yO1uINg9pSYcBJ3wfTwWRk0xQGu2YAi/iON+RWEWGJlJNT+TNewBx05Wd9Sw==}
+    engines: {node: '>= 18.0.0'}
+    hasBin: true
 
   base64-js@1.5.1:
     resolution: {integrity: sha512-AKpaYlHn8t4SVbOHCy+b5+KKgvR4vrsD8vbvrbiQJps7fKDTkjkDry6ji0rUJjC0kzbNePLwzxq8iypo41qeWA==}
@@ -2310,6 +3477,11 @@ packages:
   tslib@2.9.1:
     resolution: {integrity: sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==}
 
+  typescript@5.9.3:
+    resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
+    engines: {node: '>=14.17'}
+    hasBin: true
+
   typescript@7.0.2:
     resolution: {integrity: sha512-8FYau96o3NKOhbjKi/qNvG/W5jhzxkbdm5sj9AbZ/5T5sWqn3hJgLfGx27sRKZWTvyzCP8dLRBTf5tBTSRVUNA==}
     engines: {node: '>=16.20.0'}
@@ -2432,8 +3604,8 @@ packages:
     resolution: {integrity: sha512-YVGIj2kamLSTxw6NsZjoBxfSwsn0ycdesmc4p+Q21c5zPuZ1pl+NfxVdxPtdHvmNVOQ6XSYG4AUtyt/Fi7D16Q==}
     engines: {node: '>=10'}
 
-  ws@8.22.2:
-    resolution: {integrity: sha512-/rEZ2ejown2N5gxVTHUu9bVVC7ttu0/Tgzf5hbTOixR3Fs7mbbXgn2DbdbcKgJOmpQMtrIUWivtYuVMnp/W/yA==}
+  ws@8.23.1:
+    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -3528,6 +4700,10 @@ snapshots:
       parse5: 8.1.1
       undici-types: 7.30.2
 
+  '@types/node@20.19.43':
+    dependencies:
+      undici-types: 6.21.0
+
   '@types/node@22.20.5':
     dependencies:
       undici-types: 6.21.0
@@ -3621,7 +4797,7 @@ snapshots:
       sirv: 3.0.2
       tinyrainbow: 3.2.0
       vitest: 5.1.0(@types/node@22.20.5)(@vitest/browser-preview@5.1.0)(@vitest/ui@5.1.0)(@voidzero-dev/vite-plus-core@1.6.0(@types/node@22.20.5)(typescript@7.0.2)(yaml@2.9.1))(jsdom@31.0.0)
-      ws: 8.22.2
+      ws: 8.23.1
     transitivePeerDependencies:
       - bufferutil
       - msw
@@ -3798,6 +4974,10 @@ snapshots:
       '@aws-cdk/asset-node-proxy-agent-v6': 2.1.3
       '@aws-cdk/cloud-assembly-schema': 55.6.0
       constructs: 10.8.1
+
+  aws-cdk@2.1145.0: {}
+
+  aws-cdk@2.1149.0: {}
 
   base64-js@1.5.1: {}
 
@@ -4419,6 +5599,8 @@ snapshots:
 
   tslib@2.9.1: {}
 
+  typescript@5.9.3: {}
+
   typescript@7.0.2:
     optionalDependencies:
       '@typescript/typescript-aix-ppc64': 7.0.2
@@ -4576,7 +5758,7 @@ snapshots:
       string-width: 4.2.3
       strip-ansi: 6.0.1
 
-  ws@8.22.2: {}
+  ws@8.23.1: {}
 
   xml-name-validator@5.0.0: {}
 
