@@ -755,10 +755,12 @@ async function runDetachedContainer(opts: DockerRunOptions): Promise<string> {
 
   // Under finch's Lima VM the value-less `-e KEY` flags do not keep the value
   // off argv (#749): refuse a caller-marked secret unless the operator opted
-  // in, and warn about the rest (the AWS credential set).
+  // in, and warn about the rest (the AWS credential set). An `--env-vars`
+  // value a `${NAME}` reference filled counts as caller-marked (go-to-k/cdkd#7993).
   const forwardedKeys = Object.keys(passthroughEnv);
+  const expandedKeys = envVarsExpandedKeys();
   const refusal = finchSecretArgvRefusal(
-    forwardedKeys.filter((k) => opts.sensitiveEnvKeys?.has(k)),
+    forwardedKeys.filter((k) => opts.sensitiveEnvKeys?.has(k) || expandedKeys.has(k)),
     { label: 'Container for image', name: opts.image }
   );
   if (refusal !== undefined) throw new DockerRunnerError(refusal);
