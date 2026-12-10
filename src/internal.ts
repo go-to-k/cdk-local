@@ -105,7 +105,12 @@ export {
  * warn-and-drop unless `--from-*` substituted them upstream). Exposed only as
  * the consuming host's `import` statements require them.
  */
-export { readEnvVarsFileText, resolveEnvVars, type EnvOverrideFile } from './local/env-resolver.js';
+export {
+  envVarsExpandedKeys,
+  readEnvVarsFileText,
+  resolveEnvVars,
+  type EnvOverrideFile,
+} from './local/env-resolver.js';
 
 /**
  * `start-api` per-API Stage selection — builds the stage map and attaches

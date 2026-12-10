@@ -4,7 +4,9 @@ import * as path from 'node:path';
 import { afterEach, describe, it, expect, vi } from 'vite-plus/test';
 import {
   expandEnvVarsReferences,
+  envVarsExpandedKeys,
   readEnvVarsFileText,
+  resetEnvVarsFileTextsForTest,
   resolveEnvVars,
   type EnvOverrideFile,
 } from '../../../src/local/env-resolver.js';
@@ -319,7 +321,19 @@ describe('resolveEnvVars own-key writes (issue #769)', () => {
 
 describe('--env-vars ${NAME} references (go-to-k/cdkd#7993)', () => {
   afterEach(() => {
+    resetEnvVarsFileTextsForTest();
     vi.unstubAllEnvs();
+  });
+
+  it('records each variable a reference filled, not an escaped or literal one', () => {
+    vi.stubEnv('CDKL_TEST_PW', 'pw');
+    expandEnvVarsReferences(
+      JSON.stringify({
+        Parameters: { URL: 'x${CDKL_TEST_PW}' },
+        app: { A: '${CDKL_TEST_PW}', B: '$${CDKL_TEST_PW}', C: 'plain' },
+      })
+    );
+    expect([...envVarsExpandedKeys()].sort()).toEqual(['A', 'URL']);
   });
 
   it('replaces a reference with the process environment variable', () => {
