@@ -22,6 +22,9 @@ const { runDetached } = await import('../../../src/local/docker-runner.js');
 const { resetFinchArgvWarningsForTest } = await import('../../../src/utils/docker-cmd.js');
 const { getLogger } = await import('../../../src/utils/logger.js');
 const { displayUntrustedValue } = await import('../../../src/utils/assembly-path.js');
+const { expandEnvVarsReferences, resetEnvVarsFileTextsForTest } = await import(
+  '../../../src/local/env-resolver.js'
+);
 
 describe('runDetached under finch on macOS (issue #749)', () => {
   const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -78,6 +81,24 @@ describe('runDetached under finch on macOS (issue #749)', () => {
       expect(err.message).not.toContain(v);
     }
     expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses an --env-vars value a ${NAME} reference filled, unmarked by the caller (go-to-k/cdkd#7993)', async () => {
+    process.env['CDKL_TEST_PW'] = 'expanded-secret';
+    try {
+      expandEnvVarsReferences(JSON.stringify({ app: { DB_PASSWORD: '${CDKL_TEST_PW}' } }));
+      const { sensitiveEnvKeys: _unmarked, ...unmarked } = withSecret;
+      const err = await runDetached({
+        ...unmarked,
+        env: { ...unmarked.env, DB_PASSWORD: 'expanded-secret' },
+      }).catch((e: unknown) => e as Error);
+      expect(err.message).toMatch(/refusing to forward secret\(s\) DB_PASSWORD under CDK_DOCKER=finch/);
+      expect(err.message).not.toContain('expanded-secret');
+      expect(execFileMock).not.toHaveBeenCalled();
+    } finally {
+      delete process.env['CDKL_TEST_PW'];
+      resetEnvVarsFileTextsForTest();
+    }
   });
 
   it('forwards the secret when opted in, and warns naming keys but not values', async () => {

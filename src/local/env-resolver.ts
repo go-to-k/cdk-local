@@ -35,6 +35,7 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import * as path from 'node:path';
+import { displayIdent } from '../utils/ident-display.js';
 import { defineOwnKey } from '../utils/own-keys.js';
 
 /** The text of each pipe-backed `--env-vars` path read so far, by path. */
@@ -50,8 +51,18 @@ const pipeTexts = new Map<string, string>();
  *
  * Host-side use case: a host CLI reading `--env-vars` for a command that
  * cdk-local also scans reads it through this.
+ *
+ * A `${NAME}` reference in a variable's value is replaced with the cdk-local
+ * process's own environment variable `NAME` (go-to-k/cdkd#7993), so a
+ * committed file can name a credential without holding it. Every reader of
+ * the file goes through here, so every command and the mixed-mode scan see
+ * the same expanded values. See {@link expandEnvVarsReferences}.
  */
 export function readEnvVarsFileText(filePath: string): string {
+  return expandEnvVarsReferences(readRawEnvVarsFileText(filePath));
+}
+
+function readRawEnvVarsFileText(filePath: string): string {
   // A descriptor path (`/dev/stdin`, `/dev/fd/N`, `/proc/self/fd/N`) is read
   // once even when it names a regular file (`--env-vars /dev/stdin < env.json`):
   // reopening it shares the descriptor's offset, so a second read is empty.
@@ -69,9 +80,87 @@ export function readEnvVarsFileText(filePath: string): string {
   return text;
 }
 
+/**
+ * Every `--env-vars` variable name whose value took part of itself from the
+ * process environment in this process. The value is usually a credential, so
+ * the docker runner keeps these keys off the `docker run` argv (go-to-k/cdkd#7993).
+ */
+const expandedKeys = new Set<string>();
+
+/**
+ * The `--env-vars` variable names a `${NAME}` reference has filled in this
+ * process. Matched by variable name across every entry: a same-named variable
+ * of another container also travels through the spawn env, which carries its
+ * value unchanged.
+ */
+export function envVarsExpandedKeys(): ReadonlySet<string> {
+  return expandedKeys;
+}
+
+/** `${NAME}`, or the escaped `$${NAME}`, with `NAME` a shell-style identifier. */
+const ENV_REFERENCE = /\$(\$?)\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+
+/**
+ * Expand `${NAME}` references in the variable values of the `--env-vars` JSON
+ * `text` (`{ "<entry>": { "<VAR>": "<value>" } }`) from `process.env`.
+ * `$${NAME}` passes the literal `${NAME}` through; any other `$` is literal.
+ * A reference to a variable that is not set throws, naming the entry, the
+ * variable and the reference but never a value: the values are often
+ * credentials, and the message reaches CI logs.
+ *
+ * Text with no reference is returned unchanged, as is text that is not a JSON
+ * object, so each caller still reports its own parse and shape errors. Each
+ * variable a reference filled is recorded in {@link envVarsExpandedKeys}.
+ */
+export function expandEnvVarsReferences(text: string): string {
+  if (!text.includes('${')) return text;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (!isPlainObject(parsed)) return text;
+  let changed = false;
+  for (const [entryKey, entry] of Object.entries(parsed)) {
+    if (!isPlainObject(entry)) continue;
+    for (const [varName, value] of Object.entries(entry)) {
+      if (typeof value !== 'string') continue;
+      let referenced = false;
+      const expanded = value.replace(ENV_REFERENCE, (_match, escape: string, name: string) => {
+        if (escape) return `\${${name}}`;
+        referenced = true;
+        // `hasOwnProperty`: `process.env.toString` is inherited, not a variable.
+        const resolved = Object.prototype.hasOwnProperty.call(process.env, name)
+          ? process.env[name]
+          : undefined;
+        if (resolved === undefined) {
+          throw new Error(
+            `${displayIdent(entryKey)}.${displayIdent(varName)} references the environment ` +
+              `variable ${name}, which is not set. Set ${name} in the environment, or write ` +
+              `$\${${name}} for the literal text \${${name}}.`
+          );
+        }
+        return resolved;
+      });
+      if (referenced) expandedKeys.add(varName);
+      if (expanded !== value) {
+        defineOwnKey(entry, varName, expanded);
+        changed = true;
+      }
+    }
+  }
+  return changed ? JSON.stringify(parsed) : text;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /** Test-isolation helper: forget every kept pipe-backed `--env-vars` text. */
 export function resetEnvVarsFileTextsForTest(): void {
   pipeTexts.clear();
+  expandedKeys.clear();
 }
 
 export interface EnvResolutionResult {

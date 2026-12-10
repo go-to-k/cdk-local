@@ -1,5 +1,12 @@
-import { describe, it, expect } from 'vite-plus/test';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, it, expect, vi } from 'vite-plus/test';
 import {
+  expandEnvVarsReferences,
+  envVarsExpandedKeys,
+  readEnvVarsFileText,
+  resetEnvVarsFileTextsForTest,
   resolveEnvVars,
   type EnvOverrideFile,
 } from '../../../src/local/env-resolver.js';
@@ -309,5 +316,104 @@ describe('resolveEnvVars own-key writes (issue #769)', () => {
       enumerable: true,
       configurable: true,
     });
+  });
+});
+
+describe('--env-vars ${NAME} references (go-to-k/cdkd#7993)', () => {
+  afterEach(() => {
+    resetEnvVarsFileTextsForTest();
+    vi.unstubAllEnvs();
+  });
+
+  it('records each variable a reference filled, not an escaped or literal one', () => {
+    vi.stubEnv('CDKL_TEST_PW', 'pw');
+    expandEnvVarsReferences(
+      JSON.stringify({
+        Parameters: { URL: 'x${CDKL_TEST_PW}' },
+        app: { A: '${CDKL_TEST_PW}', B: '$${CDKL_TEST_PW}', C: 'plain' },
+      })
+    );
+    expect([...envVarsExpandedKeys()].sort()).toEqual(['A', 'URL']);
+  });
+
+  it('replaces a reference with the process environment variable', () => {
+    vi.stubEnv('CDKL_TEST_PW', 's3cr"et');
+    const out = expandEnvVarsReferences(
+      JSON.stringify({ app: { DB_HOST: 'host.docker.internal', DB_PASSWORD: '${CDKL_TEST_PW}' } })
+    );
+    expect(JSON.parse(out)).toEqual({
+      app: { DB_HOST: 'host.docker.internal', DB_PASSWORD: 's3cr"et' },
+    });
+  });
+
+  it('expands a reference embedded in a longer value and under Parameters', () => {
+    vi.stubEnv('CDKL_TEST_PW', 'pw');
+    vi.stubEnv('CDKL_TEST_EMPTY', '');
+    const out = expandEnvVarsReferences(
+      JSON.stringify({
+        Parameters: { URL: 'postgres://app:${CDKL_TEST_PW}@db:5432/${CDKL_TEST_PW}' },
+        app: { EMPTY: 'x${CDKL_TEST_EMPTY}y' },
+      })
+    );
+    expect(JSON.parse(out)).toEqual({
+      Parameters: { URL: 'postgres://app:pw@db:5432/pw' },
+      app: { EMPTY: 'xy' },
+    });
+  });
+
+  it('passes $${NAME} through as the literal ${NAME} and leaves any other $ alone', () => {
+    const out = expandEnvVarsReferences(
+      JSON.stringify({ app: { A: '$${CDKL_TEST_UNSET}', B: 'p@$$w0rd$HOME${1}${a-b}', C: null } })
+    );
+    expect(JSON.parse(out)).toEqual({
+      app: { A: '${CDKL_TEST_UNSET}', B: 'p@$$w0rd$HOME${1}${a-b}', C: null },
+    });
+  });
+
+  it('throws on an unset variable, naming the entry and reference but no value', () => {
+    vi.stubEnv('CDKL_TEST_PW', 'do-not-print-me');
+    const text = JSON.stringify({
+      app: { OK: '${CDKL_TEST_PW}', DB_PASSWORD: '${CDKL_TEST_UNSET}' },
+    });
+    expect(() => expandEnvVarsReferences(text)).toThrowError(
+      'app.DB_PASSWORD references the environment variable CDKL_TEST_UNSET, which is not set. ' +
+        'Set CDKL_TEST_UNSET in the environment, or write $${CDKL_TEST_UNSET} for the literal ' +
+        'text ${CDKL_TEST_UNSET}.'
+    );
+    try {
+      expandEnvVarsReferences(text);
+    } catch (err) {
+      expect(String(err)).not.toContain('do-not-print-me');
+    }
+  });
+
+  it('treats an inherited process.env member as unset', () => {
+    expect(() =>
+      expandEnvVarsReferences(JSON.stringify({ app: { X: '${toString}' } }))
+    ).toThrowError(/environment variable toString, which is not set/);
+  });
+
+  it('writes a __proto__ variable as an own key', () => {
+    vi.stubEnv('CDKL_TEST_PW', 'pw');
+    const out = expandEnvVarsReferences('{"app":{"__proto__":"${CDKL_TEST_PW}"}}');
+    expect(Object.getOwnPropertyDescriptor(JSON.parse(out).app, '__proto__')?.value).toBe('pw');
+  });
+
+  it('returns text without a reference, or that is not a JSON object, unchanged', () => {
+    for (const text of [
+      '{ "app" : { "A": "1" } }\n',
+      '{ "app": { "A": "${CDKL_TEST_UNSET}" ',
+      '["${CDKL_TEST_UNSET}"]',
+      '{ "app": ["${CDKL_TEST_UNSET}"], "b": { "c": { "d": "${CDKL_TEST_UNSET}" } } }',
+    ]) {
+      expect(expandEnvVarsReferences(text)).toBe(text);
+    }
+  });
+
+  it('expands through readEnvVarsFileText, the reader every command uses', () => {
+    vi.stubEnv('CDKL_TEST_PW', 'pw');
+    const file = path.join(mkdtempSync(path.join(tmpdir(), 'cdkl-env-')), 'env.json');
+    writeFileSync(file, JSON.stringify({ app: { DB_PASSWORD: '${CDKL_TEST_PW}' } }));
+    expect(JSON.parse(readEnvVarsFileText(file))).toEqual({ app: { DB_PASSWORD: 'pw' } });
   });
 });

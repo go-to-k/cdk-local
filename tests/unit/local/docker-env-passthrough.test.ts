@@ -1,10 +1,14 @@
-import { describe, it, expect } from 'vite-plus/test';
+import { afterEach, describe, it, expect, vi } from 'vite-plus/test';
 import {
   appendEnvFlags,
   execEnvForSecrets,
   redactAwsCredentialsInArgs,
   SENSITIVE_ENV_KEYS,
 } from '../../../src/local/docker-runner.js';
+import {
+  expandEnvVarsReferences,
+  resetEnvVarsFileTextsForTest,
+} from '../../../src/local/env-resolver.js';
 
 describe('appendEnvFlags', () => {
   it('routes sensitive keys through the value-less `-e KEY` form, others inline', () => {
@@ -179,5 +183,38 @@ describe('execEnvForSecrets docker-client / malformed key guard (issue #772)', (
 
   it('control: an ordinary passthrough key is still merged', () => {
     expect(execEnvForSecrets({ API_KEY: 'k' }).env!['API_KEY']).toBe('k');
+  });
+});
+
+describe('appendEnvFlags: --env-vars values filled by ${NAME} (go-to-k/cdkd#7993)', () => {
+  afterEach(() => {
+    resetEnvVarsFileTextsForTest();
+    vi.unstubAllEnvs();
+  });
+
+  it('keeps an expanded value off the argv without the caller listing it', () => {
+    vi.stubEnv('CDKL_TEST_PW', 'expanded-secret');
+    expandEnvVarsReferences(
+      JSON.stringify({ app: { DB_PASSWORD: '${CDKL_TEST_PW}', LITERAL: '$${CDKL_TEST_PW}' } })
+    );
+    const args: string[] = [];
+    const { passthrough, collisions } = appendEnvFlags(
+      args,
+      { DB_PASSWORD: 'expanded-secret', LITERAL: '${CDKL_TEST_PW}', HOST: 'db' },
+      new Set()
+    );
+    expect(args).toEqual(['-e', 'DB_PASSWORD', '-e', 'LITERAL=${CDKL_TEST_PW}', '-e', 'HOST=db']);
+    expect(passthrough).toEqual({ DB_PASSWORD: 'expanded-secret' });
+    expect(collisions).toEqual([]);
+  });
+
+  it('delivers an expanded value whose name the spawn env cannot carry on the argv', () => {
+    vi.stubEnv('CDKL_TEST_PW', '/opt/bin');
+    expandEnvVarsReferences(JSON.stringify({ app: { PATH: '${CDKL_TEST_PW}' } }));
+    const args: string[] = [];
+    const { passthrough, collisions } = appendEnvFlags(args, { PATH: '/opt/bin' }, new Set());
+    expect(args).toEqual(['-e', 'PATH=/opt/bin']);
+    expect(passthrough).toEqual({});
+    expect(collisions).toEqual([]);
   });
 });

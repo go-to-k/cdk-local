@@ -21,6 +21,7 @@ import { getLogger } from '../utils/logger.js';
 import { defineOwnKey } from '../utils/own-keys.js';
 import { warnIfEmulatedPlatform } from './docker-image-builder.js';
 import { getEmbedConfig } from './embed-config.js';
+import { envVarsExpandedKeys } from './env-resolver.js';
 import {
   awaitLoopbackForwarderStatus,
   buildNamespaceOwnerForwarderDockerArgs,
@@ -754,10 +755,12 @@ async function runDetachedContainer(opts: DockerRunOptions): Promise<string> {
 
   // Under finch's Lima VM the value-less `-e KEY` flags do not keep the value
   // off argv (#749): refuse a caller-marked secret unless the operator opted
-  // in, and warn about the rest (the AWS credential set).
+  // in, and warn about the rest (the AWS credential set). An `--env-vars`
+  // value a `${NAME}` reference filled counts as caller-marked (go-to-k/cdkd#7993).
   const forwardedKeys = Object.keys(passthroughEnv);
+  const expandedKeys = envVarsExpandedKeys();
   const refusal = finchSecretArgvRefusal(
-    forwardedKeys.filter((k) => opts.sensitiveEnvKeys?.has(k)),
+    forwardedKeys.filter((k) => opts.sensitiveEnvKeys?.has(k) || expandedKeys.has(k)),
     { label: 'Container for image', name: opts.image }
   );
   if (refusal !== undefined) throw new DockerRunnerError(refusal);
@@ -1041,8 +1044,15 @@ export function appendEnvFlags(
 ): { passthrough: Record<string, string>; collisions: string[] } {
   const passthrough: Record<string, string> = {};
   const collisions: string[] = [];
+  // An `--env-vars` value a `${NAME}` reference filled from the process
+  // environment is usually a credential: every caller keeps it off the argv
+  // without having to list it (go-to-k/cdkd#7993). One whose name the spawn
+  // env cannot carry stays on the argv rather than being dropped, since the
+  // user asked for it.
+  const expandedKeys = envVarsExpandedKeys();
   for (const [k, v] of Object.entries(env)) {
-    if (sensitiveKeys.has(k)) {
+    const expanded = expandedKeys.has(k) && !isMalformedEnvKey(k) && !isDockerClientEnvKey(k);
+    if (sensitiveKeys.has(k) || expanded) {
       if (isMalformedEnvKey(k) || isDockerClientEnvKey(k)) {
         collisions.push(k);
         continue;
