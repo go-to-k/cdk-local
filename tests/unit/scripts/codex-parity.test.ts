@@ -86,6 +86,7 @@ describe('Claude Code / Codex parity', () => {
     expect(renderCodexAgent(md('plain text')).toml).toContain('description = "plain text"');
     for (const bad of ['"quoted"', "'quoted'", '>', '|']) expect(() => renderCodexAgent(md(bad)), bad).toThrow();
     expect(() => renderCodexAgent(md('ok', `a ${"'".repeat(3)} b`))).toThrow();
+    expect(() => renderCodexAgent(md('text # comment'))).toThrow();
   });
 
   it('every Claude Code hook is registered for Codex, or listed as Claude-only', () => {
@@ -97,6 +98,21 @@ describe('Claude Code / Codex parity', () => {
     // A stale exemption hides nothing but reads as coverage.
     for (const k of Object.keys(CLAUDE_ONLY)) expect(claude.has(k) && !codex.has(k), k).toBe(true);
     for (const k of Object.keys(CODEX_ONLY)) expect(codex.has(k) && !claude.has(k), k).toBe(true);
+  });
+
+  it('every Codex hook command roots at the git toplevel, never CLAUDE_PROJECT_DIR', () => {
+    // Codex has no CLAUDE_PROJECT_DIR: a copied `${CLAUDE_PROJECT_DIR:-.}/...`
+    // misses the script from any subdirectory (rc 127), and Codex runs the call
+    // when a hook errors -- the gate would be silently off.
+    const file = JSON.parse(read('.codex/hooks.json')) as HookFile;
+    const commands = Object.values(file.hooks ?? {}).flatMap((es) =>
+      es.flatMap((e) => (e.hooks ?? []).map((h) => h.command ?? ''))
+    );
+    expect(commands.length).toBeGreaterThan(0);
+    for (const c of commands) {
+      expect(c).not.toContain('CLAUDE_PROJECT_DIR');
+      expect(c).toMatch(/^"\$\(git rev-parse --show-toplevel 2>\/dev\/null \|\| echo \.\)"\/\.claude\/hooks\/[A-Za-z0-9._-]+\.sh$/);
+    }
   });
 
   it('the same event and tool class selects each shared hook in both clients', () => {

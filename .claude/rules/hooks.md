@@ -93,13 +93,10 @@ on `main` is squash-only. Nothing local needs to repeat that, which is why
 
 ### Codex only: surfacing the rules
 
-- **`rules-preload-gate.sh`** — PreToolUse (`apply_patch`), registered in
-  `.codex/hooks.json` only. Claude Code loads every `.claude/rules/*.md`
-  itself; Codex loads none, so the FIRST patch per session is refused once,
-  naming the rule files to read, and the retry passes. The harm it prevents
-  is reversible and the agent's own, so it meets neither clause above: it is
-  a maintainer-approved exception for Claude Code / Codex parity, and Codex
-  can surface a rule only by refusing.
+- **`rules-preload-gate.sh`** — PreToolUse (`apply_patch`), `.codex/hooks.json`
+  only. Codex does not load `.claude/rules/*.md`, so its first patch per
+  session is refused once, naming them. Reversible and the agent's own: a
+  maintainer-approved exception for Claude Code / Codex parity.
 
 ## The `integ` gate's `hash: diff` mode
 
@@ -155,18 +152,11 @@ policies.
 
 ## Authoring a hook
 
-**Both clients run the same scripts.** `.claude/settings.json` (Claude Code)
-and `.codex/hooks.json` (Codex) register every hook alike, except the
-Codex-only `rules-preload-gate`; `tests/unit/scripts/codex-parity.test.ts`
-holds the exception lists. Under Codex: there is no `CLAUDE_PROJECT_DIR`, so
-the command roots at `git rev-parse --show-toplevel`; there is no `if:`, so
-every shell call reaches each Bash gate (each one re-matches the command
-itself and exits 0 on anything else); every file edit is ONE `apply_patch`
-call whose paths sit in the patch text, read through `lib/edit-paths.sh`; and
-`permissionDecision: "ask"` is unsupported (the call runs), so a gate refuses
-with exit 2. Codex runs project hooks only after the user trusts each one in
-`/hooks`, and from a linked worktree it reads the MAIN checkout's
-`.codex/hooks.json`; the commands still resolve scripts in the session's tree.
+**Both clients run the same scripts** (exceptions:
+`tests/unit/scripts/codex-parity.test.ts`). Under Codex: no
+`CLAUDE_PROJECT_DIR` and no `if:` (every shell call reaches each Bash gate),
+an edit is ONE `apply_patch` (paths via `lib/edit-paths.sh`), and `"ask"` is
+unsupported — refuse with exit 2.
 
 **Every Bash-targeting `PreToolUse` entry parses the command itself.** Each
 gate uses the shared matcher rather than a line-anchored regex, which is what

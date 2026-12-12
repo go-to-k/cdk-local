@@ -36,6 +36,8 @@ export function renderCodexAgent(markdown: string, file = '<input>'): { name: st
     const v = f[1]!.trim();
     // Only a plain YAML scalar is read; a quoted or block one would be copied raw.
     if (/^['"|>]/.test(v)) throw new Error(`${file}: \`${key}\` must be a plain (unquoted, single-line) scalar`);
+    // In a plain scalar ` #` starts a YAML comment; copying it raw would keep it.
+    if (/\s#/.test(v)) throw new Error(`${file}: \`${key}\` contains " #", which YAML reads as a comment`);
     return v;
   };
   const name = field('name');
