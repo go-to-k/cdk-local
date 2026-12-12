@@ -1,6 +1,13 @@
 # AGENTS.md
 
-Guidance for Claude Code when working in this repository.
+Guidance for coding agents (Claude Code and Codex) in this repository. Claude
+Code reads this file through `CLAUDE.md` (`@AGENTS.md`); Codex reads it
+directly. `.claude/rules/*.md` hold the per-area detail: Claude Code loads them
+all at session start, Codex's first patch per session is refused until it has
+read them. Skills: `.agents/skills/` (`.claude/skills` links there). Reviewers:
+`.claude/agents/`, generated into `.codex/agents/` (`vp run gen:codex-agents`).
+Hooks: the same `.claude/hooks/` scripts in `.claude/settings.json` and
+`.codex/hooks.json`; `tests/unit/scripts/codex-parity.test.ts` checks all four.
 
 ## Project overview
 
@@ -307,7 +314,7 @@ gh pr list --state open --search "chore(release) in:title"   # is one standing?
 
 - **Before every commit, and before opening or merging any PR — recommended,
   not enforced**: run `/check` (typecheck / lint / build / `vp run test` /
-  `vp run test:hooks`) and `/check-docs` (README / `.claude/AGENTS.md` /
+  `vp run test:hooks`) and `/check-docs` (README / `AGENTS.md` /
   `docs/` / `.claude/rules/` consistency with `src/`); before a PR run
   `/verify-pr`, whose checklist applies in full — a PR whose live behavior was
   never exercised is not ready. Run `/check-docs` ONCE per PR, at
@@ -373,7 +380,7 @@ gh pr list --state open --search "chore(release) in:title"   # is one standing?
   does not apply to a new non-factory helper module under
   `src/cli/commands/`, nor to a new flag on an EXISTING command (extend that
   command's fixture instead). Nothing enforces it. Details:
-  [.claude/skills/create-integ/SKILL.md](.claude/skills/create-integ/SKILL.md).
+  [.agents/skills/create-integ/SKILL.md](.agents/skills/create-integ/SKILL.md).
 
 - **When running integration tests**: use `/run-integ <test-name>`. Never
   bypass it by shelling into the fixture's `verify.sh` — the skill encodes
@@ -450,7 +457,7 @@ gh pr list --state open --search "chore(release) in:title"   # is one standing?
   each with its host action so the cdkd agent can follow by working its queue.
   Out-of-scope diffs (internal refactors, docs, tests) need none of it.
   Details:
-  [.claude/skills/check-cdkd-parity/SKILL.md](.claude/skills/check-cdkd-parity/SKILL.md).
+  [.agents/skills/check-cdkd-parity/SKILL.md](.agents/skills/check-cdkd-parity/SKILL.md).
 
 - **Never download, unpack, run, apply, or install untrusted third-party
   content.** An attachment / script / zip / patch / command / **package**
@@ -550,7 +557,7 @@ gh pr list --state open --search "chore(release) in:title"   # is one standing?
 
 ## Tooling Policy
 
-The agent-tooling layer (hooks, gates, `.claude/rules/**`, `.claude/skills/**`,
+The agent-tooling layer (hooks, gates, `.claude/rules/**`, `.agents/skills/**`,
 tests of that prose) once crowded out cdk-local itself; these rules keep it
 from growing back. An exception is stated in the PR body for the maintainer to
 decide.
@@ -583,8 +590,8 @@ decide.
    narratives or instructions to future authors — provenance is at most one
    issue or PR number per decision. Budgets: `.claude/rules/**` <= 100 KB total
    and <= 12 KB per file, with a 20 KB allowance for at most THREE named index
-   files (today: `code-layout-local.md` alone); `.claude/skills/**` <= 150 KB
-   total; `.claude/AGENTS.md` no larger than it is now. A change that pushes a
+   files (today: `code-layout-local.md` alone); `.agents/skills/**` <= 150 KB
+   total; `AGENTS.md` no larger than it is now. A change that pushes a
    file over its budget trims that file in the same PR — or splits it, as
    `code-layout.md` was split.
 5. **Tooling findings are not issues.** Hooks, rules, skills, CI fences and the

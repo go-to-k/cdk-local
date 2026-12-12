@@ -440,6 +440,28 @@ run_marker() {
 
 run_marker "integ-gate verifies integ"         integ-gate.sh     "gh pr merge 1 --squash"   integ
 
+# The same gates under Codex, which registers them in .codex/hooks.json with
+# the coarse `Bash` matcher and NO `if:` filter, so every shell call reaches
+# them: a Codex payload (`turn_id` / `model`, no Claude-only fields) must be
+# judged exactly like Claude Code's, and an unrelated command must pass.
+run_case_codex() {
+  local name="$1" want="$2" hook="$3" cmd="$4" got out payload
+  payload=$(printf '{"session_id":"s","turn_id":"t1","model":"m","hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":"%s"}}' "$repo" "$cmd")
+  out=$(printf '%s' "$payload" | env PATH="$SHIM:/usr/bin:/bin" MARKGATE_RC=1 AGENT_CLIENT=codex \
+    "$HOOKS/$hook" 2>&1); got=$?
+  if [ "$got" = "$want" ]; then
+    pass=$((pass + 1)); printf 'OK   %-46s %s\n' "$name" "(exit $got)"
+  else
+    fail=$((fail + 1)); printf 'FAIL %s (want %s, got %s)\n  out: %s\n' "$name" "$want" "$got" "$out"
+  fi
+}
+run_case_codex "codex: orphan-push to a merged branch"  2 post-merge-orphan-push-gate.sh 'git push origin feat/merged'
+run_case_codex "codex: orphan-push, unmerged passes"    0 post-merge-orphan-push-gate.sh 'git push origin feat/live'
+run_case_codex "codex: integ-gate on gh pr merge"       2 integ-gate.sh 'gh pr merge 1 --squash'
+run_case_codex "codex: integ-gate on git merge"         2 integ-gate.sh 'git merge feat/x'
+run_case_codex "codex: integ-gate, unrelated command"   0 integ-gate.sh 'ls -la'
+run_case_codex "codex: orphan-push, unrelated command"  0 post-merge-orphan-push-gate.sh 'ls -la'
+
 CASE_FLOOR=40
 if [ "$((pass + fail))" -lt "$CASE_FLOOR" ]; then
   fail=$((fail + 1))

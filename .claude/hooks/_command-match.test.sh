@@ -170,6 +170,7 @@ want_dir "/w/t" "-c k=v then -C still resolves" 'git -c k=v -C /w/t commit -m y'
 # below, and it is a real defect anyway (a hook that never runs).
 HOOK_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SETTINGS="$HOOK_DIR/../settings.json"
+CODEX_HOOKS="$HOOK_DIR/../../.codex/hooks.json"
 
 # Two lists, one pass over the settings: hooks wired to a Bash matcher, and
 # every hook wired to anything at all.
@@ -266,7 +267,10 @@ for gate in "$HOOK_DIR"/*.sh; do
   base=$(basename "$gate")
   case "$base" in _*.sh | *.test.sh) continue ;; esac
 
-  if ! printf '%s\n' "$any_hooks" | grep -qxF -- "$base"; then
+  # A Codex-only hook (rules-preload-gate.sh) is registered in .codex/hooks.json
+  # alone; tests/unit/scripts/codex-parity.test.ts holds that exception list.
+  if ! printf '%s\n' "$any_hooks" | grep -qxF -- "$base" &&
+    ! grep -qF -- "/.claude/hooks/$base\"" "$CODEX_HOOKS" 2>/dev/null; then
     fail=$((fail + 1))
     printf 'FAIL %s is registered in no hook event -- it never runs\n' "$base"
     continue

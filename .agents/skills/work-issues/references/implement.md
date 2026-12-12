@@ -58,7 +58,7 @@ directions, and every COPY of it.
 
 ### 5-b. Resolve a finding against the issues ALREADY OPEN, then file
 
-**Apply `.claude/AGENTS.md`'s "File only what a user can hit" bar FIRST.** A
+**Apply `AGENTS.md`'s "File only what a user can hit" bar FIRST.** A
 finding below it (wording, an input no CDK app produces, SECURITY.md's
 out-of-scope class) is one line in the PR body — neither filed nor folded.
 

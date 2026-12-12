@@ -6,6 +6,10 @@ argument-hint: "[PR-number]"
 
 # PR Readiness Verification
 
+**Under Codex**: `AskUserQuestion` is Codex's `request_user_input` tool where
+offered, else numbered options ending the turn, then wait for the answer. A
+reviewer is `spawn_agent` with `agent_type` = its `.codex/agents/` name.
+
 Recommended heavy pre-merge pass — before creating or merging a PR, not before
 every commit (`/check` covers that). It sets no marker and blocks nothing; the
 mechanical merge conditions are CI green plus a fresh `integ` marker.
@@ -150,7 +154,7 @@ Run each check and report pass/fail.
     none holds: **(a) fixed in this PR** — the default, since a reviewer's nit
     lives in a file this session just reviewed, which makes it `now` under
     `.claude/rules/session-report.md`'s context test; **(b) TODO (issue #N)** —
-    only when it meets `.claude/AGENTS.md`'s filing bar, and through one of
+    only when it meets `AGENTS.md`'s filing bar, and through one of
     `session-report.md`'s two `next` reasons, written in the issue body and
     referenced from this PR's; **(c) won't-do** — the PR body or a comment
     names the nit and why shipping as-is is right.

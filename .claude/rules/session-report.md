@@ -102,9 +102,10 @@ decided first; (b) is what the test gates.
   `Effort: large`, a cost to record, never a reason to defer.
 - **`next`** — ONLY one of: (a) external input (a quota, an upstream fix, a host
   this machine is not, a file held by another lane's OPEN PR, or a maintainer
-  decision already asked through `AskUserQuestion` and unanswered; a routine
-  call is yours to make); or (b) the work is COLD AND HEAVY — nothing the fix
-  touches or must read was read this session, no `now` criterion fires, AND
+  decision already asked through `AskUserQuestion` (Codex: `request_user_input`
+  or numbered options) and unanswered; a routine call is yours to make); or
+  (b) the work is COLD AND HEAVY — nothing the fix touches or must read was
+  read this session, no `now` criterion fires, AND
   doing it here is clearly WORSE than fresh, not merely as costly: name the
   modules to load and why loading them beside THIS session's context degrades
   the work. Cold alone is not (b) — a small cold fix is `now`.

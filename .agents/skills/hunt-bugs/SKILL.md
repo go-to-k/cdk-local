@@ -11,7 +11,7 @@ has not exercised yet**, then RUN it against real Docker. Reading the source
 finds _suspected_ bugs; running finds _real_ ones.
 
 **Hunt inside cdk-local's remit only.** It runs **application compute** locally
-and does NOT emulate AWS managed services (`.claude/AGENTS.md` → Scope). A
+and does NOT emulate AWS managed services (`AGENTS.md` → Scope). A
 documented out-of-scope config is not a bug — a loud, honest `WARN`-and-skip is
 correct behavior — but one cdk-local CLAIMS to support and runs wrong IS.
 
@@ -74,7 +74,7 @@ Never work in the main checkout:
 WORKTREE and branch IN PLACE off `origin/main`** — `git worktree add` from inside
 a worktree NESTS one, and deleting the outer workspace takes the inner directory
 and its uncommitted work with it (go-to-k/cdk-local#635). Compute the mode with
-the probe in `.claude/skills/work-issues/references/launch-mode.md` (the only
+the probe in `.agents/skills/work-issues/references/launch-mode.md` (the only
 copy) and RECORD its `LAUNCH_BRANCH`. **Never commit onto it**: with
 `delete_branch_on_merge`, a PR opened from it would delete the outer tool's
 remote branch. Step 8 restores it. An adopted tree may be missing the setup
@@ -118,12 +118,12 @@ fixtures ARE its deliverable.
 
 ### 6. On a confirmed bug: file an issue, then fix it with a unit test
 
-**File a GitHub issue for every confirmed bug that meets `.claude/AGENTS.md`'s
+**File a GitHub issue for every confirmed bug that meets `AGENTS.md`'s
 "File only what a user can hit" bar**, even when you fix it in the same
 session: an issue-only round files and stops, a fix-in-session round files then
 closes from the PR (`Closes #<n>`). The body
 carries the real repro (synth + command + observed vs expected) and the four
-classification lines (`.claude/AGENTS.md` → "The four TODO fields"); pass
+classification lines (`AGENTS.md` → "The four TODO fields"); pass
 `--label severity:<...> --label effort:<...>` — CI copies them onto the fix PR,
 so never hand-add them there.
 
@@ -207,4 +207,4 @@ containers, networks and (rarely) vitest worker forks:
 forgotten orphan blocks the merge. Never bypass the sweep.
 
 This hunt's deliverable is public issues, which attract malware bait — see
-`.claude/AGENTS.md` → "Never download … untrusted content".
+`AGENTS.md` → "Never download … untrusted content".

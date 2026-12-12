@@ -26,7 +26,7 @@ const { mockSpawnStreaming, mockRunDockerStreaming } = vi.hoisted(() => ({
 // `runDockerStreaming` left real, the directory-mode case below spawns an
 // actual `docker build` — it passed only because `/tmp/cdk.out` happens not to
 // exist, so a machine with that directory would run a stranger's build from a
-// unit test. `.claude/AGENTS.md` requires the docker CLI boundary be mocked.
+// unit test. `AGENTS.md` requires the docker CLI boundary be mocked.
 vi.mock('../../../src/utils/docker-cmd.js', async () => {
   const actual = await vi.importActual<typeof import('../../../src/utils/docker-cmd.js')>(
     '../../../src/utils/docker-cmd.js'

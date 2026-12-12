@@ -6,6 +6,12 @@ argument-hint: "[optional focus, e.g. 'start-alb issues' | '#231 #234']"
 
 # Work Filed Issues
 
+**Under Codex**: an `Agent` lane is `spawn_agent` (a reviewer: `agent_type` =
+its `.codex/agents/` name; a read-only triage lane: the default agent),
+`SendMessage` is `followup_task`, `run_in_background` is a long-running exec
+session you poll, and `AskUserQuestion` is Codex's `request_user_input` tool
+where offered, else numbered options ending the turn, then wait for the answer.
+
 Take OPEN issues (usually filed by `/hunt-bugs`) and drive a few to merged
 fixes. The differentiator over just "fix issue #N" is **safe, collision-free
 PARALLELISM**: pick issues that cannot step on each other, announce which ones

@@ -1,7 +1,7 @@
 # Hooks and Gates
 
 Reference for `.claude/hooks/*.sh` and `.markgate.yml`. The policy that
-decides whether a hook may exist at all is in `.claude/AGENTS.md`, section
+decides whether a hook may exist at all is in `AGENTS.md`, section
 "Tooling Policy"; this file is the roster and the authoring contract.
 
 ## When a hook may BLOCK, and when it may exist at all
@@ -9,7 +9,7 @@ decides whether a hook may exist at all is in `.claude/AGENTS.md`, section
 **A gate may block only when the harm completes at the moment of the action
 AND lands irreversibly on a THIRD PARTY's artifact, on ANOTHER SESSION's work,
 or on the MAINTAINER's AWS account.** Everything else becomes a sentence in
-`.claude/AGENTS.md`, a CI unit test on `src/**`, or nothing. Ask the two
+`AGENTS.md`, a CI unit test on `src/**`, or nothing. Ask the two
 clauses separately — is the harm reversible, and whose artifact does it land
 on — never one about severity: irreversibility alone would block a duplicate
 issue, which is the filer's own artifact and closes cleanly.
@@ -91,6 +91,16 @@ on `main` is squash-only. Nothing local needs to repeat that, which is why
   start empty, since they are per-worktree — would block every docs-only PR
   into an irrelevant Docker run.
 
+### Codex only: surfacing the rules
+
+- **`rules-preload-gate.sh`** — PreToolUse (`apply_patch`), registered in
+  `.codex/hooks.json` only. Claude Code loads every `.claude/rules/*.md`
+  itself; Codex loads none, so the FIRST patch per session is refused once,
+  naming the rule files to read, and the retry passes. The harm it prevents
+  is reversible and the agent's own, so it meets neither clause above: it is
+  a maintainer-approved exception for Claude Code / Codex parity, and Codex
+  can surface a rule only by refusing.
+
 ## The `integ` gate's `hash: diff` mode
 
 `integ` runs on markgate's diff mode: its digest is this branch's delta
@@ -144,6 +154,19 @@ retry — never route around the block, and never converge the two repos'
 policies.
 
 ## Authoring a hook
+
+**Both clients run the same scripts.** `.claude/settings.json` (Claude Code)
+and `.codex/hooks.json` (Codex) register every hook alike, except the
+Codex-only `rules-preload-gate`; `tests/unit/scripts/codex-parity.test.ts`
+holds the exception lists. Under Codex: there is no `CLAUDE_PROJECT_DIR`, so
+the command roots at `git rev-parse --show-toplevel`; there is no `if:`, so
+every shell call reaches each Bash gate (each one re-matches the command
+itself and exits 0 on anything else); every file edit is ONE `apply_patch`
+call whose paths sit in the patch text, read through `lib/edit-paths.sh`; and
+`permissionDecision: "ask"` is unsupported (the call runs), so a gate refuses
+with exit 2. Codex runs project hooks only after the user trusts each one in
+`/hooks`, and from a linked worktree it reads the MAIN checkout's
+`.codex/hooks.json`; the commands still resolve scripts in the session's tree.
 
 **Every Bash-targeting `PreToolUse` entry parses the command itself.** Each
 gate uses the shared matcher rather than a line-anchored regex, which is what
