@@ -280,6 +280,12 @@ export default defineConfig({
         // task runner can digest -- no caching.
         cache: false,
       },
+      // `.codex/agents/*.toml` from the canonical `.claude/agents/*.md`; drift fails
+      // tests/unit/scripts/codex-parity.test.ts.
+      'gen:codex-agents': {
+        command: 'node --experimental-strip-types scripts/gen-codex-agents.ts',
+        cache: false,
+      },
       'runtime:smoke': {
         command: 'node dist/cli.js --version',
         dependsOn: ['build'],

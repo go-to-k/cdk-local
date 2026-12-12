@@ -6,6 +6,10 @@ argument-hint: "<test-name>"
 
 # Integration Test Runner
 
+**Under Codex**: `AskUserQuestion` is Codex's `request_user_input` tool where
+offered, else numbered options ending the turn, then wait for the answer.
+`run_in_background` is a long-running exec session you poll.
+
 Run an integ test against real Docker — and, for fixtures that own real AWS
 resources, a real CloudFormation stack. cdk-local deploys nothing itself: the
 only AWS-side activity is a fixture's `verify.sh` calling `cdk deploy` (or

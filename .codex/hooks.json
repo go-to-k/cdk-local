@@ -1,0 +1,34 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$(git rev-parse --show-toplevel 2>/dev/null || echo .)\"/.claude/hooks/post-merge-orphan-push-gate.sh",
+            "timeout": 10,
+            "statusMessage": "Checking for orphan-push to merged branch..."
+          },
+          {
+            "type": "command",
+            "command": "\"$(git rev-parse --show-toplevel 2>/dev/null || echo .)\"/.claude/hooks/integ-gate.sh",
+            "timeout": 15,
+            "statusMessage": "Verifying integ markgate marker..."
+          }
+        ]
+      },
+      {
+        "matcher": "apply_patch|Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$(git rev-parse --show-toplevel 2>/dev/null || echo .)\"/.claude/hooks/rules-preload-gate.sh",
+            "timeout": 10,
+            "statusMessage": "Checking that this repo's rule files were read..."
+          }
+        ]
+      }
+    ]
+  }
+}

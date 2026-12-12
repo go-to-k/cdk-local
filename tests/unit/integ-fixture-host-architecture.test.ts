@@ -604,7 +604,7 @@ describe('integ fixture Lambdas run at the host architecture (issues #560, #569)
         'fixture sources constructing a *Function( must be listed in exactly one of ' +
           'HOST_ARCHITECTURE_STACKS / PINNED_STACKS / NOT_YET_CONVERTED / NON_LAMBDA_ONLY. ' +
           'A NEW fixture declares the host architecture from the start (see ' +
-          '.claude/skills/create-integ/SKILL.md) and goes in HOST_ARCHITECTURE_STACKS -- ' +
+          '.agents/skills/create-integ/SKILL.md) and goes in HOST_ARCHITECTURE_STACKS -- ' +
           'NOT_YET_CONVERTED is the #569 backlog, not a landing spot for new work. ' +
           'A path here that no longer exists should be deleted from its bucket'
       ).toEqual(accounted);
@@ -1170,7 +1170,7 @@ describe('integ fixture Lambdas run at the host architecture (issues #560, #569)
         'NOT_YET_CONVERTED is the #569 backlog and it reached zero. A path appearing here ' +
           'again means a fixture Lambda went back to defaulting to x86_64, which emulates ' +
           'on arm64 hosts. A NEW fixture declares the host architecture from the start ' +
-          '(see .claude/skills/create-integ/SKILL.md) and belongs in ' +
+          '(see .agents/skills/create-integ/SKILL.md) and belongs in ' +
           'HOST_ARCHITECTURE_STACKS -- do not park it here to make a failure go away'
       ).toEqual([]);
     });

@@ -1,7 +1,7 @@
 # Hooks and Gates
 
 Reference for `.claude/hooks/*.sh` and `.markgate.yml`. The policy that
-decides whether a hook may exist at all is in `.claude/AGENTS.md`, section
+decides whether a hook may exist at all is in `AGENTS.md`, section
 "Tooling Policy"; this file is the roster and the authoring contract.
 
 ## When a hook may BLOCK, and when it may exist at all
@@ -9,7 +9,7 @@ decides whether a hook may exist at all is in `.claude/AGENTS.md`, section
 **A gate may block only when the harm completes at the moment of the action
 AND lands irreversibly on a THIRD PARTY's artifact, on ANOTHER SESSION's work,
 or on the MAINTAINER's AWS account.** Everything else becomes a sentence in
-`.claude/AGENTS.md`, a CI unit test on `src/**`, or nothing. Ask the two
+`AGENTS.md`, a CI unit test on `src/**`, or nothing. Ask the two
 clauses separately — is the harm reversible, and whose artifact does it land
 on — never one about severity: irreversibility alone would block a duplicate
 issue, which is the filer's own artifact and closes cleanly.
@@ -91,6 +91,13 @@ on `main` is squash-only. Nothing local needs to repeat that, which is why
   start empty, since they are per-worktree — would block every docs-only PR
   into an irrelevant Docker run.
 
+### Codex only: surfacing the rules
+
+- **`rules-preload-gate.sh`** — PreToolUse (`apply_patch`), `.codex/hooks.json`
+  only. Codex does not load `.claude/rules/*.md`, so its first patch per
+  session is refused once, naming them. Reversible and the agent's own: a
+  maintainer-approved exception for Claude Code / Codex parity.
+
 ## The `integ` gate's `hash: diff` mode
 
 `integ` runs on markgate's diff mode: its digest is this branch's delta
@@ -144,6 +151,12 @@ retry — never route around the block, and never converge the two repos'
 policies.
 
 ## Authoring a hook
+
+**Both clients run the same scripts** (exceptions:
+`tests/unit/scripts/codex-parity.test.ts`). Under Codex: no
+`CLAUDE_PROJECT_DIR` and no `if:` (every shell call reaches each Bash gate),
+an edit is ONE `apply_patch` (paths via `lib/edit-paths.sh`), and `"ask"` is
+unsupported — refuse with exit 2.
 
 **Every Bash-targeting `PreToolUse` entry parses the command itself.** Each
 gate uses the shared matcher rather than a line-anchored regex, which is what

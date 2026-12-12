@@ -6,6 +6,10 @@ argument-hint: "<PR-number>"
 
 # PR Review Recommendation
 
+**Under Codex**: dispatch a reviewer with `spawn_agent`, `agent_type` set to its
+`.codex/agents/` name (the same name as `.claude/agents/`); `SendMessage` is
+`followup_task` to that agent.
+
 Decide which reviewers a PR warrants and print the dispatch prompts. The skill
 itself never spawns reviewers: the **main session orchestrator** reading its
 output issues the `Agent` calls.

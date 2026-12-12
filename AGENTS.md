@@ -1,6 +1,13 @@
 # AGENTS.md
 
-Guidance for Claude Code when working in this repository.
+Guidance for coding agents (Claude Code and Codex) in this repository. Claude
+Code reads this file through `CLAUDE.md` (`@AGENTS.md`); Codex reads it
+directly. `.claude/rules/*.md` hold the per-area detail: Claude Code loads them
+all at session start, Codex's first patch per session is refused until it has
+read them. Skills: `.agents/skills/` (`.claude/skills` links there). Reviewers:
+`.claude/agents/`, generated into `.codex/agents/` (`vp run gen:codex-agents`).
+Hooks: the same `.claude/hooks/` scripts in `.claude/settings.json` and
+`.codex/hooks.json`; `tests/unit/scripts/codex-parity.test.ts` checks all four.
 
 ## Project overview
 
@@ -158,43 +165,9 @@ vp run runtime:smoke
 
 ## Release Flow
 
-Releases are BATCHED via release-please (GitHub Action, not a devDependency —
-config in `release-please-config.json` + `.release-please-manifest.json`).
-Pushes to `main` create/update a single standing `chore(release): <ver>` PR;
-merging THAT PR creates the tag + GitHub release and publishes to npm. An
-ordinary `feat:` / `fix:` merge no longer publishes anything by itself, so do
-not wait for a version bump after a merge, and never merge the release PR
-without the maintainer asking for a release. cdk-local deliberately stays at
-major version 0: `bump-minor-pre-major: true` maps breaking changes to MINOR
-bumps, and the publish job in `.github/workflows/release.yml` hard-fails on
-any tag whose major is not 0.
-
-Known behavior: the release PR is created with `GITHUB_TOKEN`, and GitHub
-does not trigger `pull_request` workflows for such PRs — so the release PR
-shows NO CI checks and the ruleset blocks it, `--admin` too. Push an empty
-commit to its branch to start CI, then squash-merge once green (#833).
-
-**A standing release PR goes STALE, and looks fine while it is.**
-release-please does NOT rebuild a release PR whose computed release is
-unchanged — it logs `PR #N remained the same` and leaves the branch on the
-base it was cut from. So anything that lands on `main` afterwards in a file
-release-please OWNS (`CHANGELOG.md`, `package.json`'s version,
-`.release-please-manifest.json`) is missing from that branch, and GitHub
-still reports the PR **MERGEABLE** — a stale copy is not a conflict.
-Merging it then REVERTS that change (go-to-k/cdkd#2503).
-
-**Rule: after any PR that edits `CHANGELOG.md`, the version in
-`package.json`, or `.release-please-manifest.json`, check whether a release
-PR is open — and if one is, recreate it.** Close it, delete its branch, and
-re-run the Release workflow (`workflow_dispatch`, added for exactly this;
-`gh workflow run release.yml`). release-please then recomputes the identical
-release from current `main`. Firing it is always safe: release-please is
-idempotent — with no new releasable commits it recreates the same release
-PR, and with none at all it does nothing.
-
-```bash
-gh pr list --state open --search "chore(release) in:title"   # is one standing?
-```
+Batched via release-please; never merge the standing `chore(release)` PR
+unless the maintainer asks for a release. The full flow, and the stale
+release-PR rule: [.claude/rules/release-flow.md](.claude/rules/release-flow.md).
 
 ## Important implementation details
 
@@ -307,7 +280,7 @@ gh pr list --state open --search "chore(release) in:title"   # is one standing?
 
 - **Before every commit, and before opening or merging any PR — recommended,
   not enforced**: run `/check` (typecheck / lint / build / `vp run test` /
-  `vp run test:hooks`) and `/check-docs` (README / `.claude/AGENTS.md` /
+  `vp run test:hooks`) and `/check-docs` (README / `AGENTS.md` /
   `docs/` / `.claude/rules/` consistency with `src/`); before a PR run
   `/verify-pr`, whose checklist applies in full — a PR whose live behavior was
   never exercised is not ready. Run `/check-docs` ONCE per PR, at
@@ -357,6 +330,9 @@ gh pr list --state open --search "chore(release) in:title"   # is one standing?
   `gh pr checks <N> --watch`, then merge; never chain a merge after a checks
   display. One merge per command, PR named by number.
 
+- **Integration tests** — creating a fixture (`/create-integ`), running it
+  (`/run-integ`), cleaning up after it, and account-global fixture names:
+  [.claude/rules/integ.md](.claude/rules/integ.md).
 - **Never defer integration tests to a later PR**: every slice that lands on
   `main` carries its own green integration coverage. A runtime code path never
   exercised end-to-end (Docker / fixture) can release with a latent bug behind
@@ -364,71 +340,6 @@ gh pr list --state open --search "chore(release) in:title"   # is one standing?
   integ pass" slice is a design smell. If a slice's behavior is not yet
   user-reachable, gate it so it cannot ship enabled — but still integ-test the
   code path it adds.
-
-- **Creating a NEW integ fixture**: use `/create-integ <name>`. It scaffolds
-  the fixture, has you fill in the stack + assertions, and RUNS it via
-  `/run-integ`. **A NEW command factory — a new
-  `src/cli/commands/local-<verb>.ts` declaring a `createLocal*Command` — is
-  brand-new behavior with no existing fixture, so it MUST ship its own.** That
-  does not apply to a new non-factory helper module under
-  `src/cli/commands/`, nor to a new flag on an EXISTING command (extend that
-  command's fixture instead). Nothing enforces it. Details:
-  [.claude/skills/create-integ/SKILL.md](.claude/skills/create-integ/SKILL.md).
-
-- **When running integration tests**: use `/run-integ <test-name>`. Never
-  bypass it by shelling into the fixture's `verify.sh` — the skill encodes
-  Docker pre-flight + verify.sh + the post-run Docker sweep + the AWS orphan
-  sweep (`tests/integration/_lib/aws-orphan-sweep.sh`, run for EVERY fixture)
-  in one block.
-  Skipping any step risks setting the `integ` marker on incomplete
-  verification. `integ-gate.sh` blocks `gh pr merge` / `git merge` when
-  `src/**` or `tests/integration/**` is touched and the marker is stale — the
-  one mechanical merge condition that is not a CI check, and it clears the hook
-  criterion because those AWS-deploying fixtures leak into the maintainer's
-  account. `integ` runs on markgate's `hash: diff` mode, so merging an updated
-  `main` that moved an in-scope file this branch did not touch no longer forces
-  a Docker re-run, while your own in-scope changes (and the 14d TTL) still
-  stale it. Set the marker from the PR's own worktree on the PR branch — on a
-  clean `main` the empty delta makes markgate refuse rather than silently pass.
-  Details: [.claude/rules/hooks.md](.claude/rules/hooks.md).
-
-- **After running integration tests**: verify no leftover Docker containers /
-  networks remain (`docker ps -a --filter name=cdkl-`,
-  `docker network ls --filter name=cdkl-task-` / `cdkl-svc-`), and run the AWS
-  orphan sweep for EVERY fixture, requiring exit 0:
-
-  ```bash
-  bash tests/integration/_lib/aws-orphan-sweep.sh <test-name>; rc=$?
-  ```
-
-  **Run it for EVERY fixture, never behind a `*-from-cfn*` glob** — such a
-  glob has missed resource-owning fixtures twice. The script derives ownership
-  itself and makes no AWS call for a fixture owning nothing, so it is safe
-  unconditionally. Exit codes: 0 clean / 1 usage or internal / 2 orphan / 3
-  indeterminate (it could not look — NOT clean) / 4 report-only. On a find it
-  prints a remediation plan; run what it printed, which uses
-  `aws cloudformation delete-stack` and never `cdk destroy` (that needs
-  `--app` context and exits 0 SILENTLY on a name the app never synthesized).
-  Leaving orphans after an integ run is never acceptable (#601).
-
-- **Every account-global name an AWS-deploying fixture owns is
-  lane-unique** (issue #582). `tests/integration/_lib/stack-name.sh` is
-  the single place the suffix is derived — 8 hex of the SHA-256 of the
-  worktree root, exported as `INTEG_STACK_SUFFIX` — and
-  `tests/integration/_lib/stack-name.ts` is the only place the CDK app
-  READS it, so `cdk deploy "${STACK}"` and what `bin/app.ts` synthesizes
-  agree. A fixture builds its names through `integ_stack_name` /
-  `integ_scoped_name` (shell) or `integStackName` / `integScopedName`
-  (app); with the variable unset — a bare `cdk synth` by hand — the
-  un-suffixed name comes back, so nothing outside `verify.sh` changes. It
-  covers stack names, SSM parameter paths and the multi-stack fixture's
-  CloudFormation EXPORT name, all unique per account+region. Without it, two
-  lanes running the same fixture deploy, read and destroy THE SAME stack, and a
-  colliding run can report GREEN having asserted against a peer's resources.
-  Fenced by `tests/integration/_lib/stack-name.test.sh`. **Host-global names
-  are NOT covered** — the fixtures hard-code TCP ports and some `kill -9`
-  whoever holds one (issue #591), so two lanes running a `local-start-*` serve
-  fixture still break each other.
 
 - **cdkd parity** (host-CLI library-surface drift) — recommended, not
   enforced: when a diff touches the surface a host CLI embeds
@@ -450,7 +361,7 @@ gh pr list --state open --search "chore(release) in:title"   # is one standing?
   each with its host action so the cdkd agent can follow by working its queue.
   Out-of-scope diffs (internal refactors, docs, tests) need none of it.
   Details:
-  [.claude/skills/check-cdkd-parity/SKILL.md](.claude/skills/check-cdkd-parity/SKILL.md).
+  [.agents/skills/check-cdkd-parity/SKILL.md](.agents/skills/check-cdkd-parity/SKILL.md).
 
 - **Never download, unpack, run, apply, or install untrusted third-party
   content.** An attachment / script / zip / patch / command / **package**
@@ -550,7 +461,7 @@ gh pr list --state open --search "chore(release) in:title"   # is one standing?
 
 ## Tooling Policy
 
-The agent-tooling layer (hooks, gates, `.claude/rules/**`, `.claude/skills/**`,
+The agent-tooling layer (hooks, gates, `.claude/rules/**`, `.agents/skills/**`,
 tests of that prose) once crowded out cdk-local itself; these rules keep it
 from growing back. An exception is stated in the PR body for the maintainer to
 decide.
@@ -583,8 +494,8 @@ decide.
    narratives or instructions to future authors — provenance is at most one
    issue or PR number per decision. Budgets: `.claude/rules/**` <= 100 KB total
    and <= 12 KB per file, with a 20 KB allowance for at most THREE named index
-   files (today: `code-layout-local.md` alone); `.claude/skills/**` <= 150 KB
-   total; `.claude/AGENTS.md` no larger than it is now. A change that pushes a
+   files (today: `code-layout-local.md` alone); `.agents/skills/**` <= 150 KB
+   total; `AGENTS.md` no larger than it is now. A change that pushes a
    file over its budget trims that file in the same PR — or splits it, as
    `code-layout.md` was split.
 5. **Tooling findings are not issues.** Hooks, rules, skills, CI fences and the

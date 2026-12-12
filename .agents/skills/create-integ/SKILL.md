@@ -1,3 +1,8 @@
+---
+name: create-integ
+description: Scaffold a NEW tests/integration/<name>/ fixture for a new cdkl subcommand factory or a runtime path no existing fixture exercises, fill in its stack + assertions, and RUN it. A new flag on an existing command usually extends that command's fixture instead.
+---
+
 # Integration Test Creator
 
 Scaffold a NEW `tests/integration/<name>/` fixture, fill in its stack +
@@ -138,4 +143,4 @@ file refuses it tree-wide.
 ## Important
 
 - **Always RUN the fixture (step 5).** A scaffold that never ran proves nothing.
-- **English only** for all committed artifacts (see `.claude/AGENTS.md`).
+- **English only** for all committed artifacts (see `AGENTS.md`).

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vite-plus/test';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -138,7 +138,10 @@ function trackedTextFiles(): string[] {
   return out
     .split('\0')
     .filter((f) => f.length > 0)
-    .filter((f) => !BINARY_EXT.test(f));
+    .filter((f) => !BINARY_EXT.test(f))
+    // A tracked symlink (`.claude/skills` -> `../.agents/skills`) is scanned
+    // through its target, not read as a file.
+    .filter((f) => !lstatSync(path.join(REPO_ROOT, f)).isSymbolicLink());
 }
 
 interface Offender {
