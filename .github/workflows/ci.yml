@@ -5,9 +5,14 @@ on:
   pull_request:
     branches: [main]
 
+# Nothing at the workflow level: each job states what it needs.
+permissions: {}
+
 jobs:
   check-build-test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -46,6 +51,8 @@ jobs:
 
   runtime-compat:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: check-build-test
     strategy:
       matrix:
