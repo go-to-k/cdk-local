@@ -38,7 +38,7 @@ rules:
 | --- | --- |
 | `deletion` | deleting `main` |
 | `non_fast_forward` | a force push to `main` |
-| `required_status_checks` | a merge whose head has not passed `ci-ok`, `check`, `pr-content` and `English-only (pull request)` |
+| `required_status_checks` | a merge whose head has not passed `ci-ok`, `check`, `pr-content`, `English-only (pull request)` and `zizmor` |
 | `pull_request` | **any change that did not arrive through a PR**; `allowed_merge_methods: [squash]`, `required_approving_review_count: 0` |
 
 So `git push origin main` is refused for ANY commit, green or not, and history
@@ -51,7 +51,7 @@ on `main` is squash-only. Nothing local needs to repeat that, which is why
    server, so the ruleset has no opinion. Move it:
    `git branch <name> && git reset --hard origin/main`.
 2. **A red NON-required check does not block a merge.** The ruleset gates on
-   exactly the four contexts above, so a fifth workflow going red is invisible
+   exactly the five contexts above, so a sixth workflow going red is invisible
    to it. Read `gh pr checks <N>` in full rather than trusting the merge
    button. (`required_approving_review_count: 0` likewise means a PR is
    required but an APPROVAL is not, and

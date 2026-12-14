@@ -174,13 +174,14 @@ jobs:
   #   check                        (pr-title-check.yml)
   #   pr-content                   (pr-content-checks.yml)
   #   English-only (pull request)  (issue-conventions.yml)
+  #   zizmor                       (zizmor.yml)
   #
   # Each of those runs on `pull_request` with `synchronize` in its `types:`, so
   # every head sha of a PR they DO run on gets a run and none can sit at
   # "Expected" forever -- the property a required check has to have. The scope
-  # is not uniform and that is worth knowing before adding a fifth: `ci-ok` and
-  # `pr-content` carry `branches: [main]`, while `check` and
-  # `English-only (pull request)` have no branch filter, so a PR targeting some
+  # is not uniform and that is worth knowing before adding a sixth: `ci-ok` and
+  # `pr-content` carry `branches: [main]`, while `check`,
+  # `English-only (pull request)` and `zizmor` have no branch filter, so a PR targeting some
   # other base would never produce the first two. This repo merges only into
   # `main`, so the difference is currently inert.
   # `pr-inherit-issue-labels.yml` runs on `workflow_run` (its `pull_request`
