@@ -87,11 +87,16 @@ export {
   resolveCfnFallbackRegion,
   resolveCfnStackName,
   LocalStateSourceError,
+  withSideAwareStateProvider,
   type ExtraStateProviders,
   type LocalStateProviderBehavior,
   type LocalStateProviderFactory,
   type LocalStateSourceOptions,
 } from './cli/commands/local-state-source.js';
+export {
+  AmbiguousEmulatorStateError,
+  type StateProviderSide,
+} from './local/emulator-state-source.js';
 
 export type { CdkLocalEmbedConfig, EmbedHostLogger } from './local/embed-config.js';
 /**

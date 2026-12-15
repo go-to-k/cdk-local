@@ -55,6 +55,24 @@ realServices })` to combine the two sides. A command serving several
 workloads asks for `UNNAMED_WORKLOAD` (`Parameters` exceptions only) and then
 once more for each group `groupWorkloadsRoutedApart` returns.
 
+Or let cdk-local build both copies: wrap the factory in
+`withSideAwareStateProvider(factory)`. Under `--aws-emulator` the dispatcher
+then calls it once per copy, with `behavior.side` set to `'real'` (the copy
+deployed to real AWS; scope its reads to real AWS yourself) or `'emulator'`
+(the copy deployed into AWS Emulator), returns a provider for that copy only,
+and merges the two with `createMixedModeStateProvider`. The state flag names
+how the REAL-AWS copy was deployed: your flag reads your provider's real
+side, `--from-cfn-stack` reads CloudFormation. The AWS Emulator copy is
+detected: AWS Emulator's CloudFormation and your emulator side are both asked
+(even under `--from-cfn-stack`, with your flag off); the one that has the stack
+is read, with one info line naming it; when both have it the read is refused
+(`AmbiguousEmulatorStateError`), asking the user to destroy one. Under
+`--aws-emulator` alone the same detection reads the one emulator copy.
+Outside AWS Emulator a marked factory is called exactly like an unmarked one,
+once and with no `side`. Return `undefined` from `load` without a warning
+when the emulator side has no record of the stack: the dispatcher reports the
+outcome.
+
 A registered flag reaches every state-backed path of the command it is
 passed to, exactly where `--from-cfn-stack` would: on `start-cloudfront` that
 is the deployed-S3 origin, KeyValueStore reads, and the Function URL origin /

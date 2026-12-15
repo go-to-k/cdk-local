@@ -149,6 +149,13 @@ export interface CfnLocalStateProviderOptions {
    * `Parameters` exceptions.
    */
   workload?: AwsEmulatorWorkload | undefined;
+  /**
+   * Log a stack this provider cannot read at debug level instead of warn: it
+   * is one candidate of several for the AWS Emulator copy
+   * (`createEmulatorStateDetector`), which reports the outcome itself and
+   * names this reason when no candidate has the stack.
+   */
+  quietMiss?: boolean;
 }
 
 export class CfnLocalStateProvider implements LocalStateProvider {
@@ -182,6 +189,7 @@ export class CfnLocalStateProvider implements LocalStateProvider {
   private readonly clientOptions: { region: string; profile?: string };
   private readonly endpointOverride: AwsEndpointOverride | undefined;
   private readonly workload: AwsEmulatorWorkload | undefined;
+  private readonly quietMiss: boolean;
   // Issue #611 NIT 2: `dispose()` is terminal. The lazy `getClient()`
   // path would otherwise resurrect the client on a post-dispose
   // `load()` / `buildCrossStackResolver()` call, which violates the
@@ -207,6 +215,7 @@ export class CfnLocalStateProvider implements LocalStateProvider {
     this.clientOptions = { region: opts.region };
     this.endpointOverride = opts.endpointOverride;
     this.workload = opts.workload;
+    this.quietMiss = opts.quietMiss ?? false;
     this.label = opts.label ?? '--from-cfn-stack';
     if (opts.profile !== undefined && !opts.endpointOverride) {
       this.clientOptions.profile = opts.profile;
@@ -515,7 +524,7 @@ export class CfnLocalStateProvider implements LocalStateProvider {
     } catch (err) {
       const detail = formatAwsErrorForWarn(err, 'CloudFormation DescribeStackResource');
       this.lastLoadError = `DescribeStackResource(${displayStackName(this.cfnStackName)}, nested stack ${this.nestedPath.map((id) => displayIdent(id)).join(' > ')}) failed: ${detail} (region=${displayIdent(this.region)})`;
-      logger.warn(`${this.label}: ${this.lastLoadError}. Falling back.`);
+      this.warnMiss(`${this.label}: ${this.lastLoadError}. Falling back.`);
       return undefined;
     }
 
@@ -533,7 +542,7 @@ export class CfnLocalStateProvider implements LocalStateProvider {
       // for one failure prints that line twice.
       const detail = formatAwsErrorForWarn(err, 'CloudFormation ListStackResources');
       this.lastLoadError = `ListStackResources(${displayStackName(stackName)}) failed: ${detail} (region=${displayIdent(this.region)})`;
-      logger.warn(
+      this.warnMiss(
         `${this.label}: ListStackResources(${displayStackName(stackName)}) failed: ${detail}. ` +
           `Was the stack deployed in region ${displayIdent(this.region)}? Falling back.`
       );
@@ -565,6 +574,12 @@ export class CfnLocalStateProvider implements LocalStateProvider {
       outputs,
       region: this.region,
     };
+  }
+
+  /** A stack this provider could not read: warn, or debug under `quietMiss`. */
+  private warnMiss(message: string): void {
+    if (this.quietMiss) getLogger().debug(message);
+    else getLogger().warn(message);
   }
 
   /**
