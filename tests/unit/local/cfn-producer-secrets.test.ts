@@ -58,6 +58,8 @@ function fixture(): void {
         { LogicalResourceId: 'Bucket', PhysicalResourceId: 'my-bucket', ResourceType: 'AWS::S3::Bucket' },
         { LogicalResourceId: 'Key', PhysicalResourceId: 'AKIAEXAMPLE', ResourceType: 'AWS::IAM::AccessKey' },
         { LogicalResourceId: 'Nested', PhysicalResourceId: NESTED, ResourceType: 'AWS::CloudFormation::Stack' },
+        { LogicalResourceId: 'Acc', PhysicalResourceId: 'ac-1', ResourceType: 'AWS::ManagedBlockchain::Accessor' },
+        { LogicalResourceId: 'Db', PhysicalResourceId: 'db-1', ResourceType: 'AWS::Example::Database' },
       ],
       outputs: [
         { OutputKey: 'KeyOut', OutputValue: KEY, ExportName: 'P-Key' },
@@ -77,6 +79,7 @@ function fixture(): void {
         { OutputKey: 'SubOut', OutputValue: 'pw=noecho-plaintext', ExportName: 'P-Sub' },
         { OutputKey: 'SubShadowOut', OutputValue: 'pw=literal', ExportName: 'P-SubShadow' },
         { OutputKey: 'StaleOut', OutputValue: 'moved-on', ExportName: 'P-Stale' },
+        { OutputKey: 'BillingOut', OutputValue: 'billing-token-plaintext', ExportName: 'P-Billing' },
       ],
       template: {
         Parameters: {
@@ -88,16 +91,21 @@ function fixture(): void {
           Bucket: { Type: 'AWS::S3::Bucket' },
           Key: { Type: 'AWS::IAM::AccessKey' },
           Nested: { Type: 'AWS::CloudFormation::Stack' },
+          Acc: { Type: 'AWS::ManagedBlockchain::Accessor' },
+          Db: { Type: 'AWS::Example::Database' },
         },
         Outputs: {
+          BillingOut: { Value: { 'Fn::GetAtt': ['Acc', 'BillingToken'] } },
           KeyOut: { Value: { 'Fn::GetAtt': ['ApiKey', 'ApiKey'] } },
           KeyIdOut: { Value: { 'Fn::GetAtt': 'ApiKey.ApiKeyId' } },
           KeyArnOut: { Value: { Ref: 'ApiKey' } },
           BucketOut: { Value: { Ref: 'Bucket' } },
           PwOut: { Value: { Ref: 'Pw' } },
           PlainParamOut: { Value: { Ref: 'Plain' } },
-          SecretOut: { Value: { 'Fn::GetAtt': ['Key', 'SecretAccessKey'] } },
-          ShortSecretOut: { Value: { 'Fn::GetAtt': ['Key', 'SecretAccessKey'] } },
+          // Judged by its name: an IAM SecretAccessKey is in the shared table,
+          // which judges it whatever its length (go-to-k/cdk-local#1058).
+          SecretOut: { Value: { 'Fn::GetAtt': ['Db', 'MasterPassword'] } },
+          ShortSecretOut: { Value: { 'Fn::GetAtt': ['Db', 'MasterPassword'] } },
           NestedOut: { Value: { 'Fn::GetAtt': ['Nested', 'Outputs.Stream'] } },
           NestedKeyOut: { Value: { 'Fn::GetAtt': ['Nested', 'Outputs.Opaque'] } },
           SubOut: { Value: { 'Fn::Sub': 'pw=${Pw}' } },
@@ -231,6 +239,8 @@ describe('--from-cfn-stack producer-secret check (go-to-k/cdkd#6339)', () => {
     ['a nested output of a typed attribute', 'P-Nested'],
     ["a nested stack's ApiKey physical id", 'P-NestedKey'],
     ['a re-export of an ApiKey joined into a longer value', 'R-Key'],
+    // go-to-k/cdk-local#1058: a credential only the shared table names.
+    ['a Managed Blockchain billing token (typed, by the shared table)', 'P-Billing'],
   ])('judges %s secret', async (_label, exportName) => {
     const { provider, r } = await resolver();
     const judged = await r.resolveImportJudged!(exportName);
@@ -260,7 +270,7 @@ describe('--from-cfn-stack producer-secret check (go-to-k/cdkd#6339)', () => {
     t.Outputs['Long'] = { Value: { 'Fn::Join': ['', ['k=', { 'Fn::ImportValue': 'P-Secret' }]] } };
     t.Outputs['Short'] = { Value: { 'Fn::Join': ['', ['k=', { 'Fn::ImportValue': 'P-Pw9' }]] } };
     const p = stacks[PRODUCER]!.template as { Outputs: Record<string, unknown> };
-    p.Outputs['Pw9'] = { Value: { 'Fn::GetAtt': ['Key', 'SecretAccessKey'] } };
+    p.Outputs['Pw9'] = { Value: { 'Fn::GetAtt': ['Db', 'MasterPassword'] } };
     exportsList.push(
       { Name: 'R-Long', Value: 'k=wJalrXUtnFEMIK7MDENG', ExportingStackId: REEXPORTER },
       { Name: 'R-Short', Value: 'k=pw-123456', ExportingStackId: REEXPORTER },

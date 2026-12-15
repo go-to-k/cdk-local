@@ -29,11 +29,7 @@ import {
   crossStackSecretValueFromReason,
   watchResolved,
 } from './cross-stack-secret-check.js';
-import {
-  isCustomResourceType,
-  isSecretAttributeName,
-  isSecretValuedAttribute,
-} from './secret-attributes.js';
+import { isSecretCapableGetAtt } from './secret-attributes.js';
 import {
   DynamicReferenceResolver,
   containsDynamicReference,
@@ -1220,14 +1216,10 @@ function secretAttributeRead(
     const stored = recorded && Object.hasOwn(recorded, attribute) ? recorded[attribute] : undefined;
     const type = typeof record?.resourceType === 'string' ? record.resourceType : '';
     if (
-      isSecretAttributeName(attribute) ||
-      isSecretValuedAttribute(type, attribute) ||
-      // A custom resource can return anything (an `AwsCustomResource` reading a
-      // SecureString records the plaintext), and a nested stack's output can
-      // pass a secret through: the same classes `deployedFillMayBeSecret`
-      // keeps off the argv for Lambda env.
-      isCustomResourceType(type) ||
-      (type === 'AWS::CloudFormation::Stack' && attribute.startsWith('Outputs.')) ||
+      // The rule `deployedFillMayBeSecret` keeps off the argv for Lambda env: a
+      // credential name or table entry, a custom resource (an `AwsCustomResource`
+      // reading a SecureString records the plaintext), a nested stack's output.
+      isSecretCapableGetAtt(type, attribute) ||
       stored === STATE_SECRET_MASK
     ) {
       return (

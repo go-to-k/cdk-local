@@ -4,11 +4,7 @@ import type { TemplateResource } from '../types/resource.js';
 import { getLogger } from '../utils/logger.js';
 import { displayIdent, displayStackName } from '../utils/ident-display.js';
 import type { LocalStateProvider } from './local-state-provider.js';
-import {
-  isCustomResourceType,
-  isSecretAttributeName,
-  isSecretValuedAttribute,
-} from './secret-attributes.js';
+import { isSecretCapableGetAtt } from './secret-attributes.js';
 import type { ResolvedSsmParameters } from './ssm-parameter-resolver.js';
 import { substituteAgainstStateAsync, type SubstitutionContext } from './state-resolver.js';
 import { deployedFillMayBeSecret } from './dynamic-reference-resolver.js';
@@ -72,12 +68,7 @@ function carriesSecret(value: unknown, resources: Record<string, TemplateResourc
     if (typeof target !== 'string') return true;
     const attribute = rest.map(String).join('.');
     const type = resources[target]?.Type;
-    if (
-      isSecretAttributeName(attribute) ||
-      isSecretValuedAttribute(type, attribute) ||
-      isCustomResourceType(type) ||
-      type === 'AWS::CloudFormation::Stack'
-    ) {
+    if (isSecretCapableGetAtt(type, attribute) || type === 'AWS::CloudFormation::Stack') {
       return true;
     }
   }

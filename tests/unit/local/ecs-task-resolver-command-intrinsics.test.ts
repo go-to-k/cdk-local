@@ -66,6 +66,8 @@ function stateContext(extra: Partial<EcsImageResolutionContext> = {}): EcsImageR
       Cr: record('AWS::CloudFormation::CustomResource', 'cr-id', { 'Parameter.Value': 'ssm-plaintext' }),
       Db: record('AWS::RDS::DBInstance', 'db-id', { 'MasterUserSecret.SecretArn': 'arn:secret' }),
       Nested: record('AWS::CloudFormation::Stack', 'nested-id', { 'Outputs.Pw': 'nested-plaintext' }),
+      Stream: record('AWS::IVS::StreamKey', 'stream-id', { Value: 'ivs-plaintext' }),
+      Acc: record('AWS::ManagedBlockchain::Accessor', 'ac-id', { BillingToken: 'billing-plaintext' }),
     },
     pseudoParameters: { accountId: '123456789012', region: 'us-east-1', partition: 'aws' },
     ...extra,
@@ -137,6 +139,9 @@ describe('ECS container argv intrinsics (issue #961)', () => {
     ['any custom resource attribute', { 'Fn::GetAtt': ['Cr', 'Parameter.Value'] }, 'ssm-plaintext'],
     ['a Custom:: resource attribute', { 'Fn::GetAtt': ['Custom', 'Value'] }, 'custom-plaintext'],
     ['a nested stack output', { 'Fn::GetAtt': ['Nested', 'Outputs.Pw'] }, 'nested-plaintext'],
+    // go-to-k/cdk-local#1058: credentials only the shared table names.
+    ['an IVS stream key', { 'Fn::GetAtt': ['Stream', 'Value'] }, 'ivs-plaintext'],
+    ['a Managed Blockchain billing token', { 'Fn::GetAtt': ['Acc', 'BillingToken'] }, 'billing-plaintext'],
   ])('refuses %s instead of putting it on the docker run argv', (_label, element, plaintext) => {
     const { task, container } = resolve({ Command: ['run', element] }, stateContext());
     expect(container.command).toEqual(['run', '']);
