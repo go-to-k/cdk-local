@@ -66,6 +66,9 @@ function stateContext(extra: Partial<EcsImageResolutionContext> = {}): EcsImageR
       Cr: record('AWS::CloudFormation::CustomResource', 'cr-id', { 'Parameter.Value': 'ssm-plaintext' }),
       Db: record('AWS::RDS::DBInstance', 'db-id', { 'MasterUserSecret.SecretArn': 'arn:secret' }),
       Nested: record('AWS::CloudFormation::Stack', 'nested-id', { 'Outputs.Pw': 'nested-plaintext' }),
+      Stream: record('AWS::IVS::StreamKey', 'stream-id', { Value: 'ivs-plaintext' }),
+      Acc: record('AWS::ManagedBlockchain::Accessor', 'ac-id', { BillingToken: 'billing-plaintext' }),
+      Hook: record('AWS::CodePipeline::Webhook', 'hook-id', { Url: 'https://hook?token=plaintext' }),
     },
     pseudoParameters: { accountId: '123456789012', region: 'us-east-1', partition: 'aws' },
     ...extra,
@@ -137,6 +140,9 @@ describe('ECS container argv intrinsics (issue #961)', () => {
     ['any custom resource attribute', { 'Fn::GetAtt': ['Cr', 'Parameter.Value'] }, 'ssm-plaintext'],
     ['a Custom:: resource attribute', { 'Fn::GetAtt': ['Custom', 'Value'] }, 'custom-plaintext'],
     ['a nested stack output', { 'Fn::GetAtt': ['Nested', 'Outputs.Pw'] }, 'nested-plaintext'],
+    // go-to-k/cdk-local#1058: credentials only the shared table names.
+    ['an IVS stream key', { 'Fn::GetAtt': ['Stream', 'Value'] }, 'ivs-plaintext'],
+    ['a Managed Blockchain billing token', { 'Fn::GetAtt': ['Acc', 'BillingToken'] }, 'billing-plaintext'],
   ])('refuses %s instead of putting it on the docker run argv', (_label, element, plaintext) => {
     const { task, container } = resolve({ Command: ['run', element] }, stateContext());
     expect(container.command).toEqual(['run', '']);
@@ -576,5 +582,59 @@ describe('argv refusal wiring in run-task / start-service (issue #961)', () => {
     // The call is a statement of its own, not guarded on the same line.
     expect(source.split('\n').some((l) => l.trim() === call)).toBe(true);
     expect(indentOf(call)).toBe(indentOf('if (stateProvider && taskNeeds.needsCrossStackResolver)'));
+  });
+});
+
+// go-to-k/cdk-local#1058: a `Fn::Sub` binding wins over a same-named attribute
+// read, as substitution resolves it; a bound VALUE is still judged.
+describe('ECS argv: Fn::Sub bindings and credential attributes', () => {
+  it('serves a placeholder bound to a literal that shadows a credential attribute name', () => {
+    const { container } = resolve(
+      { Command: ['run', { 'Fn::Sub': ['--hook=${Hook.Url}', { 'Hook.Url': 'local' }] }] },
+      stateContext()
+    );
+    expect(container.command).toEqual(['run', '--hook=local']);
+    expect(container.unresolvedCommandElements).toBeUndefined();
+  });
+
+  it('refuses the same placeholder when nothing binds it', () => {
+    const { container } = resolve({ Command: ['run', { 'Fn::Sub': '--hook=${Hook.Url}' }] }, stateContext());
+    expect(container.command).toEqual(['run', '']);
+    expect(container.unresolvedCommandElements?.[0]?.reason).toContain('may be a secret');
+  });
+
+  it('serves a literal whose only credential read is in a binding the template never references', () => {
+    const { container } = resolve(
+      { Command: ['run', { 'Fn::Sub': ['plain', { K: { 'Fn::GetAtt': ['Stream', 'Value'] } }] }] },
+      stateContext()
+    );
+    expect(container.command).toEqual(['run', 'plain']);
+    expect(container.unresolvedCommandElements).toBeUndefined();
+  });
+
+  it('refuses a binding whose value reads a credential attribute', () => {
+    const { container } = resolve(
+      { Command: ['run', { 'Fn::Sub': ['k=${K}', { K: { 'Fn::GetAtt': ['Stream', 'Value'] } }] }] },
+      stateContext()
+    );
+    expect(container.command).toEqual(['run', '']);
+    expect(container.unresolvedCommandElements?.[0]?.reason).toContain('may be a secret');
+  });
+});
+
+describe('ECS Environment: credential attributes from state stay off the argv', () => {
+  it('marks an env value read from a credential attribute sensitive, and an ARN not', () => {
+    const { container } = resolve(
+      {
+        Environment: [
+          { Name: 'STREAM_KEY', Value: { 'Fn::GetAtt': ['Stream', 'Value'] } },
+          { Name: 'HOOK', Value: { 'Fn::Sub': 'u=${Hook.Url}' } },
+          { Name: 'BUCKET', Value: { 'Fn::GetAtt': ['Bucket', 'Arn'] } },
+        ],
+      },
+      stateContext()
+    );
+    expect(container.environment['STREAM_KEY']).toBe('ivs-plaintext');
+    expect([...(container.sensitiveEnvKeys ?? [])].sort()).toEqual(['HOOK', 'STREAM_KEY']);
   });
 });

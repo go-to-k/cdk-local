@@ -7,6 +7,7 @@ import { describeAwsFailureForWarn } from './credential-error.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { defineOwnKey } from '../utils/own-keys.js';
 import { nestedParameterSource } from '../synthesis/nested-stacks.js';
+import { isSecretCapableGetAtt } from './secret-attributes.js';
 
 /**
  * CloudFormation dynamic references (`{{resolve:secretsmanager:...}}`,
@@ -140,14 +141,16 @@ export function withoutKeys<T>(
  *   - a `Ref` (or `Fn::Sub` `${Name}`) to a template parameter declared
  *     `NoEcho: true`;
  *   - a `Fn::GetAtt` (or `Fn::Sub` `${Res.Attr}`) on a secret-capable
- *     attribute: `AWS::IAM::AccessKey.SecretAccessKey`,
- *     `AWS::AppSync::ApiKey.ApiKey`, `AWS::Cognito::UserPoolClient.ClientSecret`,
- *     any attribute of a custom resource (`Custom::*` /
- *     `AWS::CloudFormation::CustomResource`, which can return anything), and a
+ *     attribute, per `isSecretCapableGetAtt` (`secret-attributes.ts`): a
+ *     credential-bearing name, any credential path in cdkd's reviewed table
+ *     (`AWS::IAM::AccessKey.SecretAccessKey`, `AWS::IVS::StreamKey.Value`,
+ *     ..., go-to-k/cdk-local#1058), any attribute of a custom resource, and a
  *     nested stack's `Outputs.*` (which can pass a secret through).
  *
- * Every other fill (an ARN or endpoint `Fn::GetAtt`, a `Ref` to an ordinary
- * parameter) is configuration and stays inline.
+ * A `Fn::GetAtt` whose logical id or attribute name is computed (not a
+ * literal) is treated as a secret too: nothing here can tell which attribute
+ * it reads. Every other fill (an ARN or endpoint `Fn::GetAtt`, a `Ref` to an
+ * ordinary parameter) is configuration and stays inline.
  */
 export function deployedFillMayBeSecret(
   templateValue: unknown,
@@ -169,13 +172,7 @@ export function deployedFillMayBeSecret(
     const type =
       res && typeof res === 'object' ? (res as Record<string, unknown>)['Type'] : undefined;
     if (typeof type !== 'string') return false;
-    if (type.startsWith('Custom::') || type === 'AWS::CloudFormation::CustomResource') return true;
-    if (type === 'AWS::CloudFormation::Stack') return attribute.startsWith('Outputs.');
-    return (
-      (type === 'AWS::IAM::AccessKey' && attribute === 'SecretAccessKey') ||
-      (type === 'AWS::AppSync::ApiKey' && attribute === 'ApiKey') ||
-      (type === 'AWS::Cognito::UserPoolClient' && attribute === 'ClientSecret')
-    );
+    return isSecretCapableGetAtt(type, attribute);
   };
   const getAttTarget = (arg: unknown): [string, string] | undefined => {
     if (Array.isArray(arg) && typeof arg[0] === 'string' && typeof arg[1] === 'string') {
@@ -215,7 +212,9 @@ export function deployedFillMayBeSecret(
     }
     if (Object.hasOwn(obj, 'Fn::GetAtt')) {
       const target = getAttTarget(obj['Fn::GetAtt']);
-      if (target && secretAttribute(target[0], target[1])) return true;
+      // A computed target (CloudFormation takes a `Ref` as the attribute name)
+      // names no attribute this check can classify: it may be a credential.
+      if (target === undefined || secretAttribute(target[0], target[1])) return true;
     }
     if (Object.hasOwn(obj, 'Ref')) {
       const target = obj['Ref'];

@@ -24,6 +24,7 @@ import {
   parseDynamicReference,
   resolveDynamicReferencesInEnv,
 } from '../../../src/local/dynamic-reference-resolver.js';
+import { CREDENTIAL_GETATT_ATTRIBUTES } from '../../../src/local/credential-attributes.generated.js';
 import { getLogger } from '../../../src/utils/logger.js';
 
 const PLAINTEXT = 'pl41ntext-S3CRET-value';
@@ -616,6 +617,38 @@ describe('deployedFillMayBeSecret', () => {
     ['undefined', undefined],
   ])('leaves %s inline', (_label, value) => {
     expect(deployedFillMayBeSecret(value, params)).toBe(false);
+  });
+
+  // go-to-k/cdk-local#1058: every credential path in the shared table, not
+  // only the three this arm once hardcoded (an IVS stream key reached argv).
+  it.each(
+    Object.entries(CREDENTIAL_GETATT_ATTRIBUTES).flatMap(([type, paths]) =>
+      paths.map((path) => [type, path] as const)
+    )
+  )('flags a GetAtt of %s.%s, also through an Fn::Sub string', (type, path) => {
+    const template = { Resources: { Res: { Type: type } } };
+    expect(deployedFillMayBeSecret({ 'Fn::GetAtt': ['Res', path] }, template)).toBe(true);
+    expect(deployedFillMayBeSecret({ 'Fn::Sub': `k=\${Res.${path}}` }, template)).toBe(true);
+  });
+
+  it.each([
+    ['a Ref as the attribute name', { 'Fn::GetAtt': ['Res', { Ref: 'AttrName' }] }],
+    ['a Ref as the logical id', { 'Fn::GetAtt': [{ Ref: 'Target' }, 'Arn'] }],
+    ['a non-literal string form', { 'Fn::GetAtt': { 'Fn::Sub': 'Res.Arn' } }],
+  ])('flags a computed GetAtt target (%s): nothing can classify it', (_label, value) => {
+    expect(deployedFillMayBeSecret(value, { Resources: { Res: { Type: 'AWS::S3::Bucket' } } })).toBe(true);
+  });
+
+  it('flags an IVS stream key and leaves its ARN inline', () => {
+    const template = { Resources: { Key: { Type: 'AWS::IVS::StreamKey' } } };
+    expect(deployedFillMayBeSecret({ 'Fn::GetAtt': ['Key', 'Value'] }, template)).toBe(true);
+    expect(deployedFillMayBeSecret({ 'Fn::GetAtt': ['Key', 'Arn'] }, template)).toBe(false);
+  });
+
+  it('flags a credential-named attribute the table does not list', () => {
+    const template = { Resources: { Db: { Type: 'AWS::Some::Thing' } } };
+    expect(deployedFillMayBeSecret({ 'Fn::GetAtt': ['Db', 'MasterPassword'] }, template)).toBe(true);
+    expect(deployedFillMayBeSecret({ 'Fn::GetAtt': ['Db', 'MasterSecretArn'] }, template)).toBe(false);
   });
 
   it('a NoEcho Ref is only flagged when the template declares the parameter NoEcho', () => {
