@@ -67,6 +67,7 @@ import {
   addEcsAssumeRoleOptions,
   addImageOverrideOptions,
   ecsClusterOption,
+  emulatorCopyTaskRoleMessage,
   isBareAssumeRole,
   resolveEcsAssumeRoleOption,
   loadMixedModeContainerStates,
@@ -414,6 +415,9 @@ async function localRunTaskCommand(
     let assumedCredentials: RunEcsTaskOptions['taskCredentials'];
     let resolvedRoleArn: string | undefined;
     if (effectiveAssumeRole === true) {
+      if (!task.taskRoleArn && task.taskRoleUnresolved?.reason === 'emulator-copy') {
+        throw new Error(emulatorCopyTaskRoleMessage(task.taskRoleUnresolved.logicalId));
+      }
       if (!task.taskRoleArn) {
         throw new Error(
           `--assume-role passed without an ARN but the task definition has no resolvable TaskRoleArn. ` +
@@ -635,7 +639,10 @@ async function resolvePlaceholderAccount(
   // Under `workloadIdentity: 'caller'` the account follows where the stack was
   // read: the caller under `--from-cfn-stack`, else the `--role-arn` role (the
   // deploy account); otherwise `--profile` is threaded (issue #245).
-  const sts = new STSClient(accountLookupStsClientConfig({ region, profile, readFromCfnStack }));
+  // The account fills a role assumed in real AWS (#1054).
+  const sts = new STSClient(
+    accountLookupStsClientConfig({ region, profile, readFromCfnStack, forRole: true })
+  );
   try {
     const identity = await sts.send(new GetCallerIdentityCommand({}));
     const account = identity.Account;
@@ -807,6 +814,9 @@ export async function buildEcsImageResolutionContext(
     if (loaded) {
       ctx.stateResources = loaded.resources;
       ctx.stateRegion = loaded.region;
+      if (loaded.realSideLogicalIds !== undefined) {
+        ctx.stateRealSideLogicalIds = loaded.realSideLogicalIds;
+      }
       // Mixed mode with real AWS unread: the record's "real-aws" roles are the
       // emulator's, never to be assumed in real AWS (go-to-k/cdkd#6223).
       if (loaded.realSideUnread) {

@@ -2360,12 +2360,15 @@ export function resolveStartApiAssumeRoleArn(args: {
   }
   // Mixed mode: the record's roles are the emulator's, and the role is
   // assumed in real AWS (go-to-k/cdk-local#951).
-  if (stateBundle && stateRoleRecordIsEmulatorSide()) {
+  if (stateBundle && stateRoleRecordIsEmulatorSide(stateBundle.realSideUnread)) {
     getLogger().warn(mixedModeEmulatorRoleWarning(`--assume-role ${logicalId}=<arn>`));
     return undefined;
   }
   if (stateBundle) {
-    const fromState = resolveExecutionRoleArnFromState(stateBundle.state, logicalId);
+    const fromState = resolveExecutionRoleArnFromState(
+      { ...stateBundle.state, realSideLogicalIds: stateBundle.realSideLogicalIds },
+      logicalId
+    );
     if (fromState) {
       // Issue #570: FLATTENED. Under `--from-cfn-stack` the state record is
       // built from CloudFormation responses, so this ARN is wire-derived and
@@ -2606,11 +2609,10 @@ export async function buildContainerSpec(args: {
   // state-resolver already warned about are suppressed in the downstream
   // env-resolver's generic warn loop so the user sees one warn per key.
   let templateEnv = getTemplateEnv(lambda.resource);
+  // Mixed mode: this function's own exceptions pick its names (#905) and,
+  // through the bundle's provenance, its role (#1054).
   const stackBundle = stateByStack.get(lambda.stack.stackName);
-  // Mixed mode: this function's own exceptions pick its names (#905).
-  const stateBundle =
-    stackBundle?.byLambda?.get(logicalId) ??
-    (stackBundle?.withoutSharedState ? undefined : stackBundle);
+  const stateBundle = functionStateBundle(stackBundle, logicalId);
   let stateAudit: ReturnType<typeof substituteEnvVarsFromState>['audit'] | undefined;
   const plaintextKeys = new Set<string>();
   const deployedSecretKeys: string[] = [];
@@ -2733,8 +2735,10 @@ export async function buildContainerSpec(args: {
     logicalId,
     assumeRole,
     lambdaResource: lambda.resource,
-    // The execution role is assumed through real STS: the stack's names.
-    stateBundle: stackBundle?.withoutSharedState ? undefined : stackBundle,
+    // This function's own bundle, as for its env: in mixed mode its records
+    // carry the provenance of ITS exceptions, and a role is read only off a
+    // record served from the real copy (go-to-k/cdk-local#1054).
+    stateBundle,
   });
   // The region the container runs in, which is also the `--assume-role` STS
   // hop's region: `--region`, the host variables (both already in
@@ -3916,8 +3920,27 @@ async function reloadAllServers(args: {
  * the stack's state could not be loaded or the user did not pass
  * `--from-state`.
  */
+/**
+ * The state bundle one function reads, for its env AND its role: its own
+ * (AWS Emulator mixed mode, its own `--env-vars` exceptions, #905), else the
+ * stack's shared one when there is one.
+ */
+export function functionStateBundle(
+  stackBundle: StackStateBundle | undefined,
+  logicalId: string
+): StackStateBundle | undefined {
+  return (
+    stackBundle?.byLambda?.get(logicalId) ??
+    (stackBundle?.withoutSharedState ? undefined : stackBundle)
+  );
+}
+
 export interface StackStateBundle {
   state: StackState;
+  /** The record's real-AWS side could not be read (`LocalStateRecord.realSideUnread`). */
+  realSideUnread?: boolean;
+  /** The record's provenance (`LocalStateRecord.realSideLogicalIds`). */
+  realSideLogicalIds?: readonly string[] | undefined;
   /**
    * The region the state was loaded from — the owning stack's region, used
    * first when resolving a `{{resolve:...}}` env value (issue #784).
@@ -4204,7 +4227,14 @@ async function loadStackStateBundle(
       outputs: loaded.outputs,
       lastModified: 0,
     };
-    const bundle: StackStateBundle = { state: syntheticState, region: loaded.region };
+    const bundle: StackStateBundle = {
+      state: syntheticState,
+      region: loaded.region,
+      ...(loaded.realSideUnread === true && { realSideUnread: true }),
+      ...(loaded.realSideLogicalIds !== undefined && {
+        realSideLogicalIds: loaded.realSideLogicalIds,
+      }),
+    };
     if (args.intrinsicEnv) {
       const pseudo =
         args.pseudoParameters ??

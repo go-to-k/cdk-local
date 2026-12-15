@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 import {
   REAL_AWS_SENTINEL,
   createMixedModeStateProvider,
+  withRealSideRoleLookups,
   describeRealAwsExceptions,
   findLegacyAwsEmulatorSentinels,
   findRealAwsExceptions,
@@ -465,6 +466,27 @@ describe('createMixedModeStateProvider', () => {
     region: 'us-east-1',
   };
 
+  it('a side that throws waits for the other side to settle before the read fails (#1054)', async () => {
+    let realSettled = false;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const p = createMixedModeStateProvider({
+      emulator: fakeProvider(emuRecord, { load: vi.fn(async () => Promise.reject(new Error('refused'))) }),
+      real: fakeProvider(realRecord, {
+        load: vi.fn(async () => {
+          await gate;
+          realSettled = true;
+          return realRecord;
+        }),
+      }),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    const read = p.load('S', 'us-east-1').catch((err: Error) => ({ err, realSettled }));
+    await new Promise((r) => setTimeout(r, 5));
+    release();
+    expect(await read).toEqual({ err: expect.objectContaining({ message: 'refused' }), realSettled: true });
+  });
+
   it('takes excepted services from real AWS and everything else from the emulator', async () => {
     const p = createMixedModeStateProvider({
       emulator: fakeProvider(emuRecord),
@@ -595,5 +617,218 @@ describe('CfnLocalStateProvider endpointOverride (the emulator side of mixed mod
     expect(creds.accessKeyId).toBe('EMUKEY');
     expect(client.config['profile']).toBeUndefined();
     p.dispose();
+  });
+});
+
+/**
+ * #1054: the role to assume is always looked up in real AWS, by the logical ID
+ * AND type of the resource the merged record names, against the LATEST load.
+ * No real counterpart (real AWS unread, resource removed) resolves no role:
+ * the emulator's name never reaches real AWS.
+ */
+describe('mixed mode: the real-AWS role lookups', () => {
+  const rec = (resources: Record<string, [string, string]>): LocalStateRecord => ({
+    resources: Object.fromEntries(
+      Object.entries(resources).map(([id, [type, phys]]) => [id, res(type, phys)])
+    ),
+    outputs: {},
+    region: 'us-east-1',
+  });
+  const FN = 'AWS::Lambda::Function';
+  const TABLE = 'AWS::DynamoDB::Table';
+
+  it('matches the type: a table sharing the function emulator name is not its counterpart', async () => {
+    const roleOf = vi.fn(async (id: string) => `arn:${id}`);
+    const p = createMixedModeStateProvider({
+      emulator: fakeProvider(rec({ Table: [TABLE, 'same'], Fn: [FN, 'same'] })),
+      real: fakeProvider(rec({ Table: [TABLE, 'real-t'], Fn: [FN, 'real-fn'] }), {
+        resolveLambdaExecutionRoleArn: roleOf,
+      }),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    await p.load('S', undefined);
+    expect(await p.resolveLambdaExecutionRoleArn!('same')).toBe('arn:real-fn');
+  });
+
+  it('same type, same name on the other copy: the logical ID the record served decides (eager and lazy)', async () => {
+    const roleOf = vi.fn(async (id: string) => `arn:${id}`);
+    // Real B is listed first and carries the name emulator A has.
+    const realRec = rec({ B: [FN, 'shared'], A: [FN, 'real-a'] });
+    let emuRec = rec({ A: [FN, 'shared'], B: [FN, 'emu-b'] });
+    const eager = createMixedModeStateProvider({
+      emulator: fakeProvider(undefined, { load: vi.fn(async () => emuRec) }),
+      real: fakeProvider(realRec, { resolveLambdaExecutionRoleArn: roleOf }),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    const lazy = withRealSideRoleLookups(fakeProvider(undefined, { load: vi.fn(async () => emuRec) }), () =>
+      fakeProvider(realRec, { resolveLambdaExecutionRoleArn: roleOf })
+    );
+    for (const p of [eager, lazy]) {
+      emuRec = rec({ A: [FN, 'shared'], B: [FN, 'emu-b'] });
+      await p.load('S', undefined);
+      expect(await p.resolveLambdaExecutionRoleArn!('shared')).toBe('arn:real-a');
+      // A removed on reload: nothing the record served is named 'shared'.
+      emuRec = rec({ B: [FN, 'emu-b'] });
+      await p.load('S', undefined);
+      expect(await p.resolveLambdaExecutionRoleArn!('shared')).toBeUndefined();
+      // Two served resources of the type under one name: ambiguous, no guess.
+      emuRec = rec({ A: [FN, 'dup'], B: [FN, 'dup'] });
+      await p.load('S', undefined);
+      expect(await p.resolveLambdaExecutionRoleArn!('dup')).toBeUndefined();
+    }
+  });
+
+  it('a reload that drops the real function, or an unread real side, resolves no role', async () => {
+    let realRec: LocalStateRecord | undefined = rec({ Fn: [FN, 'real-fn'] });
+    const roleOf = vi.fn(async (id: string) => `arn:${id}`);
+    const p = createMixedModeStateProvider({
+      emulator: fakeProvider(rec({ Fn: [FN, 'emu-fn'] })),
+      real: fakeProvider(undefined, { load: vi.fn(async () => realRec), resolveLambdaExecutionRoleArn: roleOf }),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    await p.load('S', undefined);
+    expect(await p.resolveLambdaExecutionRoleArn!('emu-fn')).toBe('arn:real-fn');
+    realRec = rec({});
+    await p.load('S', undefined);
+    expect(await p.resolveLambdaExecutionRoleArn!('emu-fn')).toBeUndefined();
+    realRec = undefined;
+    vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    await p.load('S', undefined);
+    expect(await p.resolveLambdaExecutionRoleArn!('emu-fn')).toBeUndefined();
+    expect(roleOf).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+  });
+
+  it('withRealSideRoleLookups: one real read per emulator load, typed, terminal, and a failure is no role', async () => {
+    const realLoad = vi.fn(async () => rec({ Table: [TABLE, 'real-t'], Fn: [FN, 'real-fn'] }));
+    const roleOf = vi.fn(async (id: string) => `arn:${id}`);
+    const createReal = vi.fn(() =>
+      fakeProvider(undefined, { load: realLoad, resolveLambdaExecutionRoleArn: roleOf })
+    );
+    const p = withRealSideRoleLookups(
+      fakeProvider(rec({ Table: [TABLE, 'same'], Fn: [FN, 'same'] })),
+      createReal
+    );
+    await p.load('S', undefined);
+    expect(createReal).not.toHaveBeenCalled();
+    expect(await p.resolveLambdaExecutionRoleArn!('same')).toBe('arn:real-fn');
+    expect(await p.resolveLambdaExecutionRoleArn!('same')).toBe('arn:real-fn');
+    expect(realLoad).toHaveBeenCalledTimes(1);
+    await p.load('S', undefined);
+    await p.resolveLambdaExecutionRoleArn!('same');
+    expect(realLoad).toHaveBeenCalledTimes(2);
+    expect(await p.resolveLambdaExecutionRoleArn!('unknown')).toBeUndefined();
+
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    const failing = withRealSideRoleLookups(fakeProvider(rec({ Fn: [FN, 'emu-fn'] })), () =>
+      fakeProvider(undefined, { load: vi.fn(async () => Promise.reject(new Error('private text'))) })
+    );
+    await failing.load('S', undefined);
+    expect(await failing.resolveLambdaExecutionRoleArn!('emu-fn')).toBeUndefined();
+    expect(warn.mock.calls.map((c: unknown[]) => String(c[0])).join('\n')).not.toContain('private text');
+    warn.mockRestore();
+
+    p.dispose();
+    await expect(p.resolveLambdaExecutionRoleArn!('same')).rejects.toThrow(/after dispose/);
+    expect(createReal).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('mixed mode: physical-ID swaps (#1054)', () => {
+  it('an emulator name two resources share is never swapped to either real name', async () => {
+    const emuRec: LocalStateRecord = {
+      resources: {
+        Secret: res('AWS::SecretsManager::Secret', 'shared'),
+        Table: res('AWS::DynamoDB::Table', 'shared'),
+        Other: res('AWS::SecretsManager::Secret', 'emu-other'),
+      },
+      outputs: { A: 'shared', B: 'emu-other' },
+      region: 'us-east-1',
+    };
+    const realRec: LocalStateRecord = {
+      resources: {
+        Secret: res('AWS::SecretsManager::Secret', 'real-secret'),
+        Other: res('AWS::SecretsManager::Secret', 'real-other'),
+      },
+      outputs: {},
+      region: 'us-east-1',
+    };
+    const p = createMixedModeStateProvider({
+      emulator: fakeProvider(emuRec),
+      real: fakeProvider(realRec),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    const r = (await p.load('S', undefined))!;
+    expect(r.outputs).toEqual({ A: 'shared', B: 'real-other' });
+  });
+});
+
+describe('mixed mode: record provenance (#1054)', () => {
+  const r = (resources: Record<string, [string, string]>): LocalStateRecord => ({
+    resources: Object.fromEntries(Object.entries(resources).map(([id, [t, p]]) => [id, res(t, p)])),
+    outputs: {},
+    region: 'us-east-1',
+  });
+  const emu = r({ Secret: ['AWS::SecretsManager::Secret', 'e-s'], Fn: ['AWS::Lambda::Function', 'e-f'] });
+  const real = r({ Secret: ['AWS::SecretsManager::Secret', 'r-s'], Fn: ['AWS::Lambda::Function', 'r-f'] });
+  const merged = (e: LocalStateRecord | undefined, rr: LocalStateRecord | undefined) =>
+    createMixedModeStateProvider({
+      emulator: fakeProvider(e),
+      real: fakeProvider(rr),
+      realServices: ['SECRETS_MANAGER'],
+    }).load('S', undefined);
+
+  it('names exactly the records served from the real copy, in every branch', async () => {
+    vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    expect((await merged(emu, real))!.realSideLogicalIds).toEqual(['Secret']);
+    expect((await merged(emu, undefined))!.realSideLogicalIds).toEqual([]);
+    expect((await merged(undefined, real))!.realSideLogicalIds).toEqual(['Secret']);
+    const lazy = withRealSideRoleLookups(fakeProvider(emu), () => fakeProvider(real));
+    expect((await lazy.load('S', undefined))!.realSideLogicalIds).toEqual([]);
+    vi.restoreAllMocks();
+  });
+});
+
+describe('withRealSideRoleLookups: no real-AWS read an ordinary run does not need (#1054)', () => {
+  const r = (): LocalStateRecord => ({
+    resources: { Fn: res('AWS::Lambda::Function', 'e-f') },
+    outputs: {},
+    region: 'us-east-1',
+  });
+  it('reads the real copy only for a role lookup, and never when the real side cannot answer one', async () => {
+    const realLoad = vi.fn(async () => r());
+    const create = vi.fn(() => fakeProvider(undefined, { load: realLoad }));
+    const p = withRealSideRoleLookups(fakeProvider(r()), create);
+    await p.load('S', undefined);
+    await p.resolveTemplateSsmParameters?.({} as never);
+    expect(realLoad).not.toHaveBeenCalled();
+    // A host real side with no live role lookup (cdkd's S3 provider): no read.
+    expect(await p.resolveLambdaExecutionRoleArn!('e-f')).toBeUndefined();
+    expect(await p.resolveAgentCoreRuntimeRoleArn!('e-f')).toBeUndefined();
+    expect(realLoad).not.toHaveBeenCalled();
+  });
+});
+
+describe('mixed mode: a host provider that reports its own emulator misses (#1054)', () => {
+  it('a reload from neither copy to real-with-drops still prints the unresolved warning', async () => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    let realRec: LocalStateRecord | undefined;
+    const p = createMixedModeStateProvider({
+      emulator: fakeProvider(undefined),
+      real: fakeProvider(undefined, { load: vi.fn(async () => realRec) }),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    await p.load('S', undefined);
+    realRec = {
+      resources: {
+        Secret: res('AWS::SecretsManager::Secret', 'r-s'),
+        Table: res('AWS::DynamoDB::Table', 'r-t'),
+      },
+      outputs: {},
+      region: 'us-east-1',
+    };
+    await p.load('S', undefined);
+    expect(warn.mock.calls.map((c: unknown[]) => String(c[0])).filter((l) => l.includes('stay unresolved'))).toHaveLength(1);
+    warn.mockRestore();
   });
 });

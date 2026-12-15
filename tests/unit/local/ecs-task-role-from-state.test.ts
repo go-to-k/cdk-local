@@ -141,6 +141,118 @@ describe('resolveEcsTaskTarget — same-stack task role against a state record',
     expect(task.taskRoleUnresolved?.reason).toBe('no-record');
   });
 
+  it('mixed mode: reads the role record only when it was served from the real copy (#1054)', async () => {
+    warnMock.mockClear();
+    const { setActiveWorkloadAwsWiring } = await import('../../../src/local/workload-aws-wiring.js');
+    setActiveWorkloadAwsWiring({ mode: 'forward', mixed: {}, dispose: () => undefined } as never);
+    try {
+      const emulatorCopy = resolveEcsTaskTarget('App:Task', [stack()], {
+        stateResources: roleRecord({ Arn: DEPLOYED_ARN }),
+        stateRealSideLogicalIds: [],
+      });
+      // No ARN, never the logical-id guess, and no warning while resolving
+      // (no role flag may be in play): the bare flag refuses, naming the cause.
+      expect(emulatorCopy.taskRoleArn).toBeUndefined();
+      expect(emulatorCopy.taskRoleUnresolved).toEqual({
+        logicalId: 'TaskRole30FC0FBB',
+        reason: 'emulator-copy',
+      });
+      expect(warnMock).not.toHaveBeenCalled();
+      const realCopy = resolveEcsTaskTarget('App:Task', [stack()], {
+        stateResources: roleRecord({ Arn: DEPLOYED_ARN }),
+        stateRealSideLogicalIds: ['TaskRole30FC0FBB'],
+      });
+      expect(realCopy.taskRoleArn).toBe(DEPLOYED_ARN);
+      // Unknown provenance: as before.
+      const unknown = resolveEcsTaskTarget('App:Task', [stack()], {
+        stateResources: roleRecord({ Arn: DEPLOYED_ARN }),
+      });
+      expect(unknown.taskRoleArn).toBe(DEPLOYED_ARN);
+    } finally {
+      setActiveWorkloadAwsWiring(undefined);
+    }
+  });
+
+  it.each([
+    ['Fn::Sub over a custom resource attribute', { 'Fn::Sub': '${Custom.RoleArn}' }],
+    ['Fn::Join over a custom resource attribute', { 'Fn::Join': ['', [{ 'Fn::GetAtt': ['Custom', 'RoleArn'] }]] }],
+  ])('mixed mode: %s resolves only off a real-copy record, task and execution role (#1054)', async (_n, value) => {
+    const { setActiveWorkloadAwsWiring } = await import('../../../src/local/workload-aws-wiring.js');
+    setActiveWorkloadAwsWiring({ mode: 'forward', mixed: {}, dispose: () => undefined } as never);
+    const st = stack();
+    const task = st.template.Resources!['Task']!.Properties as Record<string, unknown>;
+    task['TaskRoleArn'] = value;
+    task['ExecutionRoleArn'] = value;
+    st.template.Resources!['Custom'] = { Type: 'Custom::RoleMaker', Properties: {} };
+    const records = (arn: string) =>
+      ({
+        Custom: { physicalId: 'c', resourceType: 'Custom::RoleMaker', properties: {}, attributes: { RoleArn: arn } },
+      }) as never;
+    try {
+      const emu = resolveEcsTaskTarget('App:Task', [st], {
+        stateResources: records('arn:aws:iam::000000000000:role/emu'),
+        stateRealSideLogicalIds: [],
+      });
+      expect([emu.taskRoleArn, emu.executionRoleArn]).toEqual([undefined, undefined]);
+      const real = resolveEcsTaskTarget('App:Task', [st], {
+        stateResources: records(DEPLOYED_ARN),
+        stateRealSideLogicalIds: ['Custom'],
+      });
+      expect([real.taskRoleArn, real.executionRoleArn]).toEqual([DEPLOYED_ARN, DEPLOYED_ARN]);
+    } finally {
+      setActiveWorkloadAwsWiring(undefined);
+    }
+  });
+
+  it('mixed mode with provenance: a role over template parameters (SSM, a nested stack parent) does not resolve (#1054)', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('../../../src/local/workload-aws-wiring.js');
+    setActiveWorkloadAwsWiring({ mode: 'forward', mixed: {}, dispose: () => undefined } as never);
+    const st = stack();
+    (st.template.Resources!['Task']!.Properties as Record<string, unknown>)['TaskRoleArn'] = {
+      'Fn::Sub': '${RoleArnParam}',
+    };
+    try {
+      const params = { stateResources: {}, stateParameters: { RoleArnParam: 'arn:aws:iam::000000000000:role/emu' } };
+      expect(
+        resolveEcsTaskTarget('App:Task', [st], { ...params, stateRealSideLogicalIds: [] } as never).taskRoleArn
+      ).toBeUndefined();
+      // Unknown provenance: as before.
+      expect(resolveEcsTaskTarget('App:Task', [st], params as never).taskRoleArn).toBe(
+        'arn:aws:iam::000000000000:role/emu'
+      );
+    } finally {
+      setActiveWorkloadAwsWiring(undefined);
+    }
+  });
+
+  it.each([
+    ['Fn::Sub', { 'Fn::Sub': 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/Fixed' }],
+    [
+      'Fn::Join',
+      {
+        'Fn::Join': [
+          '',
+          ['arn:', { Ref: 'AWS::Partition' }, ':iam::', { Ref: 'AWS::AccountId' }, ':role/Fixed'],
+        ],
+      },
+    ],
+  ])("mixed mode: a %s role keeps the account for the REAL caller, not the env's emulator account (#1054)", (_n, value) => {
+    const st = stack();
+    (st.template.Resources!['Task']!.Properties as Record<string, unknown>)['TaskRoleArn'] = value;
+    const ctx = { stateResources: {}, pseudoParameters: { accountId: '000000000000', partition: 'aws' } };
+    expect(resolveEcsTaskTarget('App:Task', [st], ctx as never).taskRoleArn).toBe(
+      'arn:aws:iam::000000000000:role/Fixed'
+    );
+    wiring.current = { mode: 'forward', mixed: {} } as never;
+    try {
+      expect(resolveEcsTaskTarget('App:Task', [st], ctx as never).taskRoleArn).toBe(
+        'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/Fixed'
+      );
+    } finally {
+      wiring.current = undefined;
+    }
+  });
+
   it('flags the stack as needing the task-role state', () => {
     expect(detectEcsImageResolutionNeeds(stack()).needsTaskRoleState).toBe(true);
   });

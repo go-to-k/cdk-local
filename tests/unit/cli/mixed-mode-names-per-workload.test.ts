@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
 import type { DiscoveredRoute } from '../../../src/local/route-discovery.js';
 import type { LocalStateProvider } from '../../../src/local/local-state-provider.js';
+import type { ExtraStateProviders } from '../../../src/cli/commands/local-state-source.js';
 import type { ResourceState } from '../../../src/types/state.js';
 
 const { stsSendMock } = vi.hoisted(() => ({ stsSendMock: vi.fn() }));
@@ -32,9 +33,11 @@ const { setAwsEmulatorServiceRouting, awsEmulatorRealServices } = await import(
 const { createMixedModeStateProvider } = await import(
   '../../../src/local/aws-emulator-mixed-mode.js'
 );
-const { groupWorkloadsRoutedApart, UNNAMED_WORKLOAD } = await import(
+const { groupWorkloadsRoutedApart, UNNAMED_WORKLOAD, withSideAwareStateProvider } = await import(
   '../../../src/cli/commands/local-state-source.js'
 );
+const { setActiveWorkloadAwsWiring } = await import('../../../src/local/workload-aws-wiring.js');
+const { CfnLocalStateProvider } = await import('../../../src/local/cfn-local-state-provider.js');
 const { loadStateForRoutedStacks, buildContainerSpec } = await import(
   '../../../src/cli/commands/local-start-api.js'
 );
@@ -88,7 +91,7 @@ function fakeProvider(table: string): LocalStateProvider {
 
 /** The host factory: per service, for the workload it is asked for. */
 const workloads: Array<unknown> = [];
-const extraStateProviders = {
+const ownMergeProviders = {
   fromState: (_opts: unknown, behavior: { workload?: unknown }): LocalStateProvider => {
     workloads.push(behavior.workload);
     const realServices = awsEmulatorRealServices(
@@ -103,6 +106,60 @@ const extraStateProviders = {
     });
   },
 };
+
+/**
+ * The same host, marked side-aware (go-to-k/cdk-local#1054): it builds the copy
+ * it is asked for, and cdk-local merges the two. Counted once per provider, on
+ * the emulator side every provider has.
+ */
+const sideAwareProviders = {
+  fromState: withSideAwareStateProvider((_opts, behavior) => {
+    if (behavior.side === 'emulator') workloads.push(behavior.workload);
+    return fakeProvider(behavior.side === 'real' ? REAL_TABLE : EMU_TABLE);
+  }),
+};
+
+let extraStateProviders: ExtraStateProviders = ownMergeProviders as unknown as ExtraStateProviders;
+
+const MIXED_WIRING = {
+  mode: 'forward',
+  env: {},
+  scrubEnvKeys: [],
+  mounts: [],
+  loopbackPorts: [],
+  probeHealth: false,
+  dispose: () => undefined,
+  mixed: {
+    realServices: [],
+    emulatorEndpoint: { url: 'https://127.0.0.1:9397', hostname: '127.0.0.1', port: 9397, loopback: true },
+    resignPort: 47397,
+    resignEndpoint: 'https://127.0.0.1:47397',
+    emulatorCredentials: { accessKeyId: 'EMU', secretAccessKey: 'e' },
+    resignConfigHostPath: '/tmp/x',
+    emulatorClientOverride: { endpoint: 'https://127.0.0.1:9397' },
+  },
+} as unknown as Parameters<typeof setActiveWorkloadAwsWiring>[0];
+
+/** Run `body`'s cases with the host merging its own copies, then with cdk-local merging them. */
+function eachHost(body: () => void): void {
+  describe.each([
+    ['host merges its own copies', ownMergeProviders],
+    ['side-aware host, cdk-local merges', sideAwareProviders],
+  ])('%s', (_name, providers) => {
+    beforeEach(() => {
+      extraStateProviders = providers as unknown as ExtraStateProviders;
+      setActiveWorkloadAwsWiring(MIXED_WIRING);
+      // No AWS Emulator CloudFormation copy: the side-aware host's emulator
+      // copy is the only one.
+      vi.spyOn(CfnLocalStateProvider.prototype, 'load').mockResolvedValue(undefined);
+    });
+    afterEach(() => {
+      setActiveWorkloadAwsWiring(undefined);
+      vi.restoreAllMocks();
+    });
+    body();
+  });
+}
 
 function route(envOverrides: Record<string, unknown>): void {
   setAwsEmulatorServiceRouting({
@@ -151,7 +208,7 @@ describe('groupWorkloadsRoutedApart', () => {
   });
 });
 
-describe('start-api — names per function', () => {
+eachHost(() => describe('start-api — names per function', () => {
   const fn = (name: string): Record<string, unknown> => ({
     Type: 'AWS::Lambda::Function',
     Properties: {
@@ -255,9 +312,9 @@ describe('start-api — names per function', () => {
     expect((await envOf(params, 'B'))['TABLE']).toBe(REAL_TABLE);
     expect(workloads).toEqual([UNNAMED_WORKLOAD, UNNAMED_WORKLOAD]);
   });
-});
+}));
 
-describe('ECS — names per container', () => {
+eachHost(() => describe('ECS — names per container', () => {
   const taskStack = (): StackInfo =>
     ({
       stackName: 'S',
@@ -369,7 +426,8 @@ describe('ECS — names per container', () => {
       'S:TaskDef',
       [stack],
       { fromState: true } as never,
-      ssmAware as never
+      // A side-aware host's copies answer for themselves; cdk-local picks the SSM side.
+      (extraStateProviders === (sideAwareProviders as unknown) ? extraStateProviders : ssmAware) as never
     );
     const ctx = await buildRunTaskContext(stack, stateProvider, {} as never, stateProviderFor);
     const task = resolveEcsTaskTarget('S:TaskDef', [stack], ctx);
@@ -395,4 +453,4 @@ describe('ECS — names per container', () => {
     expect(envByContainer(task.containers)).toEqual({ A: REAL_TABLE, B: REAL_TABLE });
     expect(workloads).toEqual([UNNAMED_WORKLOAD]);
   });
-});
+}));

@@ -29,10 +29,19 @@
  *
  * Returns `undefined` when no state-source flag is set — the caller
  * skips the substitution pass entirely.
+ *
+ * Under `--aws-emulator`, with a host factory marked by
+ * {@link withSideAwareStateProvider}, the flag names how the REAL-AWS copy of
+ * the stack was deployed, and the AWS Emulator copy is detected among every
+ * source that may hold it (go-to-k/cdk-local#1054). Without a marked factory
+ * nothing here differs from before.
  */
 
 import { CfnLocalStateProvider } from '../../local/cfn-local-state-provider.js';
-import { createMixedModeStateProvider } from '../../local/aws-emulator-mixed-mode.js';
+import {
+  createMixedModeStateProvider,
+  withRealSideRoleLookups,
+} from '../../local/aws-emulator-mixed-mode.js';
 import { getActiveWorkloadAwsWiring } from '../../local/workload-aws-wiring.js';
 import { awsEmulatorRealServices, type AwsEmulatorWorkload } from '../../utils/aws-proxy.js';
 import { getEmbedConfig } from '../../local/embed-config.js';
@@ -41,6 +50,11 @@ import { namedEnvAwsRegion, regionOrAmbientDefault } from '../../utils/ambient-d
 import type { LocalStateProvider } from '../../local/local-state-provider.js';
 import { registeredStack } from '../../synthesis/nested-stacks.js';
 import { nestedStackChain, withNestedStackParameters } from '../../local/nested-stack-state.js';
+import {
+  createEmulatorStateDetector,
+  type EmulatorStateCandidate,
+  type StateProviderSide,
+} from '../../local/emulator-state-source.js';
 
 /**
  * Options each `cdkl` command gathers from its flag set. The built-in
@@ -82,6 +96,17 @@ export interface LocalStateProviderBehavior {
    * `Parameters` ones.
    */
   workload?: AwsEmulatorWorkload | undefined;
+  /**
+   * Set only for a factory marked with {@link withSideAwareStateProvider},
+   * under `--aws-emulator`: the one copy of the stack the returned provider
+   * reads. `'real'`: the copy deployed to real AWS (mixed mode, the host's
+   * own flag active; wrap the reads in whatever scopes them to real AWS).
+   * `'emulator'`: the copy deployed into AWS Emulator, asked even when the
+   * host's flag is off (under `--from-cfn-stack`), as one candidate the
+   * dispatcher detects the emulator copy among. Absent outside AWS Emulator,
+   * where the factory is called exactly as an unmarked one.
+   */
+  side?: StateProviderSide | undefined;
 }
 
 /**
@@ -106,6 +131,59 @@ export type LocalStateProviderFactory = (
  * dispatcher invokes the factory and returns its result.
  */
 export type ExtraStateProviders = Record<string, LocalStateProviderFactory>;
+
+/** The dispatcher's own configuration errors print verbatim in a detector's warning. */
+const TRUSTED = { isTrustedError: (err: unknown): boolean => err instanceof LocalStateSourceError };
+
+const SIDE_AWARE = Symbol.for('cdk-local.sideAwareStateProvider');
+
+/**
+ * Mark a host state-provider factory as side-aware (go-to-k/cdk-local#1054).
+ * Under `--aws-emulator` the dispatcher then builds each copy of the stack
+ * itself: a marked factory is called once per copy with `behavior.side`
+ * (`'real'` / `'emulator'`) and returns a provider for that copy only, and the
+ * dispatcher merges the two with `createMixedModeStateProvider`. The state
+ * flag names how the REAL-AWS copy was deployed; the AWS Emulator copy is
+ * detected among AWS Emulator's CloudFormation and every marked factory's
+ * emulator side (two present: the read is refused). An unmarked factory is
+ * called as before: once, with no `side`, and owns both copies.
+ */
+export function withSideAwareStateProvider(
+  factory: LocalStateProviderFactory,
+  opts: SideAwareStateProviderOptions = {}
+): LocalStateProviderFactory {
+  const marked: LocalStateProviderFactory = (options, behavior) => factory(options, behavior);
+  (marked as unknown as Record<symbol, SideAwareStateProviderOptions>)[SIDE_AWARE] = { ...opts };
+  return marked;
+}
+
+/** Options of {@link withSideAwareStateProvider}. */
+export interface SideAwareStateProviderOptions {
+  /**
+   * How a user removes the host's copy of a stack from AWS Emulator (e.g.
+   * `cdkd destroy --aws-emulator`), named when a stack is refused for being
+   * deployed into AWS Emulator by two tools.
+   */
+  destroyHint?: string;
+}
+
+function sideAwareOptions(
+  factory: LocalStateProviderFactory | undefined
+): SideAwareStateProviderOptions | undefined {
+  const value = (factory as unknown as Record<symbol, unknown> | undefined)?.[SIDE_AWARE];
+  return typeof value === 'object' && value !== null
+    ? (value as SideAwareStateProviderOptions)
+    : undefined;
+}
+
+/** Whether `factory` was marked with {@link withSideAwareStateProvider}. */
+export function isSideAwareStateProvider(factory: LocalStateProviderFactory | undefined): boolean {
+  return sideAwareOptions(factory) !== undefined;
+}
+
+function sideAwareDestroyHint(factory: LocalStateProviderFactory | undefined): string | undefined {
+  return sideAwareOptions(factory)?.destroyHint;
+}
 
 /**
  * Default stack name → CFn stack name resolution. Bare `--from-cfn-stack`
@@ -428,6 +506,81 @@ function createStackStateProvider(
     );
   }
 
+  // Hosts marked side-aware: under --aws-emulator each is a candidate for the
+  // emulator copy, and the one whose flag is active builds the real copy.
+  const sideAware = Object.keys(extraStateProviders ?? {}).filter((key) =>
+    isSideAwareStateProvider(extraStateProviders![key])
+  );
+  const hostCandidate = (key: string): EmulatorStateCandidate => ({
+    flag: toFlagName(key),
+    destroyHint: sideAwareDestroyHint(extraStateProviders![key]),
+    create: () => extraStateProviders![key]!(options, { ...behavior, side: 'emulator' }),
+  });
+  const nestedPath = nested?.path;
+  const wiring = getActiveWorkloadAwsWiring();
+  const mixed = wiring?.mixed;
+  // AWS Emulator in use: mixed mode, or --aws-emulator alone. A command
+  // activates forward wiring without the flag too, which reads real AWS only.
+  const emulatorActive = mixed !== undefined || wiring?.mode === 'emulator';
+  // A CloudFormation copy of the stack: real AWS, or (`emulatorSide`) the one
+  // deployed into AWS Emulator in mixed mode. Under --aws-emulator alone the
+  // first already reads the emulator, as every client then does. `quietMiss`
+  // only for a candidate of the emulator detector, which reports misses itself.
+  const cfnProvider = (
+    cfnStackName: string,
+    region: string,
+    emulatorSide: boolean,
+    quietMiss: boolean
+  ): CfnLocalStateProvider =>
+    new CfnLocalStateProvider({
+      cfnStackName,
+      ...(nestedPath !== undefined && { nestedPath }),
+      region,
+      ...(emulatorSide && mixed
+        ? {
+            endpointOverride: mixed.emulatorClientOverride,
+            label: '--from-cfn-stack (AWS Emulator)',
+          }
+        : {
+            ...(options.profile !== undefined && { profile: options.profile }),
+            // An SSM-backed template parameter follows this workload's SSM route.
+            ...(behavior.workload !== undefined && { workload: behavior.workload }),
+          }),
+      ...(quietMiss && { quietMiss }),
+    });
+  // Mixed mode: the excepted services' resources from the real copy, the rest
+  // from the emulator copy. No routing installed (a host that skipped it):
+  // except nothing, so names fail closed to the emulator rather than to the
+  // run-wide union. Per method, the side that answers:
+  //   - names, deployed-function env, cross-stack exports: per service / emulator
+  //     (createMixedModeStateProvider);
+  //   - execution / runtime role ARNs: real AWS, where mixed-mode role hops go;
+  //   - SSM-backed template parameters: where this workload's SSM calls go.
+  const mixedOf = (
+    /** `merged`: the merge reports a missing emulator copy itself. */
+    emulator: (merged: boolean) => LocalStateProvider,
+    real: () => LocalStateProvider
+  ): LocalStateProvider => {
+    const realServices = awsEmulatorRealServices(behavior.workload) ?? [];
+    // A workload with no exception of its own reads every name from the
+    // emulator, and its role from real AWS.
+    if (realServices.length === 0) return withRealSideRoleLookups(emulator(false), real);
+    const realSide = real();
+    const emulatorSide = emulator(true);
+    const merged = createMixedModeStateProvider({
+      emulator: emulatorSide,
+      real: realSide,
+      realServices,
+    });
+    const ssmSide = realServices.includes('SSM') ? realSide : emulatorSide;
+    merged.resolveTemplateSsmParameters = async (template) =>
+      (await ssmSide.resolveTemplateSsmParameters?.(template)) ?? {
+        values: {},
+        secureStringLogicalIds: [],
+      };
+    return merged;
+  };
+
   if (cfnFlagPresent) {
     // For a nested stack, an explicit `--from-cfn-stack <name>` names the
     // top-level stack it is deployed under.
@@ -435,44 +588,81 @@ function createStackStateProvider(
       cfnStackOpt as string | boolean,
       nested?.root ?? stackName
     );
-    const nestedPath = nested?.path;
-    const region = resolveCfnRegion(options, synthRegion);
-    const real = new CfnLocalStateProvider({
-      cfnStackName,
-      ...(nestedPath !== undefined && { nestedPath }),
-      region,
-      ...(options.profile !== undefined && { profile: options.profile }),
-      // An SSM-backed template parameter follows this workload's SSM route.
-      ...(behavior.workload !== undefined && { workload: behavior.workload }),
-    });
-    // Mixed mode (a "real-aws" exception in --env-vars): resources of the
-    // excepted services resolve from the stack deployed to real AWS, the rest
-    // from the stack deployed into AWS Emulator. Outside it, `real` is the
-    // only side: under --aws-emulator alone its clients read the emulator.
-    const mixed = getActiveWorkloadAwsWiring()?.mixed;
-    if (!mixed) return real;
-    const emulator = new CfnLocalStateProvider({
-      cfnStackName,
-      ...(nestedPath !== undefined && { nestedPath }),
-      region,
-      endpointOverride: mixed.emulatorClientOverride,
-      label: '--from-cfn-stack (AWS Emulator)',
-    });
-    // No routing installed (a host that skipped it): except nothing, so names
-    // fail closed to the emulator rather than to the run-wide union.
-    const realServices = awsEmulatorRealServices(behavior.workload) ?? [];
-    // A workload with no exception of its own reads every name from the emulator.
-    if (realServices.length === 0) {
-      real.dispose();
-      return emulator;
+    // An explicit name names CloudFormation stacks, the one `AWS::StackName`
+    // resolves to: a host's copy (under the synthesized name) is not asked for.
+    const hosts = typeof cfnStackOpt === 'string' ? [] : sideAware;
+    if (hosts.length === 0 || !emulatorActive) {
+      // No candidate besides CloudFormation, or no AWS Emulator: as before.
+      const region = resolveCfnRegion(options, synthRegion);
+      if (!mixed) return cfnProvider(cfnStackName, region, false, false);
+      return mixedOf(
+        () => cfnProvider(cfnStackName, region, true, false),
+        () => cfnProvider(cfnStackName, region, false, false)
+      );
     }
-    return createMixedModeStateProvider({ emulator, real, realServices });
+    // The region is resolved when CloudFormation is read, so a host's copy
+    // is still found without one.
+    const label = '--from-cfn-stack (AWS Emulator)';
+    const emulatorCopy = (emulatorSide: boolean, quietMiss = false): LocalStateProvider =>
+      createEmulatorStateDetector(
+        [
+          {
+            flag: '--from-cfn-stack',
+            destroyHint: 'cdk destroy against AWS Emulator',
+            create: () =>
+              cfnProvider(cfnStackName, resolveCfnRegion(options, synthRegion), emulatorSide, true),
+          },
+          ...hosts.map(hostCandidate),
+        ],
+        label,
+        { ...TRUSTED, quietMiss }
+      );
+    if (!mixed) return emulatorCopy(false);
+    return mixedOf(
+      (merged) => emulatorCopy(true, merged),
+      () => cfnProvider(cfnStackName, resolveCfnRegion(options, synthRegion), false, false)
+    );
   }
 
   if (activeExtras.length === 1) {
     const key = activeExtras[0]!;
     const factory = extraStateProviders![key]!;
-    return factory(options, behavior);
+    // An unmarked factory, or no AWS Emulator: called once, as before.
+    if (!isSideAwareStateProvider(factory) || !emulatorActive) {
+      return factory(options, behavior);
+    }
+    // A bare --from-cfn-stack's name, and its region with the --profile's
+    // configured one last; none leaves the CloudFormation candidate out, with
+    // the reason.
+    const cfnCandidate = (emulatorSide: boolean): EmulatorStateCandidate => ({
+      flag: '--from-cfn-stack',
+      destroyHint: 'cdk destroy against AWS Emulator',
+      create: async () =>
+        cfnProvider(
+          nested?.root ?? stackName,
+          resolveCfnRegion(
+            options,
+            await resolveCfnFallbackRegion({ ...options, fromCfnStack: true }, synthRegion)
+          ),
+          emulatorSide,
+          true
+        ),
+    });
+    const emulatorCopy = (emulatorSide: boolean, quietMiss = false): LocalStateProvider =>
+      createEmulatorStateDetector(
+        [
+          hostCandidate(key),
+          ...sideAware.filter((k) => k !== key).map(hostCandidate),
+          cfnCandidate(emulatorSide),
+        ],
+        `${toFlagName(key)} (AWS Emulator)`,
+        { ...TRUSTED, quietMiss }
+      );
+    if (!mixed) return emulatorCopy(false);
+    return mixedOf(
+      (merged) => emulatorCopy(true, merged),
+      () => factory(options, { ...behavior, side: 'real' })
+    );
   }
 
   return undefined;

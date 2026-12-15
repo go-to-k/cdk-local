@@ -36,6 +36,7 @@ import {
   createLocalStateProvider,
   hostStateSourceFields,
   isStateSourceActive,
+  resolveCfnFallbackRegion,
   stateSourceFlagNames,
   type LocalStateSourceOptions,
   type ExtraStateProviders,
@@ -336,7 +337,12 @@ export async function attachKvsModules(
         const provider = createLocalStateProvider(
           options as unknown as LocalStateSourceOptions,
           distribution.stackName,
-          synthRegion,
+          // The --profile's region when nothing else names one, as every
+          // other command resolves it.
+          await resolveCfnFallbackRegion(
+            options as unknown as LocalStateSourceOptions,
+            synthRegion
+          ),
           extraStateProviders
         );
         if (!provider) return undefined;
@@ -912,7 +918,7 @@ export async function resolveDeployedS3Origins(
   const provider = createLocalStateProvider(
     options as unknown as LocalStateSourceOptions,
     distribution.stackName,
-    synthRegion,
+    await resolveCfnFallbackRegion(options as unknown as LocalStateSourceOptions, synthRegion),
     extraStateProviders
   );
   let record;

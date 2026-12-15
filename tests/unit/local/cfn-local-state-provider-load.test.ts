@@ -59,6 +59,28 @@ describe('CfnLocalStateProvider.load', () => {
     provider.dispose();
   });
 
+  it('logs a stack it cannot read at debug, not warn, as one candidate of several (quietMiss, #1054)', async () => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    const debug = vi.spyOn(getLogger(), 'debug').mockImplementation(() => undefined);
+    try {
+      sendMock.mockRejectedValueOnce(new Error('Stack with id S does not exist'));
+      const quiet = new CfnLocalStateProvider({ cfnStackName: 'S', region: 'us-east-1', quietMiss: true });
+      expect(await quiet.load('S', undefined)).toBeUndefined();
+      expect(quiet.getLastLoadError()).toMatch(/^ListStackResources\(.*S.*\) failed/);
+      expect(warn).not.toHaveBeenCalled();
+      expect(debug).toHaveBeenCalledWith(expect.stringMatching(/ListStackResources\(.*S.*\) failed.*Falling back\./));
+      quiet.dispose();
+      sendMock.mockRejectedValueOnce(new Error('Stack with id S does not exist'));
+      const loud = new CfnLocalStateProvider({ cfnStackName: 'S', region: 'us-east-1' });
+      await loud.load('S', undefined);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/ListStackResources\(.*S.*\) failed/));
+      loud.dispose();
+    } finally {
+      warn.mockRestore();
+      debug.mockRestore();
+    }
+  });
+
   it('records the ListStackResources failure detail in getLastLoadError() for downstream remedies', async () => {
     sendMock.mockRejectedValueOnce(
       Object.assign(new Error('Stack with id Wrong does not exist'), {

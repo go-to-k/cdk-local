@@ -29,6 +29,7 @@
 import type { AwsCredentialIdentityProvider } from '@smithy/types';
 import { getEmbedConfig } from '../local/embed-config.js';
 import {
+  awsEndpointOverrideClientConfig,
   buildProxyClientConfig,
   buildProxyRequestHandler,
   getAwsEmulatorServiceRouting,
@@ -297,8 +298,28 @@ export function accountLookupStsClientConfig(args: {
   region?: string | undefined;
   profile?: string | undefined;
   readFromCfnStack?: boolean | undefined;
+  /**
+   * The account fills a ROLE ARN, which is assumed in real AWS: in mixed mode
+   * it is the real caller's, never the emulator's (go-to-k/cdk-local#1054).
+   */
+  forRole?: boolean | undefined;
+  /**
+   * AWS Emulator's OWN account, whatever the routing (the mixed-mode role
+   * guard, #1054): the emulator's endpoint and keys. Only with an emulator
+   * routing installed; the caller checks `getAwsEmulatorServiceRouting()`.
+   */
+  emulatorAccount?: boolean | undefined;
 }): { region?: string; profile?: string } & AwsProxyClientConfig {
-  if (getAwsEmulatorServiceRouting() && isAwsServiceRoutedToEmulator('STS')) {
+  const routing = getAwsEmulatorServiceRouting();
+  if (args.emulatorAccount && routing) {
+    return {
+      ...awsEndpointOverrideClientConfig(routing.override),
+      ...(args.region && { region: args.region }),
+    };
+  }
+  // A role account is the real caller's (or the deploy account's), never the
+  // emulator's: only the emulator branch is skipped.
+  if (!args.forRole && routing && isAwsServiceRoutedToEmulator('STS')) {
     // The emulator's keys are the only identity: no profile, no role.
     return {
       ...buildProxyClientConfig({ service: 'STS' }),

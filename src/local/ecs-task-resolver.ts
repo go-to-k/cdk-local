@@ -1,6 +1,11 @@
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { resourcesWithNestedStacks } from '../synthesis/nested-stacks.js';
-import { takeAwsEmulatorStateSourceHint } from './workload-aws-wiring.js';
+import {
+  getActiveWorkloadAwsWiring,
+  stateProvenanceKnown,
+  stateRecordIsEmulatorCopy,
+  takeAwsEmulatorStateSourceHint,
+} from './workload-aws-wiring.js';
 import { existsSync, statSync } from 'node:fs';
 import type { StackInfo } from '../synthesis/assembly-reader.js';
 import type { TemplateResource } from '../types/resource.js';
@@ -813,20 +818,49 @@ function extractTaskDefinitionProperties(
   // Mixed mode can make the record's roles the wrong side's (go-to-k/cdkd#6223):
   // drop its IAM roles only, so a `Fn::Join` / `Fn::Sub` role ARN over pseudo
   // parameters or other records still resolves.
-  const roleSubContext =
-    context?.ignoreStateForRoles && subContext
-      ? {
-          ...subContext,
-          resources: Object.fromEntries(
-            Object.entries(subContext.resources).filter(
-              ([, r]) => r.resourceType !== 'AWS::IAM::Role'
-            )
-          ),
-        }
-      : subContext;
-  const taskRole = resolveRoleArn(props['TaskRoleArn'], resources, roleSubContext);
+  // With the record's provenance known (#1054), a role value resolves against
+  // the records served from the REAL copy only, whatever their type or the
+  // intrinsic reaching them (Ref, GetAtt, Sub, Join, a custom resource's
+  // attribute): the role is assumed in real AWS.
+  const provenance = { realSideLogicalIds: context?.stateRealSideLogicalIds };
+  const emulatorCopy = (id: string): boolean =>
+    subContext?.resources[id] !== undefined && stateRecordIsEmulatorCopy(provenance, id);
+  const dropRole = (id: string, r: { resourceType: string }): boolean =>
+    emulatorCopy(id) ||
+    (r.resourceType === 'AWS::IAM::Role' && context?.ignoreStateForRoles === true);
+  // Template parameters carry no provenance (an SSM value read where the
+  // workload's SSM calls go, a nested stack's value flattened from its
+  // parent's records), so a role resolves without them once provenance is
+  // known; the sink guard (`mixedModeRoleRefusal`) backs every other route.
+  const provenanceKnown = stateProvenanceKnown(provenance);
+  const roleSubContext = subContext
+    ? {
+        ...subContext,
+        resources: Object.fromEntries(
+          Object.entries(subContext.resources).filter(([id, r]) => !dropRole(id, r))
+        ),
+        ...(provenanceKnown && { parameters: {}, sensitiveParameters: new Set<string>() }),
+        // Mixed mode: the role is assumed in real AWS, so its account and
+        // partition stay placeholders, filled from the REAL caller later
+        // (`forRole`), never the emulator account the env's pseudo parameters
+        // carry.
+        ...(getActiveWorkloadAwsWiring()?.mixed !== undefined && {
+          pseudoParameters: {
+            ...subContext.pseudoParameters,
+            accountId: TASK_ROLE_ACCOUNT_PLACEHOLDER,
+            partition: TASK_ROLE_PARTITION_PLACEHOLDER,
+          },
+        }),
+      }
+    : subContext;
+  const taskRole = resolveRoleArn(props['TaskRoleArn'], resources, roleSubContext, emulatorCopy);
   const taskRoleArn = taskRole.arn;
-  const executionRoleArn = resolveRoleArn(props['ExecutionRoleArn'], resources, roleSubContext).arn;
+  const executionRoleArn = resolveRoleArn(
+    props['ExecutionRoleArn'],
+    resources,
+    roleSubContext,
+    emulatorCopy
+  ).arn;
 
   const runtimePlatform = parseRuntimePlatform(props['RuntimePlatform']);
 
@@ -1900,7 +1934,12 @@ export function sameStackRoleLogicalId(
  *   (`--from-cfn-stack`) and the template's `Path` is not a literal IAM path,
  *   so the ARN cannot be built from it.
  */
-export type TaskRoleUnresolvedReason = 'no-state' | 'no-record' | 'path-not-literal';
+export type TaskRoleUnresolvedReason =
+  | 'no-state'
+  | 'no-record'
+  | 'path-not-literal'
+  /** AWS Emulator mixed mode: the role's record is the emulator copy's (#1054); no ARN. */
+  | 'emulator-copy';
 
 /** A resolved role ARN plus, for the logical-id placeholder, why it was used. */
 interface RoleArnResolution {
@@ -1972,7 +2011,9 @@ function roleArnFromStateRecord(
 function resolveRoleArn(
   value: unknown,
   resources: Record<string, TemplateResource>,
-  subContext?: SubstitutionContext
+  subContext?: SubstitutionContext,
+  /** A role record provably the AWS Emulator copy's (#1054): no ARN, never a guess. */
+  emulatorCopy: (logicalId: string) => boolean = () => false
 ): RoleArnResolution {
   if (value === undefined || value === null) return {};
   if (typeof value === 'string') return { arn: value };
@@ -1980,6 +2021,11 @@ function resolveRoleArn(
   const obj = value as Record<string, unknown>;
 
   const refLogicalId = sameStackRoleLogicalId(value, resources);
+  // No ARN and no warning here: resolution runs on every run, role flag or
+  // not; a bare role flag refuses it, naming this cause.
+  if (refLogicalId !== undefined && emulatorCopy(refLogicalId)) {
+    return { unresolved: { logicalId: refLogicalId, reason: 'emulator-copy' } };
+  }
   if (refLogicalId !== undefined) {
     const fromState = roleArnFromStateRecord(refLogicalId, resources[refLogicalId]!, subContext);
     if ('arn' in fromState) return { arn: fromState.arn };

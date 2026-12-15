@@ -467,9 +467,10 @@ describe('createLocalStateProvider — AWS Emulator mixed mode', () => {
       },
     });
     setActiveWorkloadAwsWiring(wiringWith(['DYNAMODB']));
-    // A mixed wiring with no routing installed excepts nothing: emulator only (fails closed).
+    // A mixed wiring with no routing installed excepts nothing: names from the
+    // emulator only (fails closed); only the role lookups read real AWS.
     const unrouted = createLocalStateProvider({ fromCfnStack: true, stackRegion: 'us-east-1' }, 'S', undefined);
-    expect(unrouted).toBeInstanceOf(CfnLocalStateProvider);
+    expect(unrouted).not.toBeInstanceOf(CfnLocalStateProvider);
     expect(unrouted!.label).toBe('--from-cfn-stack (AWS Emulator)');
     unrouted!.dispose();
     const proxy = await import('../../../src/utils/aws-proxy.js');
@@ -485,7 +486,7 @@ describe('createLocalStateProvider — AWS Emulator mixed mode', () => {
     expect(mixed!.label).toBe('--from-cfn-stack (AWS Emulator)');
     expect(typeof mixed!.resolveDeployedFunctionEnv).toBe('function');
     mixed!.dispose();
-    // No excepted service at all: the emulator provider alone, no composite.
+    // No excepted service at all: names from the emulator provider alone.
     setActiveWorkloadAwsWiring(wiringWith([]));
     const routed = proxy.getAwsEmulatorServiceRouting();
     proxy.setAwsEmulatorServiceRouting({ realServices: [], override: routed!.override, envOverrides: {} });
@@ -494,7 +495,7 @@ describe('createLocalStateProvider — AWS Emulator mixed mode', () => {
       'S',
       undefined
     );
-    expect(emulatorOnly).toBeInstanceOf(CfnLocalStateProvider);
+    expect(emulatorOnly).not.toBeInstanceOf(CfnLocalStateProvider);
     expect(emulatorOnly!.label).toBe('--from-cfn-stack (AWS Emulator)');
     emulatorOnly!.dispose();
     setActiveWorkloadAwsWiring(wiringWith(['DYNAMODB']));
@@ -576,7 +577,7 @@ describe('createLocalStateProvider — AWS Emulator mixed mode', () => {
       expect(forA).not.toBeInstanceOf(CfnLocalStateProvider);
       forA!.dispose();
       const forB = createLocalStateProvider(opts, 'S', undefined, undefined, { workload: { logicalId: 'FnB' } });
-      expect(forB).toBeInstanceOf(CfnLocalStateProvider);
+      expect(forB).not.toBeInstanceOf(CfnLocalStateProvider);
       expect(forB!.label).toBe('--from-cfn-stack (AWS Emulator)');
       forB!.dispose();
     } finally {

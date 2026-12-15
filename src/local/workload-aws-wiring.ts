@@ -1642,10 +1642,35 @@ function emulatorIssuedCredentialsIn(
  * in AWS Emulator mixed mode the role is assumed in real AWS, while the
  * record's IAM resources are the emulator's unless `Parameters` marks IAM as a
  * `"real-aws"` exception. The record would then name an emulator role
- * (account 000000000000) to real STS.
+ * (account 000000000000) to real STS. Pass the record's `realSideUnread`.
  */
-export function stateRoleRecordIsEmulatorSide(): boolean {
-  return active?.mixed !== undefined && isAwsServiceRoutedToEmulator('IAM');
+export function stateRoleRecordIsEmulatorSide(realSideUnread = false): boolean {
+  // Real AWS unread (`LocalStateRecord.realSideUnread`): even an IAM marked
+  // "real-aws" kept its emulator record.
+  return active?.mixed !== undefined && (realSideUnread || isAwsServiceRoutedToEmulator('IAM'));
+}
+
+/**
+ * Whether `logicalId`'s record in `record` is PROVABLY the AWS Emulator copy's
+ * (go-to-k/cdk-local#1054): mixed mode, and the record carries provenance
+ * (`LocalStateRecord.realSideLogicalIds`) that does not name it. A role read
+ * off such a record would send an emulator ARN to real STS. Unknown provenance
+ * (no mixed mode, a host's own merge) is never "emulator": callers keep their
+ * earlier behaviour there.
+ */
+/** Mixed mode, and `record` carries provenance (`realSideLogicalIds`). */
+export function stateProvenanceKnown(
+  record: { realSideLogicalIds?: readonly string[] | undefined } | undefined
+): boolean {
+  return active?.mixed !== undefined && record?.realSideLogicalIds !== undefined;
+}
+
+export function stateRecordIsEmulatorCopy(
+  record: { realSideLogicalIds?: readonly string[] | undefined } | undefined,
+  logicalId: string
+): boolean {
+  if (active?.mixed === undefined || record?.realSideLogicalIds === undefined) return false;
+  return !record.realSideLogicalIds.includes(logicalId);
 }
 
 /** Test hook. */

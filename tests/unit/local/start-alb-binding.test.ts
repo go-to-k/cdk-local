@@ -19,6 +19,7 @@ import {
 } from '../../../src/cli/commands/ecs-service-emulator.js';
 import { request as httpRequest } from 'node:http';
 import { resolveFrontDoorTlsMaterials } from '../../../src/local/front-door-tls.js';
+import { AmbiguousEmulatorStateError } from '../../../src/local/emulator-state-source.js';
 import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
 import { getLogger } from '../../../src/utils/logger.js';
 
@@ -1462,6 +1463,22 @@ describe('start-alb authenticate-cognito with intrinsic config (#1004)', () => {
     const guard = resolved.listeners[0]!.defaultAuthGuard!;
     expect(guard.label).toBe('authenticate-cognito (unresolved)');
     expect(guard.pending).toBeUndefined();
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('a read refused for two AWS Emulator copies fails the command, never a placeholder guard (#1054)', async () => {
+    const dispose = vi.fn();
+    const extra = {
+      fromFake: () => ({
+        label: '--from-fake',
+        load: vi.fn(async () => Promise.reject(new AmbiguousEmulatorStateError('two copies'))),
+        dispose,
+      }),
+    } as never;
+    const { frontDoor } = albStrategy({} as never).resolveBoots([cdkCognitoStack()], ['AlbStack:WebLB']);
+    await expect(
+      resolveFrontDoorPlanAuthGuards(frontDoor!, [cdkCognitoStack()], { fromFake: true } as never, extra)
+    ).rejects.toBeInstanceOf(AmbiguousEmulatorStateError);
     expect(dispose).toHaveBeenCalledTimes(1);
   });
 

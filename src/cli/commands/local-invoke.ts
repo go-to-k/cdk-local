@@ -9,6 +9,7 @@ import {
   logMixedModeForWorkload,
   roleHopsGoToAwsEmulator,
   stateRoleRecordIsEmulatorSide,
+  stateRecordIsEmulatorCopy,
   takeAwsEmulatorStateSourceHint,
 } from '../../local/workload-aws-wiring.js';
 import { tmpdir } from 'node:os';
@@ -132,6 +133,11 @@ import {
   type ProfileCredentialsFile,
 } from './local-profile-credentials-file.js';
 import type { StackState } from '../../types/state.js';
+/** The loaded record as a role hint: real AWS unread carries the emulator's roles. */
+type RoleHintState = StackState & {
+  realSideUnread?: boolean;
+  realSideLogicalIds?: readonly string[];
+};
 
 interface LocalInvokeOptions {
   app?: string;
@@ -450,7 +456,7 @@ async function localInvokeCommand(
     if (
       options.assumeRole === undefined &&
       containerEnv.stateForRoleHint &&
-      !stateRoleRecordIsEmulatorSide()
+      !stateRoleRecordIsEmulatorSide(containerEnv.stateForRoleHint.realSideUnread)
     ) {
       // Legacy hint path: surface the deployed role ARN so they can re-run
       // with `--assume-role`.
@@ -896,7 +902,9 @@ export async function resolvePseudoParametersForInvoke(
   stackRegion: string | undefined,
   options: { region?: string; profile?: string; fromCfnStack?: string | boolean },
   /** The owning stack's physical name; fills `AWS::StackName` (issue #979). */
-  stackName?: string
+  stackName?: string,
+  /** The account fills a role ARN assumed in real AWS (#1054): the real caller's. */
+  forRole = false
 ): Promise<PseudoParameters | undefined> {
   const logger = getLogger();
   const region =
@@ -923,6 +931,7 @@ export async function resolvePseudoParametersForInvoke(
         region,
         profile: options.profile,
         readFromCfnStack: isCfnFlagPresent(options),
+        forRole,
       })
     );
     try {
@@ -1119,7 +1128,7 @@ export interface LambdaContainerEnvResult {
    * state-source flag resolved one — so the caller can surface the
    * assume-role suggestion hint. `undefined` when no state was loaded.
    */
-  stateForRoleHint?: StackState;
+  stateForRoleHint?: RoleHintState;
   /** Whether an `--assume-role` STS assume succeeded (creds are in `env`). */
   assumeRoleApplied: boolean;
 }
@@ -1188,7 +1197,7 @@ async function resolveLambdaContainerEnvWith(
     (env) => resolveEnvVars(lambda.logicalId, lambdaCdkPath, env, overrides).resolved
   );
   let templateEnv = declaredEnv && withoutKeys(declaredEnv, overriddenKeys);
-  let stateForRoleHint: StackState | undefined;
+  let stateForRoleHint: RoleHintState | undefined;
   // Pick the right LocalStateProvider for the supplied flags. Returns
   // `undefined` when no state-source flag is set.
   const stateProvider = createLocalStateProvider(
@@ -1209,6 +1218,10 @@ async function resolveLambdaContainerEnvWith(
           resources: loaded.resources,
           outputs: loaded.outputs,
           lastModified: 0,
+          ...(loaded.realSideUnread === true && { realSideUnread: true }),
+          ...(loaded.realSideLogicalIds !== undefined && {
+            realSideLogicalIds: loaded.realSideLogicalIds,
+          }),
         };
         const subContext: SubstitutionContext = {
           resources: loaded.resources,
@@ -1331,12 +1344,12 @@ async function resolveLambdaContainerEnvWith(
       options.assumeRole === true &&
       options.deployedFunctionLookups === false &&
       stateForRoleHint &&
-      !stateRoleRecordIsEmulatorSide()
+      !stateRoleRecordIsEmulatorSide(stateForRoleHint.realSideUnread)
         ? await resolveTemplateRoleArnFromState(
             lambda.resource.Properties?.['Role'],
             stateForRoleHint,
             lambda.stack.template,
-            () => resolvePseudoParametersForInvoke(lambda.stack.region, options)
+            () => resolvePseudoParametersForInvoke(lambda.stack.region, options, undefined, true)
           )
         : undefined;
     if (fromTemplate !== undefined) {
@@ -1516,7 +1529,7 @@ export function mixedModeEmulatorRoleWarning(pin: string): string {
  */
 export async function resolveAssumeRoleArnForLambda(
   assumeRole: string | boolean | undefined,
-  stateForRoleHint: StackState | undefined,
+  stateForRoleHint: RoleHintState | undefined,
   stateProvider: Pick<LocalStateProvider, 'resolveLambdaExecutionRoleArn'> | undefined,
   lambdaLogicalId: string
 ): Promise<string | undefined> {
@@ -1539,7 +1552,7 @@ export async function resolveAssumeRoleArnForLambda(
   // Mixed mode: the record's roles are the emulator's, and the role is
   // assumed in real AWS (go-to-k/cdk-local#951), so the record is not read;
   // the real-AWS lookup below still runs.
-  const recordIsEmulatorSide = stateRoleRecordIsEmulatorSide();
+  const recordIsEmulatorSide = stateRoleRecordIsEmulatorSide(stateForRoleHint.realSideUnread);
   const fromState = recordIsEmulatorSide
     ? undefined
     : resolveExecutionRoleArnFromState(stateForRoleHint, lambdaLogicalId);
@@ -1627,7 +1640,7 @@ export async function resolveAssumeRoleArnForLambda(
  * whole point is to SUGGEST it.
  */
 export function resolveExecutionRoleArnFromState(
-  state: Pick<StackState, 'resources'>,
+  state: Pick<StackState, 'resources'> & { realSideLogicalIds?: readonly string[] | undefined },
   logicalId: string,
   roleProperty = 'Role'
 ): string | undefined {
@@ -1637,6 +1650,10 @@ export function resolveExecutionRoleArnFromState(
   const logger = getLogger();
   const roleRef = lambda.properties?.[roleProperty] ?? lambda.observedProperties?.[roleProperty];
   if (typeof roleRef === 'string') {
+    // AWS Emulator mixed mode: the role is assumed in real AWS, so a literal
+    // on a record PROVABLY read from the emulator copy names the emulator's
+    // role. Left to the provider's real-AWS lookup (go-to-k/cdk-local#1054).
+    if (stateRecordIsEmulatorCopy(state, logicalId)) return undefined;
     if (isIamRoleArn(roleRef)) {
       return roleRef;
     }
@@ -1648,6 +1665,9 @@ export function resolveExecutionRoleArnFromState(
   if (typeof roleRef === 'object' && roleRef !== null) {
     const refLogicalId = pickReferencedLogicalId(roleRef as Record<string, unknown>);
     if (refLogicalId) {
+      // The role's record kept from the emulator copy (the real stack lacks it,
+      // or IAM is not excepted) names the emulator's role.
+      if (stateRecordIsEmulatorCopy(state, refLogicalId)) return undefined;
       const roleResource = state.resources[refLogicalId];
       const cached = roleResource?.attributes?.['Arn'];
       if (isIamRoleArn(cached)) {
@@ -1682,7 +1702,7 @@ export function resolveExecutionRoleArnFromState(
  */
 export async function resolveTemplateRoleArnFromState(
   templateRole: unknown,
-  state: Pick<StackState, 'resources'>,
+  state: Pick<StackState, 'resources'> & { realSideLogicalIds?: readonly string[] | undefined },
   template: { Resources?: Record<string, { Type: string; Properties?: Record<string, unknown> }> },
   pseudo: () => Promise<{ accountId?: string; partition?: string } | undefined>
 ): Promise<string | undefined> {
@@ -1694,6 +1714,8 @@ export async function resolveTemplateRoleArnFromState(
   if (ref === undefined) return undefined;
   const roleResource = template.Resources?.[ref];
   if (roleResource?.Type !== 'AWS::IAM::Role') return undefined;
+  // A role record kept from the emulator copy names the emulator's role (#1054).
+  if (stateRecordIsEmulatorCopy(state, ref)) return undefined;
   const deployed = state.resources[ref];
   if (!deployed) return undefined;
   const cached = deployed.attributes?.['Arn'];

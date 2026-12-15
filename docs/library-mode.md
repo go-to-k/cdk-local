@@ -55,6 +55,34 @@ realServices })` to combine the two sides. A command serving several
 workloads asks for `UNNAMED_WORKLOAD` (`Parameters` exceptions only) and then
 once more for each group `groupWorkloadsRoutedApart` returns.
 
+Or let cdk-local build both copies: wrap the factory in
+`withSideAwareStateProvider(factory, { destroyHint })`. Under `--aws-emulator`
+the dispatcher then calls it once per copy, with `behavior.side` set to
+`'real'` (the copy deployed to real AWS; scope its reads to real AWS yourself)
+or `'emulator'` (the copy deployed into AWS Emulator), and merges the two with
+`createMixedModeStateProvider`. Return a provider for that copy only.
+
+- The state flag names how the REAL-AWS copy was deployed: your flag reads
+  your real side, `--from-cfn-stack` reads CloudFormation.
+- The AWS Emulator copy is detected on every read: AWS Emulator's
+  CloudFormation and your emulator side are both asked (also under a bare
+  `--from-cfn-stack`, with your flag off; an explicit `--from-cfn-stack <name>`
+  names CloudFormation stacks, so your copy is not asked). The one that has
+  the stack is read, with one info line naming it. When both have it, the
+  read throws `AmbiguousEmulatorStateError`, naming each copy and
+  `destroyHint` (how to remove yours, e.g. `cdkd destroy --aws-emulator`).
+  When neither has it, one warning names every source's reason, so return
+  `undefined` from `load` on a miss without a warning of your own.
+- Per method, cdk-local asks the side the value belongs to: names per
+  service; the deployed-function env and cross-stack exports from the
+  emulator copy; execution and runtime role ARNs from the real copy (role
+  hops stay on real AWS in mixed mode, also for a workload with no exception
+  of its own); SSM-backed template parameters from the side the workload's
+  SSM calls go to.
+- Under `--aws-emulator` alone the same detection reads the one emulator copy.
+- Outside AWS Emulator a marked factory is called exactly like an unmarked
+  one: once, with no `side`.
+
 A registered flag reaches every state-backed path of the command it is
 passed to, exactly where `--from-cfn-stack` would: on `start-cloudfront` that
 is the deployed-S3 origin, KeyValueStore reads, and the Function URL origin /

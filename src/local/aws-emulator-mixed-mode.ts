@@ -35,6 +35,8 @@ import type { AwsEmulatorWorkload } from '../utils/aws-proxy.js';
 import type { LocalStateProvider, LocalStateRecord } from './local-state-provider.js';
 import type { ResourceState } from '../types/state.js';
 import { getLogger } from '../utils/logger.js';
+import { warnDeferredEmulatorMiss } from './emulator-state-source.js';
+import { describeAwsFailureForWarn } from './credential-error.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 
 /** The `--env-vars` value that sends one service to real AWS under `--aws-emulator`. */
@@ -504,22 +506,46 @@ export function createMixedModeStateProvider(
   opts: MixedModeStateProviderOptions
 ): LocalStateProvider {
   const { real, emulator, realServices } = opts;
+  // Rebuilt by every load, so a reload never answers from a removed resource.
   const swaps = new Map<string, string>();
-  // Every resource's emulator physical ID -> its real one, for the lookups
-  // that must read real AWS (the deployed role to assume).
-  const toReal = new Map<string, string>();
+  // The latest load's two records, for the role lookups that read real AWS.
+  // The record the latest load handed out, and the real copy it read.
+  let lastServed: LocalStateRecord | undefined;
+  let lastReal: LocalStateRecord | undefined;
   const warned = new Set<string>();
+  // ONE gate per stack for the emulator-miss warning, whichever prints it
+  // (this merge, or the quiet detector's own through `deferEmulatorMiss`):
+  // a reload that flips the real copy never repeats it (#1054).
   const warnedEmulator = new Set<string>();
-  const swap = (v: string): string => swaps.get(v) ?? v;
+  const deferEmulatorMiss = (stackName: string): void => {
+    // Gated only once something printed: a provider that reports its own
+    // misses (a host's, a plain CloudFormation one) leaves the gate open for
+    // this merge's "stay unresolved" warning on a later reload.
+    if (warnedEmulator.has(stackName)) return;
+    if (warnDeferredEmulatorMiss(emulator, stackName)) warnedEmulator.add(stackName);
+  };
+  // Emulator names two resources share: never swapped, either could be meant.
+  const ambiguous = new Set<string>();
+  const swap = (v: string): string => (ambiguous.has(v) ? v : (swaps.get(v) ?? v));
   const excepted = (res: ResourceState): boolean =>
     resourceTypeMatchesService(res.resourceType, realServices);
   const provider: LocalStateProvider = {
     label: emulator.label,
     async load(stackName, synthRegion): Promise<LocalStateRecord | undefined> {
-      const [e, r] = await Promise.all([
+      // Both reads settle before either failure propagates: the caller
+      // disposes this provider on a throw, which must not cut the other short.
+      const [es, rs] = await Promise.allSettled([
         emulator.load(stackName, synthRegion),
         real.load(stackName, synthRegion),
       ]);
+      if (es.status === 'rejected') throw es.reason;
+      if (rs.status === 'rejected') throw rs.reason;
+      const e = es.value;
+      const r = rs.value;
+      swaps.clear();
+      ambiguous.clear();
+      lastServed = undefined;
+      lastReal = r;
       if (!r) {
         if (e && !warned.has(stackName) && Object.values(e.resources).some(excepted)) {
           warned.add(stackName);
@@ -531,8 +557,10 @@ export function createMixedModeStateProvider(
               'or deploy the stack to real AWS too.'
           );
         }
+        // Neither copy: the emulator side's own reason, once (#1054).
+        if (!e) deferEmulatorMiss(stackName);
         // The excepted resources are the emulator's (go-to-k/cdkd#6223).
-        return e ? { ...e, realSideUnread: true } : e;
+        return e ? { ...e, realSideUnread: true, realSideLogicalIds: [] } : e;
       }
       if (!e) {
         const resources: Record<string, ResourceState> = {};
@@ -544,6 +572,9 @@ export function createMixedModeStateProvider(
               `${displayUntrustedValue(id)} (${displayUntrustedValue(res.resourceType)})`
             );
         }
+        // Every resource excepted: nothing is lost, but the emulator side's
+        // own reason still prints once (#1054).
+        if (dropped.length === 0) deferEmulatorMiss(stackName);
         if (dropped.length > 0 && !warnedEmulator.has(stackName)) {
           warnedEmulator.add(stackName);
           const why = emulator.getLastLoadError?.();
@@ -560,13 +591,24 @@ export function createMixedModeStateProvider(
               'override them with --env-vars.'
           );
         }
-        return { resources, outputs: {}, region: r.region };
+        return {
+          resources,
+          outputs: {},
+          region: r.region,
+          realSideLogicalIds: Object.keys(resources),
+        };
+      }
+      const seen = new Set<string>();
+      for (const res of Object.values(e.resources)) {
+        if (!res.physicalId) continue;
+        if (seen.has(res.physicalId)) ambiguous.add(res.physicalId);
+        seen.add(res.physicalId);
       }
       const resources: Record<string, ResourceState> = { ...e.resources };
+      const fromReal: string[] = [];
       for (const [id, res] of Object.entries(r.resources)) {
-        const emuId = e.resources[id]?.physicalId;
-        if (emuId && res.physicalId) toReal.set(emuId, res.physicalId);
         if (!excepted(res)) continue;
+        fromReal.push(id);
         const emuRes = e.resources[id];
         if (emuRes?.physicalId && res.physicalId && emuRes.physicalId !== res.physicalId) {
           swaps.set(emuRes.physicalId, res.physicalId);
@@ -575,7 +617,7 @@ export function createMixedModeStateProvider(
       }
       const outputs: Record<string, string> = {};
       for (const [k, v] of Object.entries(e.outputs)) outputs[k] = swap(v);
-      return { resources, outputs, region: e.region };
+      return { resources, outputs, region: e.region, realSideLogicalIds: fromReal };
     },
     buildCrossStackResolver: (region) => emulator.buildCrossStackResolver(region),
     dispose(): void {
@@ -585,6 +627,12 @@ export function createMixedModeStateProvider(
         real.dispose();
       }
     },
+  };
+  const merge = provider.load.bind(provider);
+  provider.load = async (stackName, synthRegion) => {
+    const served = await merge(stackName, synthRegion);
+    lastServed = served;
+    return served;
   };
   if (emulator.resolveDeployedFunctionEnv) {
     const fn = emulator.resolveDeployedFunctionEnv.bind(emulator);
@@ -597,19 +645,143 @@ export function createMixedModeStateProvider(
     };
   }
   // The resolved state names the emulator's function / runtime: look its real
-  // counterpart (same logical ID) up in real AWS.
+  // counterpart (same logical ID and type) up in real AWS. Real AWS unread, or
+  // no real counterpart: no role, never the emulator's name sent to real AWS.
   if (real.resolveLambdaExecutionRoleArn) {
     const fn = real.resolveLambdaExecutionRoleArn.bind(real);
-    provider.resolveLambdaExecutionRoleArn = (id) => fn(toReal.get(id) ?? id);
+    provider.resolveLambdaExecutionRoleArn = async (id) => {
+      const realId = realCounterpart(id, LAMBDA_FUNCTION, lastServed, lastReal);
+      return realId === undefined ? undefined : fn(realId);
+    };
   }
   if (real.resolveAgentCoreRuntimeRoleArn) {
     const fn = real.resolveAgentCoreRuntimeRoleArn.bind(real);
-    provider.resolveAgentCoreRuntimeRoleArn = (id) => fn(toReal.get(id) ?? id);
+    provider.resolveAgentCoreRuntimeRoleArn = async (id) => {
+      const realId = realCounterpart(id, AGENTCORE_RUNTIME, lastServed, lastReal);
+      return realId === undefined ? undefined : fn(realId);
+    };
   }
   // The real side's SSM client routes per service (`service: 'SSM'`): the
   // emulator unless SSM is excepted for the workload.
   if (real.resolveTemplateSsmParameters) {
     provider.resolveTemplateSsmParameters = real.resolveTemplateSsmParameters.bind(real);
+  }
+  if (emulator.getLastLoadError) {
+    provider.getLastLoadError = emulator.getLastLoadError.bind(emulator);
+  }
+  return provider;
+}
+
+const LAMBDA_FUNCTION = 'AWS::Lambda::Function';
+const AGENTCORE_RUNTIME = 'AWS::BedrockAgentCore::Runtime';
+
+/**
+ * The real-AWS physical ID of the `resourceType` resource the consumer read as
+ * `id`: the ONE resource of that type the record handed out (`served`) under
+ * `id` names a logical ID, and the real copy's record of that logical ID and
+ * type is the answer. `undefined` when real AWS was not read, the real copy
+ * has no such resource, or `id` is ambiguous in `served` (never a guess).
+ */
+function realCounterpart(
+  id: string,
+  resourceType: string,
+  served: LocalStateRecord | undefined,
+  realRecord: LocalStateRecord | undefined
+): string | undefined {
+  if (!served || !realRecord) return undefined;
+  const logicalIds = Object.entries(served.resources)
+    .filter(([, res]) => res.resourceType === resourceType && res.physicalId === id)
+    .map(([logicalId]) => logicalId);
+  if (logicalIds.length !== 1) return undefined;
+  const real = realRecord.resources[logicalIds[0]!];
+  return real?.resourceType === resourceType && real.physicalId ? real.physicalId : undefined;
+}
+
+/**
+ * AWS Emulator mixed mode, a workload that excepts no service of its own: every
+ * name comes from `emulator`, but the deployed role it assumes is still real
+ * AWS's (role hops stay on real AWS in mixed mode), so the execution-role
+ * lookups read the real copy of the stack — built when one is first asked
+ * for, and loaded once per emulator load — by logical ID and type. A resource
+ * the real copy does not have, or a real copy that cannot be read, resolves no
+ * role (one warning), never the emulator's.
+ */
+export function withRealSideRoleLookups(
+  emulator: LocalStateProvider,
+  createReal: () => LocalStateProvider
+): LocalStateProvider {
+  let real: LocalStateProvider | undefined;
+  let disposed = false;
+  let last:
+    | { stackName: string; synthRegion: string | undefined; record: LocalStateRecord }
+    | undefined;
+  // The real record for `last`, read once.
+  let realRecord: Promise<LocalStateRecord | undefined> | undefined;
+  const warned = new Set<string>();
+  const live = (): void => {
+    if (disposed) throw new Error('mixed-mode state provider used after dispose()');
+  };
+  const realProvider = (): LocalStateProvider => (real ??= createReal());
+  const lookup = async (
+    id: string,
+    resourceType: string,
+    resolverOf: (
+      p: LocalStateProvider
+    ) => ((realId: string) => Promise<string | undefined>) | undefined
+  ): Promise<string | undefined> => {
+    live();
+    if (!last) return undefined;
+    const current = last;
+    try {
+      // A real side that cannot answer this lookup (a host provider with no
+      // live role lookup) is never read: no AWS call for nothing.
+      const resolve = resolverOf(realProvider());
+      if (!resolve) return undefined;
+      realRecord ??= realProvider().load(current.stackName, current.synthRegion);
+      const realId = realCounterpart(id, resourceType, current.record, await realRecord);
+      return realId === undefined ? undefined : await resolve(realId);
+    } catch (err) {
+      if (!warned.has(current.stackName)) {
+        warned.add(current.stackName);
+        getLogger().warn(
+          `${emulator.label}: the real AWS copy of stack ${displayUntrustedValue(current.stackName)} could not be ` +
+            `read for the role to assume: ${describeAwsFailureForWarn(err, 'real-AWS role lookup')}.`
+        );
+      }
+      return undefined;
+    }
+  };
+  const provider: LocalStateProvider = {
+    label: emulator.label,
+    async load(stackName, synthRegion): Promise<LocalStateRecord | undefined> {
+      live();
+      const loaded = await emulator.load(stackName, synthRegion);
+      // Every record is the emulator copy's.
+      const record = loaded ? { ...loaded, realSideLogicalIds: [] } : undefined;
+      last = record ? { stackName, synthRegion, record } : undefined;
+      realRecord = undefined;
+      return record;
+    },
+    buildCrossStackResolver: (region) => emulator.buildCrossStackResolver(region),
+    resolveLambdaExecutionRoleArn: (id) =>
+      lookup(id, LAMBDA_FUNCTION, (p) => p.resolveLambdaExecutionRoleArn?.bind(p)),
+    resolveAgentCoreRuntimeRoleArn: (id) =>
+      lookup(id, AGENTCORE_RUNTIME, (p) => p.resolveAgentCoreRuntimeRoleArn?.bind(p)),
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      try {
+        emulator.dispose();
+      } finally {
+        real?.dispose();
+      }
+    },
+  };
+  if (emulator.resolveDeployedFunctionEnv) {
+    provider.resolveDeployedFunctionEnv = emulator.resolveDeployedFunctionEnv.bind(emulator);
+  }
+  if (emulator.resolveTemplateSsmParameters) {
+    provider.resolveTemplateSsmParameters = emulator.resolveTemplateSsmParameters.bind(emulator);
   }
   if (emulator.getLastLoadError) {
     provider.getLastLoadError = emulator.getLastLoadError.bind(emulator);

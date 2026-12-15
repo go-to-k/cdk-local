@@ -32,6 +32,7 @@ import { displayIdent, displayStackName } from '../../utils/ident-display.js';
 import {
   applyRoleArnIfSet,
   AssumeRoleFailure,
+  mixedModeRoleRefusal,
   describeRejectedRoleArn,
   isIamRoleArn,
   refusedRoleArnMessage,
@@ -1843,7 +1844,7 @@ export async function resolveAssumeRoleArn(
     // Mixed mode: the record's roles are the emulator's, and the role is
     // assumed in real AWS (go-to-k/cdk-local#951), so the record is not read;
     // the real-AWS lookup below still runs.
-    const recordIsEmulatorSide = stateRoleRecordIsEmulatorSide();
+    const recordIsEmulatorSide = stateRoleRecordIsEmulatorSide(loaded.realSideUnread);
     const fromState = recordIsEmulatorSide
       ? undefined
       : resolveExecutionRoleArnFromState(loaded, resolved.logicalId, 'RoleArn');
@@ -2122,6 +2123,14 @@ async function assumeAgentCoreExecutionRole(
     throw new AssumeRoleFailure(
       refusedRoleArnMessage(roleArn),
       `the role ARN is not well-formed: ${describeRejectedRoleArn(roleArn)}`
+    );
+  }
+  // Mixed mode: a role from the emulator copy never reaches real STS (#1054).
+  const refusal = await mixedModeRoleRefusal(roleArn, region, profile);
+  if (refusal !== undefined) {
+    throw new AssumeRoleFailure(
+      `AssumeRole(${flattenToOneLine(roleArn)}) not attempted: ${refusal}`,
+      refusal
     );
   }
   const { STSClient, AssumeRoleCommand } = await import('@aws-sdk/client-sts');
