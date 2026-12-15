@@ -1,6 +1,7 @@
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { resourcesWithNestedStacks } from '../synthesis/nested-stacks.js';
 import {
+  getActiveWorkloadAwsWiring,
   stateProvenanceKnown,
   stateRecordIsEmulatorCopy,
   takeAwsEmulatorStateSourceHint,
@@ -839,6 +840,17 @@ function extractTaskDefinitionProperties(
           Object.entries(subContext.resources).filter(([id, r]) => !dropRole(id, r))
         ),
         ...(provenanceKnown && { parameters: {}, sensitiveParameters: new Set<string>() }),
+        // Mixed mode: the role is assumed in real AWS, so its account and
+        // partition stay placeholders, filled from the REAL caller later
+        // (`forRole`), never the emulator account the env's pseudo parameters
+        // carry.
+        ...(getActiveWorkloadAwsWiring()?.mixed !== undefined && {
+          pseudoParameters: {
+            ...subContext.pseudoParameters,
+            accountId: TASK_ROLE_ACCOUNT_PLACEHOLDER,
+            partition: TASK_ROLE_PARTITION_PLACEHOLDER,
+          },
+        }),
       }
     : subContext;
   const taskRole = resolveRoleArn(props['TaskRoleArn'], resources, roleSubContext, emulatorCopy);

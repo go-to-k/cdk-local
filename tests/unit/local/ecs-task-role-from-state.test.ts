@@ -225,6 +225,34 @@ describe('resolveEcsTaskTarget — same-stack task role against a state record',
     }
   });
 
+  it.each([
+    ['Fn::Sub', { 'Fn::Sub': 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/Fixed' }],
+    [
+      'Fn::Join',
+      {
+        'Fn::Join': [
+          '',
+          ['arn:', { Ref: 'AWS::Partition' }, ':iam::', { Ref: 'AWS::AccountId' }, ':role/Fixed'],
+        ],
+      },
+    ],
+  ])("mixed mode: a %s role keeps the account for the REAL caller, not the env's emulator account (#1054)", (_n, value) => {
+    const st = stack();
+    (st.template.Resources!['Task']!.Properties as Record<string, unknown>)['TaskRoleArn'] = value;
+    const ctx = { stateResources: {}, pseudoParameters: { accountId: '000000000000', partition: 'aws' } };
+    expect(resolveEcsTaskTarget('App:Task', [st], ctx as never).taskRoleArn).toBe(
+      'arn:aws:iam::000000000000:role/Fixed'
+    );
+    wiring.current = { mode: 'forward', mixed: {} } as never;
+    try {
+      expect(resolveEcsTaskTarget('App:Task', [st], ctx as never).taskRoleArn).toBe(
+        'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/Fixed'
+      );
+    } finally {
+      wiring.current = undefined;
+    }
+  });
+
   it('flags the stack as needing the task-role state', () => {
     expect(detectEcsImageResolutionNeeds(stack()).needsTaskRoleState).toBe(true);
   });

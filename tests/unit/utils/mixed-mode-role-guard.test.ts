@@ -135,3 +135,47 @@ describe('the account filling a role ARN (placeholders, the template-role path)'
     }
   });
 });
+
+describe('the guard asks AWS Emulator itself for its account', () => {
+  it('STS excepted to real AWS (a caller-mode deploy into another account): a real cross-account role passes', async () => {
+    setActiveWorkloadAwsWiring({
+      mode: 'forward',
+      dispose: () => undefined,
+      mixed: { emulatorClientOverride: { endpoint: EMU_ENDPOINT } },
+    } as never);
+    setAwsEmulatorServiceRouting({
+      realServices: ['IAM', 'STS'],
+      override: { endpoint: EMU_ENDPOINT },
+      envOverrides: { Parameters: { AWS_ENDPOINT_URL_IAM: 'real-aws', AWS_ENDPOINT_URL_STS: 'real-aws' } },
+    });
+    expect(await mixedModeRoleRefusal(role('210987654321'), 'us-east-1', undefined)).toBeUndefined();
+    // The second lookup went to AWS Emulator, never to a real endpoint.
+    expect(calls).toEqual(['real:GetCallerIdentity', 'emulator:GetCallerIdentity']);
+    // AWS Emulator's own account is still refused.
+    expect(await mixedModeRoleRefusal(role(EMU_ACCOUNT), 'us-east-1', undefined)).toMatch(/AWS Emulator's account/);
+  });
+
+  it('no emulator routing installed: never refused on account grounds', async () => {
+    setActiveWorkloadAwsWiring({
+      mode: 'forward',
+      dispose: () => undefined,
+      mixed: { emulatorClientOverride: { endpoint: EMU_ENDPOINT } },
+    } as never);
+    expect(await mixedModeRoleRefusal(role(EMU_ACCOUNT), 'us-east-1', undefined)).toBeUndefined();
+  });
+
+  it('forRole keeps the deploy-account choice and skips only the emulator branch', async () => {
+    const { accountLookupStsClientConfig } = await import('../../../src/utils/workload-identity.js');
+    setAwsEmulatorServiceRouting({
+      realServices: ['IAM', 'STS'],
+      override: { endpoint: EMU_ENDPOINT },
+      envOverrides: { Parameters: { AWS_ENDPOINT_URL_IAM: 'real-aws', AWS_ENDPOINT_URL_STS: 'real-aws' } },
+    });
+    // STS excepted: forRole and the ordinary lookup take the same real route.
+    expect(Object.keys(accountLookupStsClientConfig({ region: 'us-east-1', forRole: true })).sort()).toEqual(
+      Object.keys(accountLookupStsClientConfig({ region: 'us-east-1' })).sort()
+    );
+    expect(accountLookupStsClientConfig({ region: 'us-east-1', forRole: true }).endpoint).toBeUndefined();
+    expect(accountLookupStsClientConfig({ region: 'us-east-1', emulatorAccount: true }).endpoint).toBe(EMU_ENDPOINT);
+  });
+});

@@ -17,6 +17,7 @@ import {
   getActiveWorkloadAwsWiring,
   keepEmulatorIssuedCredentials,
 } from '../local/workload-aws-wiring.js';
+import { getAwsEmulatorServiceRouting } from './aws-proxy.js';
 
 /**
  * Upper bound on a value this module is willing to treat as a role ARN.
@@ -341,12 +342,13 @@ export async function mixedModeRoleRefusal(
       'from the AWS Emulator copy of the stack. Pass the real role ARN: --assume-role <arn>'
     );
   }
-  // The account a stack's `${AWS::AccountId}` resolves to in mixed mode: AWS
-  // Emulator's, unless STS is excepted (then the two agree and nothing here
-  // can tell an emulator role apart; the provenance rule covers that case).
+  // AWS Emulator's own account, asked of the emulator whatever the routing.
+  // Unknowable (no routing installed, an unreadable identity): no refusal on
+  // account grounds.
+  if (!getAwsEmulatorServiceRouting()) return undefined;
   const emulator = await callerIdentity(
-    `account\0${region ?? ''}\0${profile ?? ''}`,
-    () => new STSClient(accountLookupStsClientConfig({ region, profile }))
+    `emulator\0${region ?? ''}`,
+    () => new STSClient(accountLookupStsClientConfig({ region, emulatorAccount: true }))
   );
   if (emulator && emulator.account === account && emulator.account !== real.account) {
     return (
