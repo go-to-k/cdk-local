@@ -44,6 +44,10 @@ describe('package export surface', () => {
     expect(internal).toHaveProperty('keysNotFromTemplate');
     expect(internal).toHaveProperty('keysOverriddenBy');
     expect(internal).toHaveProperty('withoutKeys');
+    // go-to-k/cdkd#8377: cdkd's own `local invoke` / `local start-api` fill
+    // a `--from-cfn-stack` `Fn::GetAtt` from the deployed function's env.
+    expect(internal).toHaveProperty('applyDeployedEnvFallback');
+    expect(internal).toHaveProperty('deployedFillMayBeSecret');
     expect(internal).toHaveProperty('firstUsableRegion');
     // Docker-registry helpers a host reuses (cdkd#6187); the test-only reset
     // stays unexported.
