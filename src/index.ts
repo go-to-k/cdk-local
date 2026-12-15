@@ -92,6 +92,7 @@ export {
   type LocalStateProviderBehavior,
   type LocalStateProviderFactory,
   type LocalStateSourceOptions,
+  type SideAwareStateProviderOptions,
 } from './cli/commands/local-state-source.js';
 export {
   AmbiguousEmulatorStateError,

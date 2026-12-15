@@ -1,4 +1,5 @@
 import { readEnvVarsFileText } from '../../local/env-resolver.js';
+import { AmbiguousEmulatorStateError } from '../../local/emulator-state-source.js';
 import { resolveEcsTaskPlatform } from '../../local/ecs-task-platform.js';
 import {
   addAwsEndpointOptions,
@@ -2845,6 +2846,9 @@ export async function resolveFrontDoorPlanAuthGuards(
           ...(Object.keys(pseudoParameters).length > 0 && { pseudoParameters }),
         });
       } catch (err) {
+        // A refused read is the user's to settle, not a missing state record:
+        // a guard built without it would accept any token.
+        if (err instanceof AmbiguousEmulatorStateError) throw err;
         contexts.set(stackName, {
           loadError: err instanceof Error ? err.message : String(err),
         });

@@ -465,6 +465,27 @@ describe('createMixedModeStateProvider', () => {
     region: 'us-east-1',
   };
 
+  it('a side that throws waits for the other side to settle before the read fails (#1054)', async () => {
+    let realSettled = false;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const p = createMixedModeStateProvider({
+      emulator: fakeProvider(emuRecord, { load: vi.fn(async () => Promise.reject(new Error('refused'))) }),
+      real: fakeProvider(realRecord, {
+        load: vi.fn(async () => {
+          await gate;
+          realSettled = true;
+          return realRecord;
+        }),
+      }),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    const read = p.load('S', 'us-east-1').catch((err: Error) => ({ err, realSettled }));
+    await new Promise((r) => setTimeout(r, 5));
+    release();
+    expect(await read).toEqual({ err: expect.objectContaining({ message: 'refused' }), realSettled: true });
+  });
+
   it('takes excepted services from real AWS and everything else from the emulator', async () => {
     const p = createMixedModeStateProvider({
       emulator: fakeProvider(emuRecord),

@@ -6,24 +6,25 @@
  * CloudFormation and, when the host opted in (`withSideAwareStateProvider`),
  * the host's own state built for the emulator side.
  *
- * Exactly one candidate has the stack: it is read, with one info line naming
- * it. Several have it: the read is refused, since either copy may be the one
- * the user meant. None has it: `load` returns `undefined` and
- * `getLastLoadError` names every candidate, so the caller's usual warning
- * carries each reason.
+ * Every `load` asks every candidate, so a copy deployed after an earlier read
+ * (an `--watch` reload reuses the provider) is still caught. Exactly one has
+ * the stack: it is read, with one info line per stack and source for the
+ * command. Several have it: the read is refused, naming how each copy was
+ * deployed. None has it: one warning names every candidate's reason, and
+ * `getLastLoadError` returns the same text.
  *
  * Every method other than `load` answers for the candidate the latest
- * successful `load` read: a provider serves one stack (the dispatcher builds
- * one per stack, and a nested stack's parent gets its own), and the
- * deployed-function env, role ARNs, SSM template parameters and cross-stack
- * exports belong to the deployment that stack was read from. The provider is
- * a plain writable object: `withNestedStackParameters` replaces two of its
- * methods.
+ * successful `load` read (before one, the first candidate that can be built):
+ * a provider serves one stack (the dispatcher builds one per stack, and a
+ * nested stack's parent gets its own), and the deployed-function env, role
+ * ARNs, SSM template parameters and cross-stack exports belong to the
+ * deployment that stack was read from. The provider is a plain writable
+ * object: `withNestedStackParameters` replaces two of its methods.
  */
 
 import { getLogger } from '../utils/logger.js';
 import { displayStackName } from '../utils/ident-display.js';
-import { flattenToOneLine } from './credential-error.js';
+import { describeAwsFailureForWarn, flattenToOneLine } from './credential-error.js';
 import type { LocalStateProvider, LocalStateRecord } from './local-state-provider.js';
 import type { ResolvedSsmParameters } from './ssm-parameter-resolver.js';
 import type { CrossStackResolver } from './state-resolver.js';
@@ -38,12 +39,14 @@ export type StateProviderSide = 'real' | 'emulator';
 export interface EmulatorStateCandidate {
   /** The flag naming the source's format, for the info line and errors. */
   flag: string;
+  /** How a user removes this copy from AWS Emulator, for the refusal. */
+  destroyHint?: string | undefined;
   /**
    * Builds the provider, at most once, on the first read. A throw (no region
-   * for CloudFormation, say) leaves the candidate out; its message joins the
-   * reason a read found nothing.
+   * for CloudFormation, say) leaves the candidate out; the reason joins the
+   * warning a read that found nothing prints.
    */
-  create: () => LocalStateProvider;
+  create: () => LocalStateProvider | Promise<LocalStateProvider>;
 }
 
 /** Thrown when more than one candidate has the stack's emulator copy. */
@@ -54,68 +57,102 @@ export class AmbiguousEmulatorStateError extends Error {
   }
 }
 
-interface Candidate {
-  flag: string;
-  create: () => LocalStateProvider;
+interface Candidate extends EmulatorStateCandidate {
+  built?: Promise<LocalStateProvider | undefined>;
   provider?: LocalStateProvider;
   /** Why the provider could not be built. */
   skipped?: string;
 }
 
 /**
- * See the module comment. The first candidate answers every method until a
- * `load` finds the stack, and its label is the provider's until then.
+ * A failure's text for a line a third party may read: the dispatcher's own
+ * configuration errors verbatim, anything else through the AWS-failure policy
+ * (a modeled service message kept, any other text withheld at warn and logged
+ * at debug).
  */
+function describeFailure(flag: string, err: unknown): string {
+  if (err instanceof Error && err.name === 'LocalStateSourceError') {
+    return flattenToOneLine(err.message);
+  }
+  return describeAwsFailureForWarn(err, `${flag} state source`);
+}
+
+/** Stacks and sources announced in this process: one line each per command. */
+const announced = new Set<string>();
+
+/** Test hook: forget what {@link createEmulatorStateDetector} announced. */
+export function resetEmulatorStateAnnouncements(): void {
+  announced.clear();
+}
+
+/** See the module comment. `label` starts its warnings. */
 export function createEmulatorStateDetector(
-  candidates: readonly EmulatorStateCandidate[]
+  candidates: readonly EmulatorStateCandidate[],
+  label: string
 ): LocalStateProvider {
-  const all: Candidate[] = candidates.map((c) => ({ flag: c.flag, create: c.create }));
-  const first = all[0];
-  if (!first) throw new Error('createEmulatorStateDetector needs at least one candidate');
-  const instance = (c: Candidate): LocalStateProvider | undefined => {
-    if (c.provider || c.skipped !== undefined) return c.provider;
-    try {
-      c.provider = c.create();
-    } catch (err) {
-      c.skipped = flattenToOneLine(err instanceof Error ? err.message : String(err));
-    }
-    return c.provider;
+  const all: Candidate[] = candidates.map((c) => ({ ...c }));
+  if (all.length === 0) throw new Error('createEmulatorStateDetector needs at least one candidate');
+  let disposed = false;
+  const live = (): void => {
+    if (disposed) throw new Error('AWS Emulator state detector used after dispose()');
   };
-  const read = new Map<string, Candidate>();
-  const announced = new Set<string>();
+  const instance = (c: Candidate): Promise<LocalStateProvider | undefined> => {
+    c.built ??= (async () => {
+      try {
+        const built = await c.create();
+        // Disposed while it was being built: nothing will dispose it later.
+        if (disposed) built.dispose();
+        else c.provider = built;
+      } catch (err) {
+        c.skipped = describeFailure(c.flag, err);
+      }
+      return c.provider;
+    })();
+    return c.built;
+  };
   let current: Candidate | undefined;
   let missReason: string | undefined;
-  // Until a read succeeds, answer with the first candidate that could be built.
-  const active = (): LocalStateProvider | undefined =>
-    current?.provider ?? all.map(instance).find((p) => p !== undefined);
+  const warnedMiss = new Set<string>();
+  const active = async (): Promise<LocalStateProvider | undefined> => {
+    live();
+    if (current?.provider) return current.provider;
+    for (const c of all) {
+      const p = await instance(c);
+      if (p) return p;
+    }
+    return undefined;
+  };
 
   const provider: LocalStateProvider = {
-    get label(): string {
-      return active()?.label ?? first.flag;
-    },
+    label,
     async load(stackName, synthRegion): Promise<LocalStateRecord | undefined> {
+      live();
       missReason = undefined;
-      // A stack read once stays with its source; detect again only if it is gone.
-      const known = read.get(stackName);
-      if (known?.provider) {
-        const record = await known.provider.load(stackName, synthRegion);
-        if (record) {
-          current = known;
-          return record;
-        }
-      }
       const results = await Promise.all(
         all.map(async (c) => {
-          const p = instance(c);
-          return { c, record: p ? await p.load(stackName, synthRegion) : undefined };
+          const p = await instance(c);
+          if (!p) return { c, record: undefined, why: c.skipped };
+          try {
+            const record = await p.load(stackName, synthRegion);
+            return { c, record, why: record ? undefined : p.getLastLoadError?.() };
+          } catch (err) {
+            return { c, record: undefined, why: describeFailure(c.flag, err) };
+          }
         })
       );
       const present = results.filter((r) => r.record !== undefined);
       if (present.length > 1) {
         throw new AmbiguousEmulatorStateError(
-          `Stack ${displayStackName(stackName)} is deployed into AWS Emulator in more than one way ` +
-            `(${present.map((r) => r.c.flag).join(' and ')}), and either copy could be the one meant. ` +
-            'Destroy one of them in AWS Emulator, then run again.'
+          `Stack ${displayStackName(stackName)} is deployed into AWS Emulator in more than one way, and ` +
+            'either copy could be the one meant: ' +
+            present
+              .map(
+                ({ c }) =>
+                  `as ${c.flag} reads it` +
+                  (c.destroyHint ? ` (remove it with ${c.destroyHint})` : '')
+              )
+              .join('; ') +
+            '. Destroy one of them in AWS Emulator, then run again.'
         );
       }
       const hit = present[0];
@@ -123,19 +160,18 @@ export function createEmulatorStateDetector(
         current = undefined;
         missReason =
           `no AWS Emulator copy of stack ${displayStackName(stackName)} in any source (` +
-          results
-            .map(
-              ({ c }) =>
-                `${c.flag}: ${c.skipped ?? c.provider?.getLastLoadError?.() ?? 'no record of the stack'}`
-            )
-            .join('; ') +
+          results.map((r) => `${r.c.flag}: ${r.why ?? 'no record of the stack'}`).join('; ') +
           ')';
+        if (!warnedMiss.has(stackName)) {
+          warnedMiss.add(stackName);
+          getLogger().warn(`${label}: ${missReason}. Falling back.`);
+        }
         return undefined;
       }
-      read.set(stackName, hit.c);
       current = hit.c;
-      if (!announced.has(stackName)) {
-        announced.add(stackName);
+      const key = `${stackName}\0${hit.c.flag}`;
+      if (!announced.has(key)) {
+        announced.add(key);
         getLogger().info(
           `Stack ${displayStackName(stackName)}: AWS Emulator copy read as deployed by ${hit.c.flag}.`
         );
@@ -143,25 +179,28 @@ export function createEmulatorStateDetector(
       return hit.record;
     },
     async buildCrossStackResolver(consumerRegion): Promise<CrossStackResolver | undefined> {
-      return active()?.buildCrossStackResolver(consumerRegion);
+      return (await active())?.buildCrossStackResolver(consumerRegion);
     },
     async resolveDeployedFunctionEnv(id): Promise<Record<string, string> | undefined> {
-      return active()?.resolveDeployedFunctionEnv?.(id);
+      return (await active())?.resolveDeployedFunctionEnv?.(id);
     },
     async resolveLambdaExecutionRoleArn(id): Promise<string | undefined> {
-      return active()?.resolveLambdaExecutionRoleArn?.(id);
+      return (await active())?.resolveLambdaExecutionRoleArn?.(id);
     },
     async resolveAgentCoreRuntimeRoleArn(id): Promise<string | undefined> {
-      return active()?.resolveAgentCoreRuntimeRoleArn?.(id);
+      return (await active())?.resolveAgentCoreRuntimeRoleArn?.(id);
     },
     async resolveTemplateSsmParameters(template): Promise<ResolvedSsmParameters> {
-      const own = await active()?.resolveTemplateSsmParameters?.(template);
+      const own = await (await active())?.resolveTemplateSsmParameters?.(template);
       return own ?? { values: {}, secureStringLogicalIds: [] };
     },
     getLastLoadError(): string | undefined {
+      live();
       return missReason ?? current?.provider?.getLastLoadError?.();
     },
     dispose(): void {
+      if (disposed) return;
+      disposed = true;
       let failure: unknown;
       for (const c of all) {
         try {

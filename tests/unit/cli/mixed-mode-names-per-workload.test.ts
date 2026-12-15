@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
 import type { DiscoveredRoute } from '../../../src/local/route-discovery.js';
 import type { LocalStateProvider } from '../../../src/local/local-state-provider.js';
+import type { ExtraStateProviders } from '../../../src/cli/commands/local-state-source.js';
 import type { ResourceState } from '../../../src/types/state.js';
 
 const { stsSendMock } = vi.hoisted(() => ({ stsSendMock: vi.fn() }));
@@ -118,7 +119,7 @@ const sideAwareProviders = {
   }),
 };
 
-let extraStateProviders: Record<string, unknown> = ownMergeProviders;
+let extraStateProviders: ExtraStateProviders = ownMergeProviders as unknown as ExtraStateProviders;
 
 const MIXED_WIRING = {
   mode: 'forward',
@@ -146,7 +147,7 @@ function eachHost(body: () => void): void {
     ['side-aware host, cdk-local merges', sideAwareProviders],
   ])('%s', (_name, providers) => {
     beforeEach(() => {
-      extraStateProviders = providers;
+      extraStateProviders = providers as unknown as ExtraStateProviders;
       setActiveWorkloadAwsWiring(MIXED_WIRING);
       // No AWS Emulator CloudFormation copy: the side-aware host's emulator
       // copy is the only one.
@@ -425,7 +426,8 @@ eachHost(() => describe('ECS — names per container', () => {
       'S:TaskDef',
       [stack],
       { fromState: true } as never,
-      ssmAware as never
+      // A side-aware host's copies answer for themselves; cdk-local picks the SSM side.
+      (extraStateProviders === (sideAwareProviders as unknown) ? extraStateProviders : ssmAware) as never
     );
     const ctx = await buildRunTaskContext(stack, stateProvider, {} as never, stateProviderFor);
     const task = resolveEcsTaskTarget('S:TaskDef', [stack], ctx);
