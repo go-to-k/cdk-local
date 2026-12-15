@@ -1328,7 +1328,8 @@ function argvValue(
   if (consumedSensitive) {
     return {
       reason:
-        'resolved from a SecureString parameter, which would put the secret on the docker run argv; ' +
+        'resolved from a SecureString parameter or a credential attribute (go-to-k/cdk-local#1058), ' +
+        'which would put the secret on the docker run argv; ' +
         'move the value into an Environment variable or a Secrets entry',
     };
   }

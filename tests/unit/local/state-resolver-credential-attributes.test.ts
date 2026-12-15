@@ -25,6 +25,9 @@ const env = {
   SUB: { 'Fn::Sub': 'u=${Hook.Url}' },
   SHADOWED: { 'Fn::Sub': ['u=${Hook.Url}', { 'Hook.Url': 'local' }] },
   ARN: { 'Fn::GetAtt': ['Stream', 'Arn'] },
+  // A binding the template never references is not substituted.
+  UNUSED: { 'Fn::Sub': ['plain', { K: { 'Fn::GetAtt': ['Stream', 'Value'] } }] },
+  USED: { 'Fn::Sub': ['k=${K}', { K: { 'Fn::GetAtt': ['Stream', 'Value'] } }] },
 };
 
 describe('state env substitution judges credential attributes', () => {
@@ -32,11 +35,12 @@ describe('state env substitution judges credential attributes', () => {
     const { env: out, audit } = substituteEnvVarsFromState(env, resources);
     expect(out['STREAM_KEY']).toBe('sk_plaintext');
     expect(out['SHADOWED']).toBe('u=local');
-    expect([...audit.sensitiveKeys].sort()).toEqual(['JOINED', 'STREAM_KEY', 'SUB']);
+    expect(out['UNUSED']).toBe('plain');
+    expect([...audit.sensitiveKeys].sort()).toEqual(['JOINED', 'STREAM_KEY', 'SUB', 'USED']);
   });
 
   it('async: flags every credential read and nothing else', async () => {
     const { audit } = await substituteEnvVarsFromStateAsync(env, { resources });
-    expect([...audit.sensitiveKeys].sort()).toEqual(['JOINED', 'STREAM_KEY', 'SUB']);
+    expect([...audit.sensitiveKeys].sort()).toEqual(['JOINED', 'STREAM_KEY', 'SUB', 'USED']);
   });
 });

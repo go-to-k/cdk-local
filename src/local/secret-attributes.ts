@@ -96,19 +96,37 @@ export function getAttReads(node: unknown, out: [string, string][] = []): [strin
       const template = Array.isArray(value) ? value[0] : value;
       // A binding wins over a same-named attribute read, as substitution
       // resolves it (`state-resolver.ts`): `${Hook.Url}` bound to a literal
-      // reads no attribute. The bound VALUES are still walked below.
+      // reads no attribute. Only a binding the template references is
+      // substituted, so only those bound VALUES are walked.
       const bindings: unknown = Array.isArray(value) ? value[1] : undefined;
-      const bound = (name: string): boolean =>
-        bindings !== null && typeof bindings === 'object' && Object.hasOwn(bindings, name);
-      if (typeof template === 'string') {
-        for (const m of template.matchAll(/\$\{([^}!][^}]*)\}/g)) {
-          const ref = m[1]!.trim();
-          const dot = ref.indexOf('.');
-          if (dot > 0 && !ref.startsWith('AWS::') && !bound(m[1]!) && !bound(ref)) {
-            out.push([ref.slice(0, dot), ref.slice(dot + 1)]);
-          }
-        }
+      const isMap = bindings !== null && typeof bindings === 'object' && !Array.isArray(bindings);
+      const bound = (name: string): string | undefined =>
+        isMap && Object.hasOwn(bindings, name)
+          ? name
+          : isMap && Object.hasOwn(bindings, name.trim())
+            ? name.trim()
+            : undefined;
+      if (typeof template !== 'string') {
+        getAttReads(value, out);
+        continue;
       }
+      const used = new Set<string>();
+      for (const m of template.matchAll(/\$\{([^}!][^}]*)\}/g)) {
+        const name = bound(m[1]!);
+        if (name !== undefined) {
+          used.add(name);
+          continue;
+        }
+        const ref = m[1]!.trim();
+        const dot = ref.indexOf('.');
+        if (dot > 0 && !ref.startsWith('AWS::')) out.push([ref.slice(0, dot), ref.slice(dot + 1)]);
+      }
+      if (isMap) {
+        for (const name of used) getAttReads((bindings as Record<string, unknown>)[name], out);
+      } else if (bindings !== undefined) {
+        getAttReads(bindings, out);
+      }
+      continue;
     }
     getAttReads(value, out);
   }

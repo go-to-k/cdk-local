@@ -103,6 +103,13 @@ describe('parseCdkdCredentialModule', () => {
     ]);
   });
 
+  it('reads a CRLF source the same as an LF one', () => {
+    const lf = literal("  'AWS::A::B': ['X'],\n  'AWS::C::D': [\n    'P.Q',\n    'R',\n  ],");
+    const crlf = parseCdkdCredentialModule(lf.replace(/\n/g, '\r\n'));
+    expect(crlf.specVersion).toBe('9.9.9');
+    expect([...crlf.table]).toEqual([...parseCdkdCredentialModule(lf).table]);
+  });
+
   it.each([
     ['no spec header', "export const CREDENTIAL_GETATT_ATTRIBUTES = {\n  'AWS::A::B': ['X'],\n};"],
     ['an entry it cannot read', literal("  'AWS::A::B': ['X'],\n  ...OTHER,")],

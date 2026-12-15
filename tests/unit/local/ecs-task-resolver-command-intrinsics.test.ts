@@ -603,6 +603,15 @@ describe('ECS argv: Fn::Sub bindings and credential attributes', () => {
     expect(container.unresolvedCommandElements?.[0]?.reason).toContain('may be a secret');
   });
 
+  it('serves a literal whose only credential read is in a binding the template never references', () => {
+    const { container } = resolve(
+      { Command: ['run', { 'Fn::Sub': ['plain', { K: { 'Fn::GetAtt': ['Stream', 'Value'] } }] }] },
+      stateContext()
+    );
+    expect(container.command).toEqual(['run', 'plain']);
+    expect(container.unresolvedCommandElements).toBeUndefined();
+  });
+
   it('refuses a binding whose value reads a credential attribute', () => {
     const { container } = resolve(
       { Command: ['run', { 'Fn::Sub': ['k=${K}', { K: { 'Fn::GetAtt': ['Stream', 'Value'] } }] }] },
