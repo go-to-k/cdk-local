@@ -112,6 +112,7 @@ const { resolveAssumeRoleArn: resolveAgentCoreAssumeRoleArn } = await import(
   '../../../src/cli/commands/local-invoke-agentcore.js'
 );
 const { getLogger } = await import('../../../src/utils/logger.js');
+const { createMixedModeStateProvider } = await import('../../../src/local/aws-emulator-mixed-mode.js');
 
 import type {
   MixedModeWiring,
@@ -389,13 +390,10 @@ describe('mixed mode: a bare role flag and the state record', () => {
     expect(warnings().join('\n')).toContain('AWS_ENDPOINT_URL_IAM');
     const real = { resolveLambdaExecutionRoleArn: vi.fn(async () => REAL) };
     expect(await resolveAssumeRoleArnForLambda(true, state, real, 'Fn')).toBe(REAL);
-    // #1054: IAM excepted, the function's own record (the emulator's) still
-    // names the emulator role as a literal: only the real-AWS lookup answers,
-    // or a Ref to the role, whose record is then real AWS's.
+    // A record of unknown provenance (no mixed-mode merge names its copies):
+    // as before, IAM excepted reads it.
     mixedMode(['IAM']);
-    expect(await resolveAssumeRoleArnForLambda(true, state, undefined, 'Fn')).toBeUndefined();
-    expect(await resolveAssumeRoleArnForLambda(true, state, real, 'Fn')).toBe(REAL);
-    expect(await resolveAssumeRoleArnForLambda(true, byRef, undefined, 'Fn')).toBe(REAL);
+    expect(await resolveAssumeRoleArnForLambda(true, state, undefined, 'Fn')).toBe(FROM_STATE);
   });
 
   it('IAM excepted but real AWS unread: the record is the emulator side for every bare resolver (#1054)', async () => {
@@ -443,7 +441,7 @@ describe('mixed mode: a bare role flag and the state record', () => {
     expect(resolve()).toBeUndefined();
     expect(warnings().join('\n')).toContain('--assume-role Fn=<arn>');
     mixedMode(['IAM']);
-    expect(resolve()).toBeUndefined();
+    expect(resolve()).toBe(FROM_STATE);
   });
 
   it('invoke-agentcore: skips the record, keeps the real-AWS lookup', async () => {
@@ -462,7 +460,109 @@ describe('mixed mode: a bare role flag and the state record', () => {
     const real = { resolveAgentCoreRuntimeRoleArn: vi.fn(async () => REAL) };
     expect(await resolveAgentCoreAssumeRoleArn(options, runtime, state, real)).toBe(REAL);
     mixedMode(['IAM']);
-    expect(await resolveAgentCoreAssumeRoleArn(options, runtime, state)).toBeUndefined();
-    expect(await resolveAgentCoreAssumeRoleArn(options, runtime, state, real)).toBe(REAL);
+    expect(await resolveAgentCoreAssumeRoleArn(options, runtime, state)).toBe(FROM_STATE);
+  });
+});
+
+/**
+ * #1054: a role read off a merged record is trusted iff THAT record was served
+ * from the real-AWS copy (`realSideLogicalIds`). Pinned with the shape released
+ * cdkd uses: an UNMARKED host whose own pair is `createMixedModeStateProvider`
+ * over two providers with no live role lookup, and records carrying resolved
+ * literal roles plus role attributes.
+ */
+describe('mixed mode: a role read off a record follows the record provenance', () => {
+  const EMU = 'arn:aws:iam::000000000000:role/App-FnRole';
+  const REAL_ROLE = 'arn:aws:iam::123456789012:role/App-FnRole';
+  const rec = (role: string, opts: { withRole?: boolean; byRef?: boolean } = {}) => ({
+    resources: {
+      Fn: {
+        physicalId: 'App-Fn',
+        resourceType: 'AWS::Lambda::Function',
+        properties: { Role: opts.byRef ? { 'Fn::GetAtt': ['FnRole', 'Arn'] } : role },
+        attributes: {},
+      },
+      Agent: {
+        physicalId: 'agent-id',
+        resourceType: 'AWS::BedrockAgentCore::Runtime',
+        properties: { RoleArn: opts.byRef ? { 'Fn::GetAtt': ['FnRole', 'Arn'] } : role },
+        attributes: {},
+      },
+      ...(opts.withRole !== false && {
+        FnRole: { physicalId: 'App-FnRole', resourceType: 'AWS::IAM::Role', properties: {}, attributes: { Arn: role } },
+      }),
+    },
+    outputs: {},
+    region: 'us-east-1',
+  });
+  const cdkdPair = (realServices: string[], emu: unknown, real: unknown) =>
+    createMixedModeStateProvider({
+      emulator: { label: 'emu', load: async () => emu as never, buildCrossStackResolver: async () => undefined, dispose() {} },
+      real: { label: 'real', load: async () => real as never, buildCrossStackResolver: async () => undefined, dispose() {} },
+      realServices,
+    });
+  const runtime = {
+    stack: { stackName: 'App' },
+    logicalId: 'Agent',
+    resource: { Type: 'AWS::BedrockAgentCore::Runtime', Properties: {} },
+    containerUri: 'repo:tag',
+    environmentVariables: {},
+    protocol: 'HTTP',
+  } as unknown as ResolvedAgentCoreRuntime;
+  const both = async (services: string[], emu: unknown, real: unknown) => {
+    mixedMode(services);
+    const loaded = (await cdkdPair(services, emu, real).load('App', 'us-east-1'))!;
+    return {
+      lambda: await resolveAssumeRoleArnForLambda(true, loaded as never, undefined, 'Fn'),
+      agentcore: await resolveAgentCoreAssumeRoleArn({ assumeRole: true } as never, runtime, loaded),
+    };
+  };
+
+  it('IAM and the workload service excepted: the real literal resolves', async () => {
+    expect(
+      await both(['IAM', 'LAMBDA', 'BEDROCK_AGENTCORE'], rec(EMU), rec(REAL_ROLE))
+    ).toEqual({ lambda: REAL_ROLE, agentcore: REAL_ROLE });
+  });
+
+  it('IAM only: the function record is the emulator copy, its literal is not read', async () => {
+    expect(await both(['IAM'], rec(EMU), rec(REAL_ROLE))).toEqual({ lambda: undefined, agentcore: undefined });
+  });
+
+  it('IAM only, role by reference: the real role record answers', async () => {
+    expect(await both(['IAM'], rec(EMU, { byRef: true }), rec(REAL_ROLE, { byRef: true }))).toEqual({
+      lambda: REAL_ROLE,
+      agentcore: REAL_ROLE,
+    });
+  });
+
+  it('IAM excepted but the real stack lacks the role: the kept emulator role is not read', async () => {
+    expect(
+      await both(['IAM'], rec(EMU, { byRef: true }), rec(REAL_ROLE, { byRef: true, withRole: false }))
+    ).toEqual({ lambda: undefined, agentcore: undefined });
+  });
+
+  it('real AWS unread: nothing read off the record', async () => {
+    expect(await both(['IAM', 'LAMBDA', 'BEDROCK_AGENTCORE'], rec(EMU), undefined)).toEqual({
+      lambda: undefined,
+      agentcore: undefined,
+    });
+  });
+
+  it('start-api reads the same provenance off its bundle', async () => {
+    mixedMode(['IAM']);
+    const loaded = (await cdkdPair(['IAM'], rec(EMU), rec(REAL_ROLE)).load('App', 'us-east-1'))!;
+    const resolve = (realSideLogicalIds: readonly string[] | undefined) =>
+      resolveStartApiAssumeRoleArn({
+        logicalId: 'Fn',
+        assumeRole: { bareAutoResolve: true } as never,
+        lambdaResource: { Type: 'AWS::Lambda::Function', Properties: { Role: { Ref: 'R' } } },
+        stateBundle: {
+          state: { version: 1, stackName: 'App', resources: loaded.resources, outputs: {}, lastModified: 0 } as never,
+          realSideLogicalIds,
+        },
+      });
+    expect(resolve(loaded.realSideLogicalIds)).toBeUndefined();
+    // Unknown provenance: as before.
+    expect(resolve(undefined)).toBe(EMU);
   });
 });

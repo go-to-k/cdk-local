@@ -3057,6 +3057,9 @@ export async function buildEcsImageResolutionContext(
     if (loaded) {
       ctx.stateResources = loaded.resources;
       ctx.stateRegion = loaded.region;
+      if (loaded.realSideLogicalIds !== undefined) {
+        ctx.stateRealSideLogicalIds = loaded.realSideLogicalIds;
+      }
       // Mixed mode with real AWS unread: the record's "real-aws" roles are the
       // emulator's, never to be assumed in real AWS (go-to-k/cdkd#6223).
       if (loaded.realSideUnread) {

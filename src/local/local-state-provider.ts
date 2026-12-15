@@ -77,6 +77,15 @@ export interface LocalStateRecord {
    * `--assume-role` task role, go-to-k/cdkd#6223) must not trust them.
    */
   realSideUnread?: boolean;
+  /**
+   * Provenance, set by the AWS Emulator mixed-mode providers
+   * (go-to-k/cdk-local#1054): the logical IDs whose records were read from the
+   * REAL-AWS copy; every other record is the emulator copy's. A role read off a
+   * record is assumed in real AWS, so it is trusted only from a real-AWS record
+   * ({@link stateRecordIsEmulatorCopy}). Absent when provenance is unknown (no
+   * mixed mode, or a host's own merge): callers then behave as before.
+   */
+  realSideLogicalIds?: readonly string[];
 }
 
 /**

@@ -77,6 +77,12 @@ export interface ImageResolutionContext {
    */
   roleRecordRealSideUnread?: boolean;
   /**
+   * The provenance of {@link stateResources} (`LocalStateRecord.realSideLogicalIds`):
+   * a role record not named here, in mixed mode, is the emulator copy's and is
+   * not read for a role assumed in real AWS (go-to-k/cdk-local#1054).
+   */
+  stateRealSideLogicalIds?: readonly string[];
+  /**
    * Resolved SSM-backed template `Parameters`
    * (`AWS::SSM::Parameter::Value<String>`), keyed by parameter logical ID.
    * Fed into `state-resolver.ts`'s `SubstitutionContext.parameters` so a

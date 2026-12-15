@@ -1,6 +1,9 @@
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { resourcesWithNestedStacks } from '../synthesis/nested-stacks.js';
-import { takeAwsEmulatorStateSourceHint } from './workload-aws-wiring.js';
+import {
+  stateRecordIsEmulatorCopy,
+  takeAwsEmulatorStateSourceHint,
+} from './workload-aws-wiring.js';
 import { existsSync, statSync } from 'node:fs';
 import type { StackInfo } from '../synthesis/assembly-reader.js';
 import type { TemplateResource } from '../types/resource.js';
@@ -817,17 +820,19 @@ function extractTaskDefinitionProperties(
   // Mixed mode can make the record's roles the wrong side's (go-to-k/cdkd#6223):
   // drop its IAM roles only, so a `Fn::Join` / `Fn::Sub` role ARN over pseudo
   // parameters or other records still resolves.
-  const roleSubContext =
-    context?.ignoreStateForRoles && subContext
-      ? {
-          ...subContext,
-          resources: Object.fromEntries(
-            Object.entries(subContext.resources).filter(
-              ([, r]) => r.resourceType !== 'AWS::IAM::Role'
-            )
-          ),
-        }
-      : subContext;
+  // A role record PROVABLY kept from the emulator copy (#1054) is dropped too.
+  const provenance = { realSideLogicalIds: context?.stateRealSideLogicalIds };
+  const dropRole = (id: string, r: { resourceType: string }): boolean =>
+    r.resourceType === 'AWS::IAM::Role' &&
+    (context?.ignoreStateForRoles === true || stateRecordIsEmulatorCopy(provenance, id));
+  const roleSubContext = subContext
+    ? {
+        ...subContext,
+        resources: Object.fromEntries(
+          Object.entries(subContext.resources).filter(([id, r]) => !dropRole(id, r))
+        ),
+      }
+    : subContext;
   const taskRole = resolveRoleArn(props['TaskRoleArn'], resources, roleSubContext);
   const taskRoleArn = taskRole.arn;
   const executionRoleArn = resolveRoleArn(props['ExecutionRoleArn'], resources, roleSubContext).arn;

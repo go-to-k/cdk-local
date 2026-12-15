@@ -141,6 +141,30 @@ describe('resolveEcsTaskTarget — same-stack task role against a state record',
     expect(task.taskRoleUnresolved?.reason).toBe('no-record');
   });
 
+  it('mixed mode: reads the role record only when it was served from the real copy (#1054)', async () => {
+    const { setActiveWorkloadAwsWiring } = await import('../../../src/local/workload-aws-wiring.js');
+    setActiveWorkloadAwsWiring({ mode: 'forward', mixed: {}, dispose: () => undefined } as never);
+    try {
+      const emulatorCopy = resolveEcsTaskTarget('App:Task', [stack()], {
+        stateResources: roleRecord({ Arn: DEPLOYED_ARN }),
+        stateRealSideLogicalIds: [],
+      });
+      expect(emulatorCopy.taskRoleUnresolved?.reason).toBe('no-record');
+      const realCopy = resolveEcsTaskTarget('App:Task', [stack()], {
+        stateResources: roleRecord({ Arn: DEPLOYED_ARN }),
+        stateRealSideLogicalIds: ['TaskRole30FC0FBB'],
+      });
+      expect(realCopy.taskRoleArn).toBe(DEPLOYED_ARN);
+      // Unknown provenance: as before.
+      const unknown = resolveEcsTaskTarget('App:Task', [stack()], {
+        stateResources: roleRecord({ Arn: DEPLOYED_ARN }),
+      });
+      expect(unknown.taskRoleArn).toBe(DEPLOYED_ARN);
+    } finally {
+      setActiveWorkloadAwsWiring(undefined);
+    }
+  });
+
   it('flags the stack as needing the task-role state', () => {
     expect(detectEcsImageResolutionNeeds(stack()).needsTaskRoleState).toBe(true);
   });

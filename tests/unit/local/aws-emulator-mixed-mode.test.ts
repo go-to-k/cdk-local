@@ -762,3 +762,29 @@ describe('mixed mode: physical-ID swaps (#1054)', () => {
     expect(r.outputs).toEqual({ A: 'shared', B: 'real-other' });
   });
 });
+
+describe('mixed mode: record provenance (#1054)', () => {
+  const r = (resources: Record<string, [string, string]>): LocalStateRecord => ({
+    resources: Object.fromEntries(Object.entries(resources).map(([id, [t, p]]) => [id, res(t, p)])),
+    outputs: {},
+    region: 'us-east-1',
+  });
+  const emu = r({ Secret: ['AWS::SecretsManager::Secret', 'e-s'], Fn: ['AWS::Lambda::Function', 'e-f'] });
+  const real = r({ Secret: ['AWS::SecretsManager::Secret', 'r-s'], Fn: ['AWS::Lambda::Function', 'r-f'] });
+  const merged = (e: LocalStateRecord | undefined, rr: LocalStateRecord | undefined) =>
+    createMixedModeStateProvider({
+      emulator: fakeProvider(e),
+      real: fakeProvider(rr),
+      realServices: ['SECRETS_MANAGER'],
+    }).load('S', undefined);
+
+  it('names exactly the records served from the real copy, in every branch', async () => {
+    vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    expect((await merged(emu, real))!.realSideLogicalIds).toEqual(['Secret']);
+    expect((await merged(emu, undefined))!.realSideLogicalIds).toEqual([]);
+    expect((await merged(undefined, real))!.realSideLogicalIds).toEqual(['Secret']);
+    const lazy = withRealSideRoleLookups(fakeProvider(emu), () => fakeProvider(real));
+    expect((await lazy.load('S', undefined))!.realSideLogicalIds).toEqual([]);
+    vi.restoreAllMocks();
+  });
+});

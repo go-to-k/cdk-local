@@ -547,7 +547,7 @@ export function createMixedModeStateProvider(
           );
         }
         // The excepted resources are the emulator's (go-to-k/cdkd#6223).
-        return e ? { ...e, realSideUnread: true } : e;
+        return e ? { ...e, realSideUnread: true, realSideLogicalIds: [] } : e;
       }
       if (!e) {
         const resources: Record<string, ResourceState> = {};
@@ -575,7 +575,12 @@ export function createMixedModeStateProvider(
               'override them with --env-vars.'
           );
         }
-        return { resources, outputs: {}, region: r.region };
+        return {
+          resources,
+          outputs: {},
+          region: r.region,
+          realSideLogicalIds: Object.keys(resources),
+        };
       }
       const seen = new Set<string>();
       for (const res of Object.values(e.resources)) {
@@ -584,8 +589,10 @@ export function createMixedModeStateProvider(
         seen.add(res.physicalId);
       }
       const resources: Record<string, ResourceState> = { ...e.resources };
+      const fromReal: string[] = [];
       for (const [id, res] of Object.entries(r.resources)) {
         if (!excepted(res)) continue;
+        fromReal.push(id);
         const emuRes = e.resources[id];
         if (emuRes?.physicalId && res.physicalId && emuRes.physicalId !== res.physicalId) {
           swaps.set(emuRes.physicalId, res.physicalId);
@@ -594,7 +601,7 @@ export function createMixedModeStateProvider(
       }
       const outputs: Record<string, string> = {};
       for (const [k, v] of Object.entries(e.outputs)) outputs[k] = swap(v);
-      return { resources, outputs, region: e.region };
+      return { resources, outputs, region: e.region, realSideLogicalIds: fromReal };
     },
     buildCrossStackResolver: (region) => emulator.buildCrossStackResolver(region),
     dispose(): void {
@@ -726,7 +733,9 @@ export function withRealSideRoleLookups(
     label: emulator.label,
     async load(stackName, synthRegion): Promise<LocalStateRecord | undefined> {
       live();
-      const record = await emulator.load(stackName, synthRegion);
+      const loaded = await emulator.load(stackName, synthRegion);
+      // Every record is the emulator copy's.
+      const record = loaded ? { ...loaded, realSideLogicalIds: [] } : undefined;
       last = record ? { stackName, synthRegion, record } : undefined;
       realRecord = undefined;
       return record;

@@ -2365,7 +2365,10 @@ export function resolveStartApiAssumeRoleArn(args: {
     return undefined;
   }
   if (stateBundle) {
-    const fromState = resolveExecutionRoleArnFromState(stateBundle.state, logicalId);
+    const fromState = resolveExecutionRoleArnFromState(
+      { ...stateBundle.state, realSideLogicalIds: stateBundle.realSideLogicalIds },
+      logicalId
+    );
     if (fromState) {
       // Issue #570: FLATTENED. Under `--from-cfn-stack` the state record is
       // built from CloudFormation responses, so this ARN is wire-derived and
@@ -3920,6 +3923,8 @@ export interface StackStateBundle {
   state: StackState;
   /** The record's real-AWS side could not be read (`LocalStateRecord.realSideUnread`). */
   realSideUnread?: boolean;
+  /** The record's provenance (`LocalStateRecord.realSideLogicalIds`). */
+  realSideLogicalIds?: readonly string[] | undefined;
   /**
    * The region the state was loaded from — the owning stack's region, used
    * first when resolving a `{{resolve:...}}` env value (issue #784).
@@ -4210,6 +4215,9 @@ async function loadStackStateBundle(
       state: syntheticState,
       region: loaded.region,
       ...(loaded.realSideUnread === true && { realSideUnread: true }),
+      ...(loaded.realSideLogicalIds !== undefined && {
+        realSideLogicalIds: loaded.realSideLogicalIds,
+      }),
     };
     if (args.intrinsicEnv) {
       const pseudo =

@@ -68,9 +68,21 @@ cleanup() {
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then
     # The secret's ARN even when the run failed before it was read.
     if [ -z "${SECRET_ARN}" ]; then
-      SECRET_ARN="$(aws cloudformation describe-stack-resource --stack-name "${STACK}" --region "${REGION}" \
-        --logical-resource-id Secret --query 'StackResourceDetail.PhysicalResourceId' --output text 2>/dev/null)"
-      case "${SECRET_ARN}" in arn:*) ;; *) SECRET_ARN="" ;; esac
+      # Only CloudFormation's own "this stack has no such resource" proves
+      # there is no secret to purge; anything else fails the cleanup.
+      if FOUND="$(aws cloudformation describe-stack-resource --stack-name "${STACK}" --region "${REGION}" \
+        --logical-resource-id Secret --query 'StackResourceDetail.PhysicalResourceId' --output text 2>&1)"; then
+        case "${FOUND}" in
+          arn:*) SECRET_ARN="${FOUND}" ;;
+          *) echo "[verify] CLEANUP FAIL: could not read the secret of ${STACK}: ${FOUND}" >&2; rc=1 ;;
+        esac
+      else
+        case "${FOUND}" in
+          *"Resource Secret does not exist for stack"* | *"Stack with id ${STACK} does not exist"*)
+            echo "[verify] cleanup: ${STACK} created no secret" ;;
+          *) echo "[verify] CLEANUP FAIL: could not look up the secret of ${STACK}: ${FOUND}" >&2; rc=1 ;;
+        esac
+      fi
     fi
     echo "[verify] cleanup: delete ${STACK} from real AWS"
     if ! aws cloudformation delete-stack --stack-name "${STACK}" --region "${REGION}" ||
@@ -127,7 +139,7 @@ if PROBE="$(aws cloudformation describe-stacks --stack-name "${STACK}" --region 
   exit 1
 fi
 case "${PROBE}" in
-  *"does not exist"*) ;;
+  *"Stack with id ${STACK} does not exist"*) ;;
   *) echo "[verify] FAIL: could not prove ${STACK} is absent: ${PROBE}" >&2; exit 1 ;;
 esac
 if docker container inspect "${CONTAINER}" >/dev/null 2>&1 || [ -e "${RUN_DIR}" ]; then
@@ -240,10 +252,11 @@ expect_field "${OUT}" tableName "${EMU_TABLE}"
 expect_log "--assume-role: auto-resolved execution role from GetFunctionConfiguration: ${REAL_ROLE_ARN}"
 # The assume itself succeeded in real STS. Its session does not reach this
 # container (a workload with no "real-aws" exception gets AWS Emulator's keys
-# only), so the proof is the one signal a failure always prints: every
-# AssumeRole failure warns "STS AssumeRole(<arn>) failed" before falling back.
-if grep -qF -- "STS AssumeRole(" "${LOG}"; then
-  echo "[verify] FAIL: the role was resolved but its assume failed" >&2; cat "${LOG}" >&2; exit 1
+# only), so the proof is the one signal every other outcome prints: a failure
+# ("STS AssumeRole(<arn>) failed") and a refusal emulated with session policies
+# ("AssumeRole(<arn>) was refused") both name "AssumeRole(".
+if grep -qF -- "AssumeRole(" "${LOG}"; then
+  echo "[verify] FAIL: the role was resolved but not assumed as itself" >&2; cat "${LOG}" >&2; exit 1
 fi
 expect_log "AWS Emulator at ${EMU}, with its keys only"
 

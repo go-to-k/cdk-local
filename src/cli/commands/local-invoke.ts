@@ -9,7 +9,7 @@ import {
   logMixedModeForWorkload,
   roleHopsGoToAwsEmulator,
   stateRoleRecordIsEmulatorSide,
-  getActiveWorkloadAwsWiring,
+  stateRecordIsEmulatorCopy,
   takeAwsEmulatorStateSourceHint,
 } from '../../local/workload-aws-wiring.js';
 import { tmpdir } from 'node:os';
@@ -134,7 +134,10 @@ import {
 } from './local-profile-credentials-file.js';
 import type { StackState } from '../../types/state.js';
 /** The loaded record as a role hint: real AWS unread carries the emulator's roles. */
-type RoleHintState = StackState & { realSideUnread?: boolean };
+type RoleHintState = StackState & {
+  realSideUnread?: boolean;
+  realSideLogicalIds?: readonly string[];
+};
 
 interface LocalInvokeOptions {
   app?: string;
@@ -1213,6 +1216,9 @@ async function resolveLambdaContainerEnvWith(
           outputs: loaded.outputs,
           lastModified: 0,
           ...(loaded.realSideUnread === true && { realSideUnread: true }),
+          ...(loaded.realSideLogicalIds !== undefined && {
+            realSideLogicalIds: loaded.realSideLogicalIds,
+          }),
         };
         const subContext: SubstitutionContext = {
           resources: loaded.resources,
@@ -1631,7 +1637,7 @@ export async function resolveAssumeRoleArnForLambda(
  * whole point is to SUGGEST it.
  */
 export function resolveExecutionRoleArnFromState(
-  state: Pick<StackState, 'resources'>,
+  state: Pick<StackState, 'resources'> & { realSideLogicalIds?: readonly string[] | undefined },
   logicalId: string,
   roleProperty = 'Role'
 ): string | undefined {
@@ -1641,11 +1647,10 @@ export function resolveExecutionRoleArnFromState(
   const logger = getLogger();
   const roleRef = lambda.properties?.[roleProperty] ?? lambda.observedProperties?.[roleProperty];
   if (typeof roleRef === 'string') {
-    // AWS Emulator mixed mode: a literal on the function's record is the copy
-    // that record came from (the emulator's unless the function's own service
-    // is excepted), while the role is assumed in real AWS. Leave it to the
-    // provider's real-AWS lookup (go-to-k/cdk-local#1054).
-    if (getActiveWorkloadAwsWiring()?.mixed !== undefined) return undefined;
+    // AWS Emulator mixed mode: the role is assumed in real AWS, so a literal
+    // on a record PROVABLY read from the emulator copy names the emulator's
+    // role. Left to the provider's real-AWS lookup (go-to-k/cdk-local#1054).
+    if (stateRecordIsEmulatorCopy(state, logicalId)) return undefined;
     if (isIamRoleArn(roleRef)) {
       return roleRef;
     }
@@ -1657,6 +1662,9 @@ export function resolveExecutionRoleArnFromState(
   if (typeof roleRef === 'object' && roleRef !== null) {
     const refLogicalId = pickReferencedLogicalId(roleRef as Record<string, unknown>);
     if (refLogicalId) {
+      // The role's record kept from the emulator copy (the real stack lacks it,
+      // or IAM is not excepted) names the emulator's role.
+      if (stateRecordIsEmulatorCopy(state, refLogicalId)) return undefined;
       const roleResource = state.resources[refLogicalId];
       const cached = roleResource?.attributes?.['Arn'];
       if (isIamRoleArn(cached)) {
@@ -1691,7 +1699,7 @@ export function resolveExecutionRoleArnFromState(
  */
 export async function resolveTemplateRoleArnFromState(
   templateRole: unknown,
-  state: Pick<StackState, 'resources'>,
+  state: Pick<StackState, 'resources'> & { realSideLogicalIds?: readonly string[] | undefined },
   template: { Resources?: Record<string, { Type: string; Properties?: Record<string, unknown> }> },
   pseudo: () => Promise<{ accountId?: string; partition?: string } | undefined>
 ): Promise<string | undefined> {
@@ -1703,6 +1711,8 @@ export async function resolveTemplateRoleArnFromState(
   if (ref === undefined) return undefined;
   const roleResource = template.Resources?.[ref];
   if (roleResource?.Type !== 'AWS::IAM::Role') return undefined;
+  // A role record kept from the emulator copy names the emulator's role (#1054).
+  if (stateRecordIsEmulatorCopy(state, ref)) return undefined;
   const deployed = state.resources[ref];
   if (!deployed) return undefined;
   const cached = deployed.attributes?.['Arn'];
