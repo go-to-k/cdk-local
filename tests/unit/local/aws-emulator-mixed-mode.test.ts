@@ -650,6 +650,34 @@ describe('mixed mode: the real-AWS role lookups', () => {
     expect(await p.resolveLambdaExecutionRoleArn!('same')).toBe('arn:real-fn');
   });
 
+  it('same type, same name on the other copy: the logical ID the record served decides (eager and lazy)', async () => {
+    const roleOf = vi.fn(async (id: string) => `arn:${id}`);
+    // Real B is listed first and carries the name emulator A has.
+    const realRec = rec({ B: [FN, 'shared'], A: [FN, 'real-a'] });
+    let emuRec = rec({ A: [FN, 'shared'], B: [FN, 'emu-b'] });
+    const eager = createMixedModeStateProvider({
+      emulator: fakeProvider(undefined, { load: vi.fn(async () => emuRec) }),
+      real: fakeProvider(realRec, { resolveLambdaExecutionRoleArn: roleOf }),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    const lazy = withRealSideRoleLookups(fakeProvider(undefined, { load: vi.fn(async () => emuRec) }), () =>
+      fakeProvider(realRec, { resolveLambdaExecutionRoleArn: roleOf })
+    );
+    for (const p of [eager, lazy]) {
+      emuRec = rec({ A: [FN, 'shared'], B: [FN, 'emu-b'] });
+      await p.load('S', undefined);
+      expect(await p.resolveLambdaExecutionRoleArn!('shared')).toBe('arn:real-a');
+      // A removed on reload: nothing the record served is named 'shared'.
+      emuRec = rec({ B: [FN, 'emu-b'] });
+      await p.load('S', undefined);
+      expect(await p.resolveLambdaExecutionRoleArn!('shared')).toBeUndefined();
+      // Two served resources of the type under one name: ambiguous, no guess.
+      emuRec = rec({ A: [FN, 'dup'], B: [FN, 'dup'] });
+      await p.load('S', undefined);
+      expect(await p.resolveLambdaExecutionRoleArn!('dup')).toBeUndefined();
+    }
+  });
+
   it('a reload that drops the real function, or an unread real side, resolves no role', async () => {
     let realRec: LocalStateRecord | undefined = rec({ Fn: [FN, 'real-fn'] });
     const roleOf = vi.fn(async (id: string) => `arn:${id}`);
@@ -703,5 +731,34 @@ describe('mixed mode: the real-AWS role lookups', () => {
     p.dispose();
     await expect(p.resolveLambdaExecutionRoleArn!('same')).rejects.toThrow(/after dispose/);
     expect(createReal).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('mixed mode: physical-ID swaps (#1054)', () => {
+  it('an emulator name two resources share is never swapped to either real name', async () => {
+    const emuRec: LocalStateRecord = {
+      resources: {
+        Secret: res('AWS::SecretsManager::Secret', 'shared'),
+        Table: res('AWS::DynamoDB::Table', 'shared'),
+        Other: res('AWS::SecretsManager::Secret', 'emu-other'),
+      },
+      outputs: { A: 'shared', B: 'emu-other' },
+      region: 'us-east-1',
+    };
+    const realRec: LocalStateRecord = {
+      resources: {
+        Secret: res('AWS::SecretsManager::Secret', 'real-secret'),
+        Other: res('AWS::SecretsManager::Secret', 'real-other'),
+      },
+      outputs: {},
+      region: 'us-east-1',
+    };
+    const p = createMixedModeStateProvider({
+      emulator: fakeProvider(emuRec),
+      real: fakeProvider(realRec),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    const r = (await p.load('S', undefined))!;
+    expect(r.outputs).toEqual({ A: 'shared', B: 'real-other' });
   });
 });

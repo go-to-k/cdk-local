@@ -359,6 +359,21 @@ describe('mixed mode: a bare role flag and the state record', () => {
     lastModified: 0,
   } as unknown as StackState;
 
+  /** The function names its role by Ref; the role's record (IAM) carries the ARN. */
+  const byRef = {
+    ...state,
+    resources: {
+      Fn: { ...state.resources['Fn']!, properties: { Role: { 'Fn::GetAtt': ['FnRole', 'Arn'] } } },
+      FnRole: {
+        physicalId: 'App-FnRole',
+        resourceType: 'AWS::IAM::Role',
+        properties: {},
+        attributes: { Arn: REAL },
+        dependencies: [],
+      },
+    },
+  } as unknown as StackState;
+
   it('IAM on the emulator: guard is on', () => {
     mixedMode([]);
     expect(stateRoleRecordIsEmulatorSide()).toBe(true);
@@ -374,8 +389,13 @@ describe('mixed mode: a bare role flag and the state record', () => {
     expect(warnings().join('\n')).toContain('AWS_ENDPOINT_URL_IAM');
     const real = { resolveLambdaExecutionRoleArn: vi.fn(async () => REAL) };
     expect(await resolveAssumeRoleArnForLambda(true, state, real, 'Fn')).toBe(REAL);
+    // #1054: IAM excepted, the function's own record (the emulator's) still
+    // names the emulator role as a literal: only the real-AWS lookup answers,
+    // or a Ref to the role, whose record is then real AWS's.
     mixedMode(['IAM']);
-    expect(await resolveAssumeRoleArnForLambda(true, state, undefined, 'Fn')).toBe(FROM_STATE);
+    expect(await resolveAssumeRoleArnForLambda(true, state, undefined, 'Fn')).toBeUndefined();
+    expect(await resolveAssumeRoleArnForLambda(true, state, real, 'Fn')).toBe(REAL);
+    expect(await resolveAssumeRoleArnForLambda(true, byRef, undefined, 'Fn')).toBe(REAL);
   });
 
   it('IAM excepted but real AWS unread: the record is the emulator side for every bare resolver (#1054)', async () => {
@@ -423,7 +443,7 @@ describe('mixed mode: a bare role flag and the state record', () => {
     expect(resolve()).toBeUndefined();
     expect(warnings().join('\n')).toContain('--assume-role Fn=<arn>');
     mixedMode(['IAM']);
-    expect(resolve()).toBe(FROM_STATE);
+    expect(resolve()).toBeUndefined();
   });
 
   it('invoke-agentcore: skips the record, keeps the real-AWS lookup', async () => {
@@ -442,6 +462,7 @@ describe('mixed mode: a bare role flag and the state record', () => {
     const real = { resolveAgentCoreRuntimeRoleArn: vi.fn(async () => REAL) };
     expect(await resolveAgentCoreAssumeRoleArn(options, runtime, state, real)).toBe(REAL);
     mixedMode(['IAM']);
-    expect(await resolveAgentCoreAssumeRoleArn(options, runtime, state)).toBe(FROM_STATE);
+    expect(await resolveAgentCoreAssumeRoleArn(options, runtime, state)).toBeUndefined();
+    expect(await resolveAgentCoreAssumeRoleArn(options, runtime, state, real)).toBe(REAL);
   });
 });

@@ -5,6 +5,13 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 
+/**
+ * The host's own architecture for every function, so the container never runs
+ * under emulation (see tests/unit/integ-fixture-host-architecture.test.ts).
+ */
+const HOST_ARCHITECTURE =
+  process.arch === 'arm64' ? lambda.Architecture.ARM_64 : lambda.Architecture.X86_64;
+
 /** Echoes the names the container saw; the integ compares them per copy. */
 const HANDLER = `exports.handler = async () => ({
   tableName: process.env.TABLE_NAME ?? 'unset',
@@ -44,6 +51,7 @@ export class MixedStateStack extends cdk.Stack {
     const environment = { TABLE_NAME: table.tableName, SECRET_ARN: secret.secretArn };
     const handler = new lambda.Function(this, 'Handler', {
       runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: HOST_ARCHITECTURE,
       handler: 'index.handler',
       code: lambda.Code.fromInline(HANDLER),
       role,
@@ -54,6 +62,7 @@ export class MixedStateStack extends cdk.Stack {
     // it alone (Handler then excepts none of its own).
     const other = new lambda.Function(this, 'Other', {
       runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: HOST_ARCHITECTURE,
       handler: 'index.handler',
       code: lambda.Code.fromInline(HANDLER),
       environment,

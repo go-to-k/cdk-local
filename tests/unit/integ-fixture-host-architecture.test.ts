@@ -121,6 +121,7 @@ const NON_LAMBDA_CTORS = new Set<string>(['new cloudfront.Function(', 'new CfnWe
 
 /** Fixture sources required to run their Lambdas at the host architecture. */
 const HOST_ARCHITECTURE_STACKS = [
+  'tests/integration/local-invoke-aws-emulator-mixed-state/lib/mixed-state-stack.ts',
   'tests/integration/local-start-api/lib/local-start-api-stack.ts',
   'tests/integration/local-start-api-websocket/lib/stack.ts',
   'tests/integration/local-invoke/lib/local-invoke-stack.ts',

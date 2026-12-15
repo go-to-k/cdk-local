@@ -57,23 +57,51 @@ emu() {
     AWS_EC2_METADATA_DISABLED=true AWS_PAGER="" "$@"
 }
 
+# Ownership flags, each set only once this run owns the thing: cleanup removes
+# nothing else (another emulator on the port, a peer's stack or files).
 WE_CREATED_STACK=0
+WE_STARTED_EMULATOR=0
 SECRET_ARN=""
 cleanup() {
   rc=$?
   set +e
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then
+    # The secret's ARN even when the run failed before it was read.
+    if [ -z "${SECRET_ARN}" ]; then
+      SECRET_ARN="$(aws cloudformation describe-stack-resource --stack-name "${STACK}" --region "${REGION}" \
+        --logical-resource-id Secret --query 'StackResourceDetail.PhysicalResourceId' --output text 2>/dev/null)"
+      case "${SECRET_ARN}" in arn:*) ;; *) SECRET_ARN="" ;; esac
+    fi
     echo "[verify] cleanup: delete ${STACK} from real AWS"
-    aws cloudformation delete-stack --stack-name "${STACK}" --region "${REGION}"
-    aws cloudformation wait stack-delete-complete --stack-name "${STACK}" --region "${REGION}"
+    if ! aws cloudformation delete-stack --stack-name "${STACK}" --region "${REGION}" ||
+      ! aws cloudformation wait stack-delete-complete --stack-name "${STACK}" --region "${REGION}"; then
+      echo "[verify] CLEANUP FAIL: ${STACK} was not deleted; run: aws cloudformation delete-stack --stack-name ${STACK} --region ${REGION}" >&2
+      rc=1
+    fi
   fi
   if [ -n "${SECRET_ARN}" ]; then
+    # A stack-deleted secret waits out its recovery window: purge it, then
+    # prove it is gone (the shared orphan sweep has no Secrets Manager arm).
     aws secretsmanager delete-secret --secret-id "${SECRET_ARN}" \
       --force-delete-without-recovery --region "${REGION}" >/dev/null 2>&1
+    gone=0
+    for _ in $(seq 1 30); do
+      err="$(aws secretsmanager describe-secret --secret-id "${SECRET_ARN}" --region "${REGION}" 2>&1 >/dev/null)"
+      case "${err}" in *ResourceNotFoundException*) gone=1; break ;; esac
+      sleep 2
+    done
+    if [ "${gone}" -eq 1 ]; then
+      echo "[verify] cleanup: secret ${SECRET_ARN##*:secret:} is gone"
+    else
+      echo "[verify] CLEANUP FAIL: secret ${SECRET_ARN} still exists; run: aws secretsmanager delete-secret --secret-id ${SECRET_ARN} --force-delete-without-recovery --region ${REGION}" >&2
+      rc=1
+    fi
   fi
-  # The emulator keeps everything in memory: removing it discards its copy.
-  docker rm -f "${CONTAINER}" >/dev/null 2>&1
-  if [ -d "${RUN_DIR}" ]; then (cd "${EMU_HOME}" && rm -rf "./${PORT}"); fi
+  if [ "${WE_STARTED_EMULATOR}" -eq 1 ]; then
+    # The emulator keeps everything in memory: removing it discards its copy.
+    docker rm -f "${CONTAINER}" >/dev/null 2>&1
+    if [ -d "${RUN_DIR}" ]; then (cd "${EMU_HOME}" && rm -rf "./${PORT}"); fi
+  fi
   rm -rf "${WORK}"
   exit "${rc}"
 }
@@ -91,18 +119,28 @@ fi
 docker pull "${IMAGE}" >/dev/null
 
 echo "[verify] step 2: pre-flight orphan scan"
-if aws cloudformation describe-stacks --stack-name "${STACK}" --region "${REGION}" >/dev/null 2>&1; then
+# Strict: only CloudFormation's own "does not exist" means absent; any other
+# failure (credentials, throttling) is no proof and stops the run.
+if PROBE="$(aws cloudformation describe-stacks --stack-name "${STACK}" --region "${REGION}" 2>&1 >/dev/null)"; then
   echo "[verify] FAIL: ${STACK} already exists in CloudFormation; delete it first:" >&2
   echo "          aws cloudformation delete-stack --stack-name ${STACK} --region ${REGION}" >&2
   exit 1
 fi
-docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+case "${PROBE}" in
+  *"does not exist"*) ;;
+  *) echo "[verify] FAIL: could not prove ${STACK} is absent: ${PROBE}" >&2; exit 1 ;;
+esac
+if docker container inspect "${CONTAINER}" >/dev/null 2>&1 || [ -e "${RUN_DIR}" ]; then
+  echo "[verify] FAIL: ${CONTAINER} or ${RUN_DIR} already exists (another emulator on port ${PORT}?). Stop it, or set CDKL_AWS_EMULATOR_PORT." >&2
+  exit 1
+fi
 
 echo "[verify] step 3: start AWS Emulator"
 mkdir -p "${EMU_HOME}"
 docker run -d --rm --name "${CONTAINER}" --memory=2g --memory-swap=2g \
   -p "127.0.0.1:${PORT}:${PORT}" -e HOME="${HOME}" -v "${EMU_HOME}:${EMU_HOME}" \
   "${EMU_IMAGE}" -p "${PORT}" >/dev/null
+WE_STARTED_EMULATOR=1
 for _ in $(seq 1 60); do
   if [ -f "${RUN_DIR}/ca.pem" ] && curl -fsS --cacert "${RUN_DIR}/ca.pem" "${EMU}/__admin/health" >/dev/null 2>&1; then
     break
@@ -118,6 +156,8 @@ echo "[verify] step 4: cdk deploy into AWS Emulator"
 emu cdk deploy "${STACK}" "${DEPLOY_FLAGS[@]}" --region "${REGION}"
 
 echo "[verify] step 5: cdk deploy to real AWS"
+# Owned from the deploy on: step 2 proved the name absent, and a deploy that
+# fails part-way still leaves a stack (ROLLBACK_COMPLETE) only this run made.
 WE_CREATED_STACK=1
 cdk deploy "${STACK}" "${DEPLOY_FLAGS[@]}" --region "${REGION}"
 
@@ -198,6 +238,14 @@ OUT="$(invoke ${CLI} invoke "${TARGET}" --aws-emulator "${EMU}" --env-vars "${WO
   --region "${REGION}" --from-cfn-stack --assume-role)"
 expect_field "${OUT}" tableName "${EMU_TABLE}"
 expect_log "--assume-role: auto-resolved execution role from GetFunctionConfiguration: ${REAL_ROLE_ARN}"
+# The assume itself succeeded in real STS. Its session does not reach this
+# container (a workload with no "real-aws" exception gets AWS Emulator's keys
+# only), so the proof is the one signal a failure always prints: every
+# AssumeRole failure warns "STS AssumeRole(<arn>) failed" before falling back.
+if grep -qF -- "STS AssumeRole(" "${LOG}"; then
+  echo "[verify] FAIL: the role was resolved but its assume failed" >&2; cat "${LOG}" >&2; exit 1
+fi
+expect_log "AWS Emulator at ${EMU}, with its keys only"
 
 echo "[verify] step A3: emulator CloudFormation copy removed; the host's emulator copy is read (cdkd#8374)"
 emu aws cloudformation delete-stack --stack-name "${STACK}" --region "${REGION}"

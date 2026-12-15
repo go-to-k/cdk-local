@@ -508,11 +508,14 @@ export function createMixedModeStateProvider(
   // Rebuilt by every load, so a reload never answers from a removed resource.
   const swaps = new Map<string, string>();
   // The latest load's two records, for the role lookups that read real AWS.
-  let lastEmulator: LocalStateRecord | undefined;
+  // The record the latest load handed out, and the real copy it read.
+  let lastServed: LocalStateRecord | undefined;
   let lastReal: LocalStateRecord | undefined;
   const warned = new Set<string>();
   const warnedEmulator = new Set<string>();
-  const swap = (v: string): string => swaps.get(v) ?? v;
+  // Emulator names two resources share: never swapped, either could be meant.
+  const ambiguous = new Set<string>();
+  const swap = (v: string): string => (ambiguous.has(v) ? v : (swaps.get(v) ?? v));
   const excepted = (res: ResourceState): boolean =>
     resourceTypeMatchesService(res.resourceType, realServices);
   const provider: LocalStateProvider = {
@@ -529,7 +532,8 @@ export function createMixedModeStateProvider(
       const e = es.value;
       const r = rs.value;
       swaps.clear();
-      lastEmulator = e;
+      ambiguous.clear();
+      lastServed = undefined;
       lastReal = r;
       if (!r) {
         if (e && !warned.has(stackName) && Object.values(e.resources).some(excepted)) {
@@ -573,6 +577,12 @@ export function createMixedModeStateProvider(
         }
         return { resources, outputs: {}, region: r.region };
       }
+      const seen = new Set<string>();
+      for (const res of Object.values(e.resources)) {
+        if (!res.physicalId) continue;
+        if (seen.has(res.physicalId)) ambiguous.add(res.physicalId);
+        seen.add(res.physicalId);
+      }
       const resources: Record<string, ResourceState> = { ...e.resources };
       for (const [id, res] of Object.entries(r.resources)) {
         if (!excepted(res)) continue;
@@ -595,6 +605,12 @@ export function createMixedModeStateProvider(
       }
     },
   };
+  const merge = provider.load.bind(provider);
+  provider.load = async (stackName, synthRegion) => {
+    const served = await merge(stackName, synthRegion);
+    lastServed = served;
+    return served;
+  };
   if (emulator.resolveDeployedFunctionEnv) {
     const fn = emulator.resolveDeployedFunctionEnv.bind(emulator);
     provider.resolveDeployedFunctionEnv = async (id) => {
@@ -611,14 +627,14 @@ export function createMixedModeStateProvider(
   if (real.resolveLambdaExecutionRoleArn) {
     const fn = real.resolveLambdaExecutionRoleArn.bind(real);
     provider.resolveLambdaExecutionRoleArn = async (id) => {
-      const realId = realCounterpart(id, LAMBDA_FUNCTION, lastEmulator, lastReal);
+      const realId = realCounterpart(id, LAMBDA_FUNCTION, lastServed, lastReal);
       return realId === undefined ? undefined : fn(realId);
     };
   }
   if (real.resolveAgentCoreRuntimeRoleArn) {
     const fn = real.resolveAgentCoreRuntimeRoleArn.bind(real);
     provider.resolveAgentCoreRuntimeRoleArn = async (id) => {
-      const realId = realCounterpart(id, AGENTCORE_RUNTIME, lastEmulator, lastReal);
+      const realId = realCounterpart(id, AGENTCORE_RUNTIME, lastServed, lastReal);
       return realId === undefined ? undefined : fn(realId);
     };
   }
@@ -637,26 +653,25 @@ const LAMBDA_FUNCTION = 'AWS::Lambda::Function';
 const AGENTCORE_RUNTIME = 'AWS::BedrockAgentCore::Runtime';
 
 /**
- * The real-AWS physical ID of the `resourceType` resource the merged record
- * names `id`: `id` itself when the real copy has it (an excepted resource took
- * the real record), else the real record of the same logical ID and type whose
- * emulator record is `id`. `undefined` when real AWS was not read or holds no
- * such resource.
+ * The real-AWS physical ID of the `resourceType` resource the consumer read as
+ * `id`: the ONE resource of that type the record handed out (`served`) under
+ * `id` names a logical ID, and the real copy's record of that logical ID and
+ * type is the answer. `undefined` when real AWS was not read, the real copy
+ * has no such resource, or `id` is ambiguous in `served` (never a guess).
  */
 function realCounterpart(
   id: string,
   resourceType: string,
-  emulatorRecord: LocalStateRecord | undefined,
+  served: LocalStateRecord | undefined,
   realRecord: LocalStateRecord | undefined
 ): string | undefined {
-  if (!realRecord) return undefined;
-  for (const [logicalId, res] of Object.entries(realRecord.resources)) {
-    if (res.resourceType !== resourceType || !res.physicalId) continue;
-    if (res.physicalId === id) return id;
-    const emu = emulatorRecord?.resources[logicalId];
-    if (emu?.resourceType === resourceType && emu.physicalId === id) return res.physicalId;
-  }
-  return undefined;
+  if (!served || !realRecord) return undefined;
+  const logicalIds = Object.entries(served.resources)
+    .filter(([, res]) => res.resourceType === resourceType && res.physicalId === id)
+    .map(([logicalId]) => logicalId);
+  if (logicalIds.length !== 1) return undefined;
+  const real = realRecord.resources[logicalIds[0]!];
+  return real?.resourceType === resourceType && real.physicalId ? real.physicalId : undefined;
 }
 
 /**

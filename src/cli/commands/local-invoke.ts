@@ -9,6 +9,7 @@ import {
   logMixedModeForWorkload,
   roleHopsGoToAwsEmulator,
   stateRoleRecordIsEmulatorSide,
+  getActiveWorkloadAwsWiring,
   takeAwsEmulatorStateSourceHint,
 } from '../../local/workload-aws-wiring.js';
 import { tmpdir } from 'node:os';
@@ -1640,6 +1641,11 @@ export function resolveExecutionRoleArnFromState(
   const logger = getLogger();
   const roleRef = lambda.properties?.[roleProperty] ?? lambda.observedProperties?.[roleProperty];
   if (typeof roleRef === 'string') {
+    // AWS Emulator mixed mode: a literal on the function's record is the copy
+    // that record came from (the emulator's unless the function's own service
+    // is excepted), while the role is assumed in real AWS. Leave it to the
+    // provider's real-AWS lookup (go-to-k/cdk-local#1054).
+    if (getActiveWorkloadAwsWiring()?.mixed !== undefined) return undefined;
     if (isIamRoleArn(roleRef)) {
       return roleRef;
     }
