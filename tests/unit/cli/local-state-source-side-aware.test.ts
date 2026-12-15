@@ -373,28 +373,41 @@ describe('a marked host factory in mixed mode', () => {
     expect(warnLines().join('\n')).not.toContain('private-bucket');
   });
 
+  /** The emulator side's miss, quoted by the merge or printed as the detector's own. */
+  const EMU_SOURCES = /--from-cfn-stack: ListStackResources.*; --from-state: no cdkd state \(host-emu\)/;
+  const MERGE_EMU = expect.stringMatching(
+    new RegExp(`^--from-cfn-stack \\(AWS Emulator\\): stack .*S.* could not be read from AWS Emulator \\(no AWS Emulator copy.*${EMU_SOURCES.source}`)
+  );
+  const DETECTOR_EMU = expect.stringMatching(
+    new RegExp(`^--from-cfn-stack \\(AWS Emulator\\): no AWS Emulator copy of stack .*S.*${EMU_SOURCES.source}.*Falling back\\.$`)
+  );
+  /** The real CloudFormation provider's own miss, printed on each load as before. */
+  const REAL_MISS = expect.stringMatching(/^--from-cfn-stack: ListStackResources\(.*S.*\) failed.*Falling back\.$/);
+  const DROPS = { AWS_ENDPOINT_URL_DYNAMODB: 'real-aws' };
+  const ALL = {
+    AWS_ENDPOINT_URL_DYNAMODB: 'real-aws',
+    AWS_ENDPOINT_URL_SECRETS_MANAGER: 'real-aws',
+    AWS_ENDPOINT_URL_LAMBDA: 'real-aws',
+  };
+
   it.each([
-    ['real copy present, resources dropped', { AWS_ENDPOINT_URL_DYNAMODB: 'real-aws' }, true],
-    ['real copy missing too', { AWS_ENDPOINT_URL_DYNAMODB: 'real-aws' }, false],
-    [
-      'every resource excepted',
-      {
-        AWS_ENDPOINT_URL_DYNAMODB: 'real-aws',
-        AWS_ENDPOINT_URL_SECRETS_MANAGER: 'real-aws',
-        AWS_ENDPOINT_URL_LAMBDA: 'real-aws',
-      },
-      true,
-    ],
-  ])('emulator copy missing, %s: exactly one warning naming every emulator source', async (_n, params, realHas) => {
-    mixedMode({ Parameters: params });
-    cfnHas.real = realHas;
-    const p = createLocalStateProvider(CFN, 'S', undefined, marked);
-    await p!.load('S', undefined);
-    await p!.load('S', undefined);
-    const lines = warnLines().filter((l) => l.includes('no AWS Emulator copy'));
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatch(/--from-cfn-stack: ListStackResources.*; --from-state: no cdkd state \(host-emu\)/);
-  });
+    ['real copy present, resources dropped', DROPS, [true, true], [MERGE_EMU]],
+    ['real copy missing too', DROPS, [false, false], [REAL_MISS, DETECTOR_EMU, REAL_MISS]],
+    ['every resource excepted', ALL, [true, true], [DETECTOR_EMU]],
+    ['reload: real copy appears', DROPS, [false, true], [REAL_MISS, DETECTOR_EMU]],
+    ['reload: real copy disappears', DROPS, [true, false], [MERGE_EMU, REAL_MISS]],
+  ])(
+    'emulator copy missing, %s: the full warning list, the emulator miss exactly once',
+    async (_n, params, realHas, expected) => {
+      mixedMode({ Parameters: params });
+      const p = createLocalStateProvider(CFN, 'S', undefined, marked);
+      for (const has of realHas) {
+        cfnHas.real = has;
+        await p!.load('S', undefined);
+      }
+      expect(warnLines()).toEqual(expected);
+    }
+  );
 
   it('no emulator copy anywhere: ONE warning, the merge quoting every source (the detector stays quiet)', async () => {
     mixedMode();

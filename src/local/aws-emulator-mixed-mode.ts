@@ -513,7 +513,15 @@ export function createMixedModeStateProvider(
   let lastServed: LocalStateRecord | undefined;
   let lastReal: LocalStateRecord | undefined;
   const warned = new Set<string>();
+  // ONE gate per stack for the emulator-miss warning, whichever prints it
+  // (this merge, or the quiet detector's own through `deferEmulatorMiss`):
+  // a reload that flips the real copy never repeats it (#1054).
   const warnedEmulator = new Set<string>();
+  const deferEmulatorMiss = (stackName: string): void => {
+    if (warnedEmulator.has(stackName)) return;
+    warnedEmulator.add(stackName);
+    warnDeferredEmulatorMiss(emulator, stackName);
+  };
   // Emulator names two resources share: never swapped, either could be meant.
   const ambiguous = new Set<string>();
   const swap = (v: string): string => (ambiguous.has(v) ? v : (swaps.get(v) ?? v));
@@ -548,7 +556,7 @@ export function createMixedModeStateProvider(
           );
         }
         // Neither copy: the emulator side's own reason, once (#1054).
-        if (!e) warnDeferredEmulatorMiss(emulator, stackName);
+        if (!e) deferEmulatorMiss(stackName);
         // The excepted resources are the emulator's (go-to-k/cdkd#6223).
         return e ? { ...e, realSideUnread: true, realSideLogicalIds: [] } : e;
       }
@@ -564,7 +572,7 @@ export function createMixedModeStateProvider(
         }
         // Every resource excepted: nothing is lost, but the emulator side's
         // own reason still prints once (#1054).
-        if (dropped.length === 0) warnDeferredEmulatorMiss(emulator, stackName);
+        if (dropped.length === 0) deferEmulatorMiss(stackName);
         if (dropped.length > 0 && !warnedEmulator.has(stackName)) {
           warnedEmulator.add(stackName);
           const why = emulator.getLastLoadError?.();
