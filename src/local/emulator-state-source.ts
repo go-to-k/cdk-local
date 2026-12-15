@@ -90,15 +90,16 @@ export interface EmulatorStateDetectorOptions {
 }
 
 /** A quiet detector's own miss warning, for the merge to print when it reports nothing. */
-const deferredMisses = new WeakMap<LocalStateProvider, (stackName: string) => void>();
+const deferredMisses = new WeakMap<LocalStateProvider, (stackName: string) => boolean>();
 
 /**
  * Print `provider`'s miss warning for `stackName` if it is a quiet detector
- * that missed the stack and the caller reported nothing itself. A no-op for
- * any other provider.
+ * that missed the stack and the caller reported nothing itself. Returns
+ * whether a warning printed: `false` for any other provider (a host's own, a
+ * plain CloudFormation one), which reports its own misses.
  */
-export function warnDeferredEmulatorMiss(provider: LocalStateProvider, stackName: string): void {
-  deferredMisses.get(provider)?.(stackName);
+export function warnDeferredEmulatorMiss(provider: LocalStateProvider, stackName: string): boolean {
+  return deferredMisses.get(provider)?.(stackName) ?? false;
 }
 
 /** Stacks and sources announced in this process: one line each per command. */
@@ -250,7 +251,9 @@ export function createEmulatorStateDetector(
   if (opts.quietMiss) {
     deferredMisses.set(provider, (stackName) => {
       const reason = lastMiss.get(stackName);
-      if (reason !== undefined) warnMiss(stackName, reason);
+      if (reason === undefined) return false;
+      warnMiss(stackName, reason);
+      return true;
     });
   }
   return provider;

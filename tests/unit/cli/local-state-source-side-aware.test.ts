@@ -409,6 +409,16 @@ describe('a marked host factory in mixed mode', () => {
     }
   );
 
+  it('standalone --from-cfn-stack, reload from neither copy to real-with-drops: the unresolved warning still prints', async () => {
+    mixedMode({ Parameters: DROPS });
+    const p = createLocalStateProvider(CFN, 'S', undefined);
+    cfnHas.real = false;
+    await p!.load('S', undefined);
+    cfnHas.real = true;
+    await p!.load('S', undefined);
+    expect(warnLines().filter((l) => l.includes('stay unresolved'))).toHaveLength(1);
+  });
+
   it('no emulator copy anywhere: ONE warning, the merge quoting every source (the detector stays quiet)', async () => {
     mixedMode();
     cfnHas.real = true;

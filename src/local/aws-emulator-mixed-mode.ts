@@ -518,9 +518,11 @@ export function createMixedModeStateProvider(
   // a reload that flips the real copy never repeats it (#1054).
   const warnedEmulator = new Set<string>();
   const deferEmulatorMiss = (stackName: string): void => {
+    // Gated only once something printed: a provider that reports its own
+    // misses (a host's, a plain CloudFormation one) leaves the gate open for
+    // this merge's "stay unresolved" warning on a later reload.
     if (warnedEmulator.has(stackName)) return;
-    warnedEmulator.add(stackName);
-    warnDeferredEmulatorMiss(emulator, stackName);
+    if (warnDeferredEmulatorMiss(emulator, stackName)) warnedEmulator.add(stackName);
   };
   // Emulator names two resources share: never swapped, either could be meant.
   const ambiguous = new Set<string>();

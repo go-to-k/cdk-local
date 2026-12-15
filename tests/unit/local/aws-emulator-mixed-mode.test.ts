@@ -808,3 +808,27 @@ describe('withRealSideRoleLookups: no real-AWS read an ordinary run does not nee
     expect(realLoad).not.toHaveBeenCalled();
   });
 });
+
+describe('mixed mode: a host provider that reports its own emulator misses (#1054)', () => {
+  it('a reload from neither copy to real-with-drops still prints the unresolved warning', async () => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    let realRec: LocalStateRecord | undefined;
+    const p = createMixedModeStateProvider({
+      emulator: fakeProvider(undefined),
+      real: fakeProvider(undefined, { load: vi.fn(async () => realRec) }),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    await p.load('S', undefined);
+    realRec = {
+      resources: {
+        Secret: res('AWS::SecretsManager::Secret', 'r-s'),
+        Table: res('AWS::DynamoDB::Table', 'r-t'),
+      },
+      outputs: {},
+      region: 'us-east-1',
+    };
+    await p.load('S', undefined);
+    expect(warn.mock.calls.map((c: unknown[]) => String(c[0])).filter((l) => l.includes('stay unresolved'))).toHaveLength(1);
+    warn.mockRestore();
+  });
+});
