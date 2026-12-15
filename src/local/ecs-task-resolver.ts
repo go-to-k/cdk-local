@@ -47,6 +47,7 @@ import { parseEcrRegistryHost } from './ecr-uri.js';
 import { defineOwnKey } from '../utils/own-keys.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { displayIdent } from '../utils/ident-display.js';
+import { getLogger } from '../utils/logger.js';
 
 /**
  * Result of resolving a `cdkl run-task <target>` argument back to a
@@ -820,11 +821,16 @@ function extractTaskDefinitionProperties(
   // Mixed mode can make the record's roles the wrong side's (go-to-k/cdkd#6223):
   // drop its IAM roles only, so a `Fn::Join` / `Fn::Sub` role ARN over pseudo
   // parameters or other records still resolves.
-  // A role record PROVABLY kept from the emulator copy (#1054) is dropped too.
+  // With the record's provenance known (#1054), a role value resolves against
+  // the records served from the REAL copy only, whatever their type or the
+  // intrinsic reaching them (Ref, GetAtt, Sub, Join, a custom resource's
+  // attribute): the role is assumed in real AWS.
   const provenance = { realSideLogicalIds: context?.stateRealSideLogicalIds };
+  const emulatorCopy = (id: string): boolean =>
+    subContext?.resources[id] !== undefined && stateRecordIsEmulatorCopy(provenance, id);
   const dropRole = (id: string, r: { resourceType: string }): boolean =>
-    r.resourceType === 'AWS::IAM::Role' &&
-    (context?.ignoreStateForRoles === true || stateRecordIsEmulatorCopy(provenance, id));
+    emulatorCopy(id) ||
+    (r.resourceType === 'AWS::IAM::Role' && context?.ignoreStateForRoles === true);
   const roleSubContext = subContext
     ? {
         ...subContext,
@@ -833,9 +839,14 @@ function extractTaskDefinitionProperties(
         ),
       }
     : subContext;
-  const taskRole = resolveRoleArn(props['TaskRoleArn'], resources, roleSubContext);
+  const taskRole = resolveRoleArn(props['TaskRoleArn'], resources, roleSubContext, emulatorCopy);
   const taskRoleArn = taskRole.arn;
-  const executionRoleArn = resolveRoleArn(props['ExecutionRoleArn'], resources, roleSubContext).arn;
+  const executionRoleArn = resolveRoleArn(
+    props['ExecutionRoleArn'],
+    resources,
+    roleSubContext,
+    emulatorCopy
+  ).arn;
 
   const runtimePlatform = parseRuntimePlatform(props['RuntimePlatform']);
 
@@ -2020,7 +2031,9 @@ function roleArnFromStateRecord(
 function resolveRoleArn(
   value: unknown,
   resources: Record<string, TemplateResource>,
-  subContext?: SubstitutionContext
+  subContext?: SubstitutionContext,
+  /** A role record provably the AWS Emulator copy's (#1054): no ARN, never a guess. */
+  emulatorCopy: (logicalId: string) => boolean = () => false
 ): RoleArnResolution {
   if (value === undefined || value === null) return {};
   if (typeof value === 'string') return { arn: value };
@@ -2028,6 +2041,10 @@ function resolveRoleArn(
   const obj = value as Record<string, unknown>;
 
   const refLogicalId = sameStackRoleLogicalId(value, resources);
+  if (refLogicalId !== undefined && emulatorCopy(refLogicalId)) {
+    warnEmulatorCopyRole(refLogicalId);
+    return {};
+  }
   if (refLogicalId !== undefined) {
     const fromState = roleArnFromStateRecord(refLogicalId, resources[refLogicalId]!, subContext);
     if ('arn' in fromState) return { arn: fromState.arn };
@@ -2053,6 +2070,18 @@ function resolveRoleArn(
   }
 
   return {};
+}
+
+const warnedEmulatorCopyRoles = new Set<string>();
+
+function warnEmulatorCopyRole(logicalId: string): void {
+  if (warnedEmulatorCopyRoles.has(logicalId)) return;
+  warnedEmulatorCopyRoles.add(logicalId);
+  getLogger().warn(
+    `Role ${displayIdent(logicalId)}: in AWS Emulator mixed mode its deployed record is AWS Emulator's ` +
+      'copy (the real stack lacks it, or IAM is not marked "real-aws"), and the role is assumed in real AWS, so it is ' +
+      'not read. Pass the ARN explicitly: --assume-role <arn>.'
+  );
 }
 
 function pickString(value: unknown): string | undefined {

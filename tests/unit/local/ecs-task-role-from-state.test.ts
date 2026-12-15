@@ -149,7 +149,9 @@ describe('resolveEcsTaskTarget — same-stack task role against a state record',
         stateResources: roleRecord({ Arn: DEPLOYED_ARN }),
         stateRealSideLogicalIds: [],
       });
-      expect(emulatorCopy.taskRoleUnresolved?.reason).toBe('no-record');
+      // No ARN, never the logical-id guess: the bare flag then refuses.
+      expect(emulatorCopy.taskRoleArn).toBeUndefined();
+      expect(emulatorCopy.taskRoleUnresolved).toBeUndefined();
       const realCopy = resolveEcsTaskTarget('App:Task', [stack()], {
         stateResources: roleRecord({ Arn: DEPLOYED_ARN }),
         stateRealSideLogicalIds: ['TaskRole30FC0FBB'],
@@ -160,6 +162,37 @@ describe('resolveEcsTaskTarget — same-stack task role against a state record',
         stateResources: roleRecord({ Arn: DEPLOYED_ARN }),
       });
       expect(unknown.taskRoleArn).toBe(DEPLOYED_ARN);
+    } finally {
+      setActiveWorkloadAwsWiring(undefined);
+    }
+  });
+
+  it.each([
+    ['Fn::Sub over a custom resource attribute', { 'Fn::Sub': '${Custom.RoleArn}' }],
+    ['Fn::Join over a custom resource attribute', { 'Fn::Join': ['', [{ 'Fn::GetAtt': ['Custom', 'RoleArn'] }]] }],
+  ])('mixed mode: %s resolves only off a real-copy record, task and execution role (#1054)', async (_n, value) => {
+    const { setActiveWorkloadAwsWiring } = await import('../../../src/local/workload-aws-wiring.js');
+    setActiveWorkloadAwsWiring({ mode: 'forward', mixed: {}, dispose: () => undefined } as never);
+    const st = stack();
+    const task = st.template.Resources!['Task']!.Properties as Record<string, unknown>;
+    task['TaskRoleArn'] = value;
+    task['ExecutionRoleArn'] = value;
+    st.template.Resources!['Custom'] = { Type: 'Custom::RoleMaker', Properties: {} };
+    const records = (arn: string) =>
+      ({
+        Custom: { physicalId: 'c', resourceType: 'Custom::RoleMaker', properties: {}, attributes: { RoleArn: arn } },
+      }) as never;
+    try {
+      const emu = resolveEcsTaskTarget('App:Task', [st], {
+        stateResources: records('arn:aws:iam::000000000000:role/emu'),
+        stateRealSideLogicalIds: [],
+      });
+      expect([emu.taskRoleArn, emu.executionRoleArn]).toEqual([undefined, undefined]);
+      const real = resolveEcsTaskTarget('App:Task', [st], {
+        stateResources: records(DEPLOYED_ARN),
+        stateRealSideLogicalIds: ['Custom'],
+      });
+      expect([real.taskRoleArn, real.executionRoleArn]).toEqual([DEPLOYED_ARN, DEPLOYED_ARN]);
     } finally {
       setActiveWorkloadAwsWiring(undefined);
     }

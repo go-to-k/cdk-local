@@ -2609,11 +2609,10 @@ export async function buildContainerSpec(args: {
   // state-resolver already warned about are suppressed in the downstream
   // env-resolver's generic warn loop so the user sees one warn per key.
   let templateEnv = getTemplateEnv(lambda.resource);
+  // Mixed mode: this function's own exceptions pick its names (#905) and,
+  // through the bundle's provenance, its role (#1054).
   const stackBundle = stateByStack.get(lambda.stack.stackName);
-  // Mixed mode: this function's own exceptions pick its names (#905).
-  const stateBundle =
-    stackBundle?.byLambda?.get(logicalId) ??
-    (stackBundle?.withoutSharedState ? undefined : stackBundle);
+  const stateBundle = functionStateBundle(stackBundle, logicalId);
   let stateAudit: ReturnType<typeof substituteEnvVarsFromState>['audit'] | undefined;
   const plaintextKeys = new Set<string>();
   const deployedSecretKeys: string[] = [];
@@ -2736,8 +2735,10 @@ export async function buildContainerSpec(args: {
     logicalId,
     assumeRole,
     lambdaResource: lambda.resource,
-    // The execution role is assumed through real STS: the stack's names.
-    stateBundle: stackBundle?.withoutSharedState ? undefined : stackBundle,
+    // This function's own bundle, as for its env: in mixed mode its records
+    // carry the provenance of ITS exceptions, and a role is read only off a
+    // record served from the real copy (go-to-k/cdk-local#1054).
+    stateBundle,
   });
   // The region the container runs in, which is also the `--assume-role` STS
   // hop's region: `--region`, the host variables (both already in
@@ -3919,6 +3920,21 @@ async function reloadAllServers(args: {
  * the stack's state could not be loaded or the user did not pass
  * `--from-state`.
  */
+/**
+ * The state bundle one function reads, for its env AND its role: its own
+ * (AWS Emulator mixed mode, its own `--env-vars` exceptions, #905), else the
+ * stack's shared one when there is one.
+ */
+export function functionStateBundle(
+  stackBundle: StackStateBundle | undefined,
+  logicalId: string
+): StackStateBundle | undefined {
+  return (
+    stackBundle?.byLambda?.get(logicalId) ??
+    (stackBundle?.withoutSharedState ? undefined : stackBundle)
+  );
+}
+
 export interface StackStateBundle {
   state: StackState;
   /** The record's real-AWS side could not be read (`LocalStateRecord.realSideUnread`). */

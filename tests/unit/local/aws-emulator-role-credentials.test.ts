@@ -102,10 +102,10 @@ const { setAwsEmulatorServiceRouting, setAwsEndpointOverride } = await import(
 );
 const { buildDockerRunArgs } = await import('../../../src/local/ecs-task-runner.js');
 const { resolveSidecarCredentials } = await import('../../../src/cli/commands/local-run-task.js');
-const { resolveAssumeRoleArnForLambda } = await import(
+const { resolveAssumeRoleArnForLambda, resolveTemplateRoleArnFromState } = await import(
   '../../../src/cli/commands/local-invoke.js'
 );
-const { resolveStartApiAssumeRoleArn } = await import(
+const { resolveStartApiAssumeRoleArn, functionStateBundle } = await import(
   '../../../src/cli/commands/local-start-api.js'
 );
 const { resolveAssumeRoleArn: resolveAgentCoreAssumeRoleArn } = await import(
@@ -546,6 +546,71 @@ describe('mixed mode: a role read off a record follows the record provenance', (
       lambda: undefined,
       agentcore: undefined,
     });
+  });
+
+  it('role by a custom resource attribute: read only off a real-copy record (Lambda, AgentCore)', async () => {
+    const custom = (role: string) => ({
+      resources: {
+        Fn: {
+          physicalId: 'App-Fn',
+          resourceType: 'AWS::Lambda::Function',
+          properties: { Role: { 'Fn::GetAtt': ['Maker', 'Arn'] } },
+          attributes: {},
+        },
+        Agent: {
+          physicalId: 'agent-id',
+          resourceType: 'AWS::BedrockAgentCore::Runtime',
+          properties: { RoleArn: { 'Fn::GetAtt': ['Maker', 'Arn'] } },
+          attributes: {},
+        },
+        Maker: { physicalId: 'm', resourceType: 'Custom::RoleMaker', properties: {}, attributes: { Arn: role } },
+      },
+      outputs: {},
+      region: 'us-east-1',
+    });
+    // The custom resource's service is not excepted: its record is the emulator's.
+    expect(await both(['IAM'], custom(EMU), custom(REAL_ROLE))).toEqual({ lambda: undefined, agentcore: undefined });
+    // A custom resource belongs to no endpoint service, so no exception ever
+    // serves its record from the real copy: that cell cannot occur.
+  });
+
+  it('the template-role path reads a role record only off the real copy', async () => {
+    mixedMode(['IAM']);
+    const template = { Resources: { FnRole: { Type: 'AWS::IAM::Role', Properties: {} } } };
+    const ref = { 'Fn::GetAtt': ['FnRole', 'Arn'] };
+    const pseudo = async () => ({ accountId: '123456789012' });
+    const withRole = (await cdkdPair(['IAM'], rec(EMU, { byRef: true }), rec(REAL_ROLE, { byRef: true })).load(
+      'App',
+      'us-east-1'
+    ))!;
+    expect(await resolveTemplateRoleArnFromState(ref, withRole, template, pseudo)).toBe(REAL_ROLE);
+    const lacking = (await cdkdPair(
+      ['IAM'],
+      rec(EMU, { byRef: true }),
+      rec(REAL_ROLE, { byRef: true, withRole: false })
+    ).load('App', 'us-east-1'))!;
+    expect(await resolveTemplateRoleArnFromState(ref, lacking, template, pseudo)).toBeUndefined();
+  });
+
+  it("start-api: a function resolves its role from its OWN bundle's provenance", async () => {
+    // IAM excepted for every workload, LAMBDA for Fn alone: Fn's own bundle
+    // serves its record (with the real literal) from the real copy.
+    mixedMode(['IAM']);
+    const own = (await cdkdPair(['IAM', 'LAMBDA'], rec(EMU), rec(REAL_ROLE)).load('App', 'us-east-1'))!;
+    const shared = (await cdkdPair(['IAM'], rec(EMU), rec(REAL_ROLE)).load('App', 'us-east-1'))!;
+    const bundleOf = (l: typeof own) => ({
+      state: { version: 1, stackName: 'App', resources: l.resources, outputs: {}, lastModified: 0 } as never,
+      realSideLogicalIds: l.realSideLogicalIds,
+    });
+    const stackBundle = { ...bundleOf(shared), byLambda: new Map([['Fn', bundleOf(own)]]) };
+    const resolve = (logicalId: string) =>
+      resolveStartApiAssumeRoleArn({
+        logicalId,
+        assumeRole: { bareAutoResolve: true } as never,
+        lambdaResource: { Type: 'AWS::Lambda::Function', Properties: { Role: { Ref: 'R' } } },
+        stateBundle: functionStateBundle(stackBundle as never, logicalId),
+      });
+    expect(resolve('Fn')).toBe(REAL_ROLE);
   });
 
   it('start-api reads the same provenance off its bundle', async () => {
