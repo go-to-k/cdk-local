@@ -557,15 +557,16 @@ function createStackStateProvider(
   //   - execution / runtime role ARNs: real AWS, where mixed-mode role hops go;
   //   - SSM-backed template parameters: where this workload's SSM calls go.
   const mixedOf = (
-    emulator: () => LocalStateProvider,
+    /** `merged`: the merge reports a missing emulator copy itself. */
+    emulator: (merged: boolean) => LocalStateProvider,
     real: () => LocalStateProvider
   ): LocalStateProvider => {
     const realServices = awsEmulatorRealServices(behavior.workload) ?? [];
     // A workload with no exception of its own reads every name from the
     // emulator, and its role from real AWS.
-    if (realServices.length === 0) return withRealSideRoleLookups(emulator(), real);
+    if (realServices.length === 0) return withRealSideRoleLookups(emulator(false), real);
     const realSide = real();
-    const emulatorSide = emulator();
+    const emulatorSide = emulator(true);
     const merged = createMixedModeStateProvider({
       emulator: emulatorSide,
       real: realSide,
@@ -602,7 +603,7 @@ function createStackStateProvider(
     // The region is resolved when CloudFormation is read, so a host's copy
     // is still found without one.
     const label = '--from-cfn-stack (AWS Emulator)';
-    const emulatorCopy = (emulatorSide: boolean): LocalStateProvider =>
+    const emulatorCopy = (emulatorSide: boolean, quietMiss = false): LocalStateProvider =>
       createEmulatorStateDetector(
         [
           {
@@ -614,11 +615,11 @@ function createStackStateProvider(
           ...hosts.map(hostCandidate),
         ],
         label,
-        TRUSTED
+        { ...TRUSTED, quietMiss }
       );
     if (!mixed) return emulatorCopy(false);
     return mixedOf(
-      () => emulatorCopy(true),
+      (merged) => emulatorCopy(true, merged),
       () => cfnProvider(cfnStackName, resolveCfnRegion(options, synthRegion), false, false)
     );
   }
@@ -647,7 +648,7 @@ function createStackStateProvider(
           true
         ),
     });
-    const emulatorCopy = (emulatorSide: boolean): LocalStateProvider =>
+    const emulatorCopy = (emulatorSide: boolean, quietMiss = false): LocalStateProvider =>
       createEmulatorStateDetector(
         [
           hostCandidate(key),
@@ -655,11 +656,11 @@ function createStackStateProvider(
           cfnCandidate(emulatorSide),
         ],
         `${toFlagName(key)} (AWS Emulator)`,
-        TRUSTED
+        { ...TRUSTED, quietMiss }
       );
     if (!mixed) return emulatorCopy(false);
     return mixedOf(
-      () => emulatorCopy(true),
+      (merged) => emulatorCopy(true, merged),
       () => factory(options, { ...behavior, side: 'real' })
     );
   }

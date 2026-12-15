@@ -788,3 +788,23 @@ describe('mixed mode: record provenance (#1054)', () => {
     vi.restoreAllMocks();
   });
 });
+
+describe('withRealSideRoleLookups: no real-AWS read an ordinary run does not need (#1054)', () => {
+  const r = (): LocalStateRecord => ({
+    resources: { Fn: res('AWS::Lambda::Function', 'e-f') },
+    outputs: {},
+    region: 'us-east-1',
+  });
+  it('reads the real copy only for a role lookup, and never when the real side cannot answer one', async () => {
+    const realLoad = vi.fn(async () => r());
+    const create = vi.fn(() => fakeProvider(undefined, { load: realLoad }));
+    const p = withRealSideRoleLookups(fakeProvider(r()), create);
+    await p.load('S', undefined);
+    await p.resolveTemplateSsmParameters?.({} as never);
+    expect(realLoad).not.toHaveBeenCalled();
+    // A host real side with no live role lookup (cdkd's S3 provider): no read.
+    expect(await p.resolveLambdaExecutionRoleArn!('e-f')).toBeUndefined();
+    expect(await p.resolveAgentCoreRuntimeRoleArn!('e-f')).toBeUndefined();
+    expect(realLoad).not.toHaveBeenCalled();
+  });
+});

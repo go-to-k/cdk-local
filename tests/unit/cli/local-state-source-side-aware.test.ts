@@ -353,7 +353,7 @@ describe('a marked host factory in mixed mode', () => {
     expect(ids(await p!.load('S', undefined))).toEqual({ Table: 'cfn-real-t' });
     expect(warnLines()).toContainEqual(
       expect.stringMatching(
-        /^--from-cfn-stack \(AWS Emulator\): no AWS Emulator copy of stack .*S.* in any source \(--from-cfn-stack: ListStackResources.*; --from-state: no cdkd state \(host-emu\)\)/
+        /^--from-cfn-stack \(AWS Emulator\): stack .*S.* could not be read from AWS Emulator \(no AWS Emulator copy of stack .*S.* in any source \(--from-cfn-stack: ListStackResources.*; --from-state: no cdkd state \(host-emu\)\)\)/
       )
     );
   });
@@ -371,6 +371,15 @@ describe('a marked host factory in mixed mode', () => {
     const p = createLocalStateProvider(CFN, 'S', undefined, lookAlike);
     await p!.load('S', undefined);
     expect(warnLines().join('\n')).not.toContain('private-bucket');
+  });
+
+  it('no emulator copy anywhere: ONE warning, the merge quoting every source (the detector stays quiet)', async () => {
+    mixedMode();
+    cfnHas.real = true;
+    const p = createLocalStateProvider(CFN, 'S', undefined, marked);
+    await p!.load('S', undefined);
+    expect(warnLines().filter((l) => l.includes('no AWS Emulator copy'))).toHaveLength(1);
+    expect(warnLines().filter((l) => l.includes('could not be read from AWS Emulator'))).toHaveLength(1);
   });
 
   it('a host factory that throws: left out, its text withheld', async () => {

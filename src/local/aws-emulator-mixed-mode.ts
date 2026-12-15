@@ -709,15 +709,21 @@ export function withRealSideRoleLookups(
   const lookup = async (
     id: string,
     resourceType: string,
-    resolve: (p: LocalStateProvider, realId: string) => Promise<string | undefined> | undefined
+    resolverOf: (
+      p: LocalStateProvider
+    ) => ((realId: string) => Promise<string | undefined>) | undefined
   ): Promise<string | undefined> => {
     live();
     if (!last) return undefined;
     const current = last;
     try {
+      // A real side that cannot answer this lookup (a host provider with no
+      // live role lookup) is never read: no AWS call for nothing.
+      const resolve = resolverOf(realProvider());
+      if (!resolve) return undefined;
       realRecord ??= realProvider().load(current.stackName, current.synthRegion);
       const realId = realCounterpart(id, resourceType, current.record, await realRecord);
-      return realId === undefined ? undefined : await resolve(realProvider(), realId);
+      return realId === undefined ? undefined : await resolve(realId);
     } catch (err) {
       if (!warned.has(current.stackName)) {
         warned.add(current.stackName);
@@ -742,9 +748,9 @@ export function withRealSideRoleLookups(
     },
     buildCrossStackResolver: (region) => emulator.buildCrossStackResolver(region),
     resolveLambdaExecutionRoleArn: (id) =>
-      lookup(id, LAMBDA_FUNCTION, (p, realId) => p.resolveLambdaExecutionRoleArn?.(realId)),
+      lookup(id, LAMBDA_FUNCTION, (p) => p.resolveLambdaExecutionRoleArn?.bind(p)),
     resolveAgentCoreRuntimeRoleArn: (id) =>
-      lookup(id, AGENTCORE_RUNTIME, (p, realId) => p.resolveAgentCoreRuntimeRoleArn?.(realId)),
+      lookup(id, AGENTCORE_RUNTIME, (p) => p.resolveAgentCoreRuntimeRoleArn?.bind(p)),
     dispose(): void {
       if (disposed) return;
       disposed = true;

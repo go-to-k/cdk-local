@@ -80,6 +80,12 @@ function describeFailure(flag: string, err: unknown, trusted: (err: unknown) => 
 export interface EmulatorStateDetectorOptions {
   /** Errors whose message is the caller's own, safe to print verbatim. */
   isTrustedError?: (err: unknown) => boolean;
+  /**
+   * Leave the miss to the caller: the mixed-mode merge prints one warning
+   * quoting `getLastLoadError`, so the detector printing its own would say
+   * it twice.
+   */
+  quietMiss?: boolean;
 }
 
 /** Stacks and sources announced in this process: one line each per command. */
@@ -173,7 +179,7 @@ export function createEmulatorStateDetector(
           `no AWS Emulator copy of stack ${displayStackName(stackName)} in any source (` +
           results.map((r) => `${r.c.flag}: ${r.why ?? 'no record of the stack'}`).join('; ') +
           ')';
-        if (!warnedMiss.has(stackName)) {
+        if (!opts.quietMiss && !warnedMiss.has(stackName)) {
           warnedMiss.add(stackName);
           getLogger().warn(`${label}: ${missReason}. Falling back.`);
         }
