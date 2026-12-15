@@ -110,7 +110,72 @@ describe('parseCdkdCredentialModule', () => {
     ['an empty table', literal('')],
     ['a duplicate type', literal("  'AWS::A::B': ['X'],\n  'AWS::A::B': ['Y'],")],
     ['a key that is not a resource type', literal("  'Custom::Thing': ['X'],")],
+    [
+      'a renamed export',
+      `${header}export const OTHER_ATTRIBUTES: Readonly<Record<string, readonly string[]>> = {\n  'AWS::A::B': ['X'],\n};\n`,
+    ],
+    [
+      'an indirect assignment',
+      `${header}const T = { 'AWS::A::B': ['X'] };\nexport const CREDENTIAL_GETATT_ATTRIBUTES: Readonly<Record<string, readonly string[]>> = T;\n`,
+    ],
+    ['a second declaration', `${literal("  'AWS::A::B': ['X'],")}export const CREDENTIAL_GETATT_ATTRIBUTES = {};\n`],
+    ['a missing comma between entries', literal("  'AWS::A::B': ['X']\n  'AWS::C::D': ['Y'],")],
+    ['a missing comma between paths', literal("  'AWS::A::B': ['X' 'Y'],")],
+    ['a sparse array', literal("  'AWS::A::B': ['X', , 'Y'],")],
+    ['a sparse wrapped array', literal("  'AWS::A::B': [\n    'X',\n    ,\n  ],")],
+    ['an unterminated wrapped array', literal("  'AWS::A::B': [\n    'X',")],
+    ['a path with a quote or backslash', literal("  'AWS::A::B': ['X\\\\'],")],
+    ['a path that is not dotted names', literal("  'AWS::A::B': ['X; process.exit()'],")],
+    // The security review's probe: valid TS that would run on import.
+    [
+      'a version that injects code',
+      literal("  'AWS::A::B': ['X'],").replace(
+        '9.9.9',
+        "0.1.241',x:(globalThis).process.exit(7),y:'"
+      ),
+    ],
+    ['a path holding a tab', literal("  'AWS::A::B': ['X\tY'],")],
+    ['a type holding a newline', literal("  'AWS::A::B\n': ['X'],")],
+    ['a version that is not a version', literal("  'AWS::A::B': ['X'],").replace('9.9.9', "9.9.9';x='")],
   ])('refuses %s rather than copying a partial table', (_label, text) => {
     expect(() => parseCdkdCredentialModule(text)).toThrow(/source:/);
+  });
+});
+
+describe('renderModule', () => {
+  it('refuses a version that is not one rather than emitting it into source', () => {
+    expect(() =>
+      renderModule({ specVersion: "1.0.0'; evil()", table: new Map([['AWS::A::B', ['X']]]) })
+    ).toThrow(/is not a version/);
+  });
+
+  it('refuses the injection probe version', () => {
+    expect(() =>
+      renderModule({
+        specVersion: "0.1.241',x:(globalThis).process.exit(7),y:'",
+        table: new Map([['AWS::A::B', ['X']]]),
+      })
+    ).toThrow(/is not a version/);
+  });
+
+  it('renders the version and each entry as single-quoted literals', () => {
+    const out = renderModule({
+      specVersion: '1.0.0',
+      table: new Map([['AWS::A::B', ['X']]]),
+    });
+    expect(out).toContain(`'AWS::A::B': ['X'],`);
+    expect(out).toContain(`specVersion: '1.0.0',`);
+  });
+
+  it('refuses a type or path outside the grammar rather than emitting it', () => {
+    for (const [type, path] of [
+      ['AWS::A::B', "it's"],
+      ['AWS::A::B', 'X\nY'],
+      ["AWS::A::B'", 'X'],
+    ]) {
+      expect(() =>
+        renderModule({ specVersion: '1.0.0', table: new Map([[type!, [path!]]]) })
+      ).toThrow(/not a resource type/);
+    }
   });
 });

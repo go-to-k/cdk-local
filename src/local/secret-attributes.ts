@@ -72,3 +72,65 @@ export function isCustomResourceType(resourceType: unknown): boolean {
     (resourceType.startsWith('Custom::') || resourceType === 'AWS::CloudFormation::CustomResource')
   );
 }
+
+/**
+ * Every `[logicalId, attribute]` an intrinsic reads through `Fn::GetAtt`
+ * (array or dotted-string form) or a `${LogicalId.Attribute}` placeholder of
+ * `Fn::Sub`, at any depth.
+ */
+export function getAttReads(node: unknown, out: [string, string][] = []): [string, string][] {
+  if (node === null || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const item of node) getAttReads(item, out);
+    return out;
+  }
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (key === 'Fn::GetAtt') {
+      if (Array.isArray(value) && typeof value[0] === 'string' && typeof value[1] === 'string') {
+        out.push([value[0], value[1]]);
+      } else if (typeof value === 'string' && value.includes('.')) {
+        const dot = value.indexOf('.');
+        out.push([value.slice(0, dot), value.slice(dot + 1)]);
+      }
+    } else if (key === 'Fn::Sub') {
+      const template = Array.isArray(value) ? value[0] : value;
+      // A binding wins over a same-named attribute read, as substitution
+      // resolves it (`state-resolver.ts`): `${Hook.Url}` bound to a literal
+      // reads no attribute. The bound VALUES are still walked below.
+      const bindings: unknown = Array.isArray(value) ? value[1] : undefined;
+      const bound = (name: string): boolean =>
+        bindings !== null && typeof bindings === 'object' && Object.hasOwn(bindings, name);
+      if (typeof template === 'string') {
+        for (const m of template.matchAll(/\$\{([^}!][^}]*)\}/g)) {
+          const ref = m[1]!.trim();
+          const dot = ref.indexOf('.');
+          if (dot > 0 && !ref.startsWith('AWS::') && !bound(m[1]!) && !bound(ref)) {
+            out.push([ref.slice(0, dot), ref.slice(dot + 1)]);
+          }
+        }
+      }
+    }
+    getAttReads(value, out);
+  }
+  return out;
+}
+
+/**
+ * Whether `value` reads, through a literal `Fn::GetAtt` or `Fn::Sub`
+ * placeholder, an attribute {@link isSecretCapableGetAtt} judges a secret,
+ * typed by the state record `resources` holds for its logical id. The check
+ * a state-backed substitution applies before it hands a resolved value to the
+ * `docker run` argv, as cdkd's does.
+ */
+export function readsSecretCapableAttribute(
+  value: unknown,
+  resources: Readonly<Record<string, { resourceType?: unknown } | undefined>>
+): boolean {
+  for (const [logicalId, attribute] of getAttReads(value)) {
+    const type = Object.hasOwn(resources, logicalId)
+      ? resources[logicalId]?.resourceType
+      : undefined;
+    if (isSecretCapableGetAtt(type, attribute)) return true;
+  }
+  return false;
+}

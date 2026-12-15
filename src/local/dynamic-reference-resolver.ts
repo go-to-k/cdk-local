@@ -147,8 +147,10 @@ export function withoutKeys<T>(
  *     ..., go-to-k/cdk-local#1058), any attribute of a custom resource, and a
  *     nested stack's `Outputs.*` (which can pass a secret through).
  *
- * Every other fill (an ARN or endpoint `Fn::GetAtt`, a `Ref` to an ordinary
- * parameter) is configuration and stays inline.
+ * A `Fn::GetAtt` whose logical id or attribute name is computed (not a
+ * literal) is treated as a secret too: nothing here can tell which attribute
+ * it reads. Every other fill (an ARN or endpoint `Fn::GetAtt`, a `Ref` to an
+ * ordinary parameter) is configuration and stays inline.
  */
 export function deployedFillMayBeSecret(
   templateValue: unknown,
@@ -210,7 +212,9 @@ export function deployedFillMayBeSecret(
     }
     if (Object.hasOwn(obj, 'Fn::GetAtt')) {
       const target = getAttTarget(obj['Fn::GetAtt']);
-      if (target && secretAttribute(target[0], target[1])) return true;
+      // A computed target (CloudFormation takes a `Ref` as the attribute name)
+      // names no attribute this check can classify: it may be a credential.
+      if (target === undefined || secretAttribute(target[0], target[1])) return true;
     }
     if (Object.hasOwn(obj, 'Ref')) {
       const target = obj['Ref'];

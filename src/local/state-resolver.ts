@@ -110,6 +110,7 @@ import { defineOwnKey } from '../utils/own-keys.js';
 import { containsDynamicReference } from './dynamic-reference-resolver.js';
 import type { AwsEmulatorWorkload } from '../utils/aws-proxy.js';
 import { crossStackSecretCheckOf, watchResolved } from './cross-stack-secret-check.js';
+import { readsSecretCapableAttribute } from './secret-attributes.js';
 
 /**
  * Result of substituting a single env-var value against state.
@@ -1373,10 +1374,13 @@ export function resolveWithSensitivity(
   value: unknown,
   context: SubstitutionContext
 ): { result: StateSubstitutionResult; consumedSensitive: boolean } {
+  // A credential attribute read from state (an IAM SecretAccessKey, an IVS
+  // stream key, ...) is as sensitive as a SecureString (go-to-k/cdk-local#1058).
+  const readsSecret = readsSecretCapableAttribute(value, context.resources);
   if (!context.sensitiveParameters || context.sensitiveParameters.size === 0) {
-    return { result: substituteAgainstState(value, context), consumedSensitive: false };
+    return { result: substituteAgainstState(value, context), consumedSensitive: readsSecret };
   }
-  let consumedSensitive = false;
+  let consumedSensitive = readsSecret;
   const keyContext: SubstitutionContext = {
     ...context,
     onSensitiveParameterConsumed: () => {
@@ -1396,13 +1400,17 @@ export async function resolveWithSensitivityAsync(
   value: unknown,
   context: SubstitutionContext
 ): Promise<{ result: StateSubstitutionResult; consumedSensitive: boolean }> {
+  const readsSecret = readsSecretCapableAttribute(value, context.resources);
   if (
     (!context.sensitiveParameters || context.sensitiveParameters.size === 0) &&
     !context.resolveDynamicReferences
   ) {
-    return { result: await substituteAgainstStateAsync(value, context), consumedSensitive: false };
+    return {
+      result: await substituteAgainstStateAsync(value, context),
+      consumedSensitive: readsSecret,
+    };
   }
-  let consumedSensitive = false;
+  let consumedSensitive = readsSecret;
   const keyContext: SubstitutionContext = {
     ...context,
     onSensitiveParameterConsumed: () => {

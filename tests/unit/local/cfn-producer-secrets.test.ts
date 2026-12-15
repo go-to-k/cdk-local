@@ -286,6 +286,28 @@ describe('--from-cfn-stack producer-secret check (go-to-k/cdkd#6339)', () => {
     provider.dispose();
   });
 
+  // go-to-k/cdk-local#1058: an IAM SecretAccessKey is judged by the shared
+  // table (typed), not by its name, so the 8 / 16-character name floors no
+  // longer apply to it.
+  it('judges a short SecretAccessKey secret, exact and inside a longer value', async () => {
+    stacks[PRODUCER]!.outputs.push({ OutputKey: 'Sak', OutputValue: 'abcd', ExportName: 'P-Sak' });
+    (stacks[PRODUCER]!.template as { Outputs: Record<string, unknown> }).Outputs['Sak'] = {
+      Value: { 'Fn::GetAtt': ['Key', 'SecretAccessKey'] },
+    };
+    stacks[REEXPORTER]!.outputs.push({ OutputKey: 'S', OutputValue: 'k=abcd', ExportName: 'R-Sak' });
+    (stacks[REEXPORTER]!.template as { Outputs: Record<string, unknown> }).Outputs['S'] = {
+      Value: { 'Fn::Join': ['', ['k=', { 'Fn::ImportValue': 'P-Sak' }]] },
+    };
+    exportsList.push(
+      { Name: 'P-Sak', Value: 'abcd', ExportingStackId: PRODUCER },
+      { Name: 'R-Sak', Value: 'k=abcd', ExportingStackId: REEXPORTER }
+    );
+    const { provider, r } = await resolver();
+    expect((await r.resolveImportJudged!('P-Sak')).verdict).toBe('secret');
+    expect((await r.resolveImportJudged!('R-Sak')).verdict).toBe('secret');
+    provider.dispose();
+  });
+
   it('applies the 4-character floor to a typed value read inside a longer one', async () => {
     stacks[PRODUCER]!.outputs.push({ OutputKey: 'Tiny', OutputValue: 'abc', ExportName: 'P-Tiny' });
     (stacks[PRODUCER]!.template as { Outputs: Record<string, unknown> }).Outputs['Tiny'] = {

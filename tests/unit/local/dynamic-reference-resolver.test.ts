@@ -631,6 +631,14 @@ describe('deployedFillMayBeSecret', () => {
     expect(deployedFillMayBeSecret({ 'Fn::Sub': `k=\${Res.${path}}` }, template)).toBe(true);
   });
 
+  it.each([
+    ['a Ref as the attribute name', { 'Fn::GetAtt': ['Res', { Ref: 'AttrName' }] }],
+    ['a Ref as the logical id', { 'Fn::GetAtt': [{ Ref: 'Target' }, 'Arn'] }],
+    ['a non-literal string form', { 'Fn::GetAtt': { 'Fn::Sub': 'Res.Arn' } }],
+  ])('flags a computed GetAtt target (%s): nothing can classify it', (_label, value) => {
+    expect(deployedFillMayBeSecret(value, { Resources: { Res: { Type: 'AWS::S3::Bucket' } } })).toBe(true);
+  });
+
   it('flags an IVS stream key and leaves its ARN inline', () => {
     const template = { Resources: { Key: { Type: 'AWS::IVS::StreamKey' } } };
     expect(deployedFillMayBeSecret({ 'Fn::GetAtt': ['Key', 'Value'] }, template)).toBe(true);
