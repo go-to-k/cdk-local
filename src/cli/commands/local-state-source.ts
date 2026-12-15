@@ -132,6 +132,9 @@ export type LocalStateProviderFactory = (
  */
 export type ExtraStateProviders = Record<string, LocalStateProviderFactory>;
 
+/** The dispatcher's own configuration errors print verbatim in a detector's warning. */
+const TRUSTED = { isTrustedError: (err: unknown): boolean => err instanceof LocalStateSourceError };
+
 const SIDE_AWARE = Symbol.for('cdk-local.sideAwareStateProvider');
 
 /**
@@ -516,6 +519,9 @@ function createStackStateProvider(
   const nestedPath = nested?.path;
   const wiring = getActiveWorkloadAwsWiring();
   const mixed = wiring?.mixed;
+  // AWS Emulator in use: mixed mode, or --aws-emulator alone. A command
+  // activates forward wiring without the flag too, which reads real AWS only.
+  const emulatorActive = mixed !== undefined || wiring?.mode === 'emulator';
   // A CloudFormation copy of the stack: real AWS, or (`emulatorSide`) the one
   // deployed into AWS Emulator in mixed mode. Under --aws-emulator alone the
   // first already reads the emulator, as every client then does. `quietMiss`
@@ -584,7 +590,7 @@ function createStackStateProvider(
     // An explicit name names CloudFormation stacks, the one `AWS::StackName`
     // resolves to: a host's copy (under the synthesized name) is not asked for.
     const hosts = typeof cfnStackOpt === 'string' ? [] : sideAware;
-    if (hosts.length === 0 || !wiring) {
+    if (hosts.length === 0 || !emulatorActive) {
       // No candidate besides CloudFormation, or no AWS Emulator: as before.
       const region = resolveCfnRegion(options, synthRegion);
       if (!mixed) return cfnProvider(cfnStackName, region, false, false);
@@ -607,7 +613,8 @@ function createStackStateProvider(
           },
           ...hosts.map(hostCandidate),
         ],
-        label
+        label,
+        TRUSTED
       );
     if (!mixed) return emulatorCopy(false);
     return mixedOf(
@@ -620,7 +627,7 @@ function createStackStateProvider(
     const key = activeExtras[0]!;
     const factory = extraStateProviders![key]!;
     // An unmarked factory, or no AWS Emulator: called once, as before.
-    if (!isSideAwareStateProvider(factory) || !wiring || (!mixed && wiring.mode !== 'emulator')) {
+    if (!isSideAwareStateProvider(factory) || !emulatorActive) {
       return factory(options, behavior);
     }
     // A bare --from-cfn-stack's name, and its region with the --profile's
@@ -647,7 +654,8 @@ function createStackStateProvider(
           ...sideAware.filter((k) => k !== key).map(hostCandidate),
           cfnCandidate(emulatorSide),
         ],
-        `${toFlagName(key)} (AWS Emulator)`
+        `${toFlagName(key)} (AWS Emulator)`,
+        TRUSTED
       );
     if (!mixed) return emulatorCopy(false);
     return mixedOf(

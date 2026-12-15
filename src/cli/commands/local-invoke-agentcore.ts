@@ -1843,7 +1843,7 @@ export async function resolveAssumeRoleArn(
     // Mixed mode: the record's roles are the emulator's, and the role is
     // assumed in real AWS (go-to-k/cdk-local#951), so the record is not read;
     // the real-AWS lookup below still runs.
-    const recordIsEmulatorSide = stateRoleRecordIsEmulatorSide();
+    const recordIsEmulatorSide = stateRoleRecordIsEmulatorSide(loaded.realSideUnread);
     const fromState = recordIsEmulatorSide
       ? undefined
       : resolveExecutionRoleArnFromState(loaded, resolved.logicalId, 'RoleArn');

@@ -9,8 +9,9 @@ import type { ResolvedDistribution, ResolvedOrigin } from '../../../src/local/cl
 // reload (the pure resolver re-emits the origin as `s3-unresolved`). The state
 // provider is mocked so no real AWS is touched.
 
-const { createProviderMock, readerMock, bucketResolverMock } = vi.hoisted(() => ({
+const { createProviderMock, readerMock, bucketResolverMock, profileRegionMock } = vi.hoisted(() => ({
   createProviderMock: vi.fn(),
+  profileRegionMock: vi.fn(async () => undefined as string | undefined),
   // Stub the reader so the binding test can assert the options threaded into it
   // (cache flag, region, credentials) without building a real S3 client.
   readerMock: vi.fn(() => {
@@ -25,6 +26,7 @@ const { createProviderMock, readerMock, bucketResolverMock } = vi.hoisted(() => 
 
 // Only the provider dispatcher is stubbed; the state-source predicates run for
 // real, so "is a state source active?" is decided by the options bag itself.
+vi.mock('../../../src/utils/profile-region.js', () => ({ resolveProfileRegion: profileRegionMock }));
 vi.mock('../../../src/cli/commands/local-state-source.js', async (importActual) => ({
   ...(await importActual<typeof import('../../../src/cli/commands/local-state-source.js')>()),
   createLocalStateProvider: createProviderMock,
@@ -81,6 +83,21 @@ describe('resolveDeployedS3Origins', () => {
     });
     expect(readers.has('o1')).toBe(true);
     expect(buckets.get('o1')).toBe('my-site-bucket');
+  });
+
+  it("an env-agnostic stack reads CloudFormation in the --profile's region, as every command does (#1054)", async () => {
+    profileRegionMock.mockResolvedValueOnce('eu-west-1');
+    createProviderMock.mockReturnValue({ dispose: vi.fn(), load: vi.fn().mockResolvedValue(undefined) });
+    const dist = distribution({ kind: 's3-unresolved', originId: 'o1', bucketLogicalId: 'Bucket123' });
+    await resolveDeployedS3Origins(
+      dist,
+      [{ stackName: 'Stack' } as StackInfo],
+      { fromCfnStack: true, profile: 'p' } as never,
+      undefined,
+      logger
+    );
+    expect(profileRegionMock).toHaveBeenCalledWith('p');
+    expect(createProviderMock.mock.calls.at(-1)![2]).toBe('eu-west-1');
   });
 
   it('is a no-op without --from-cfn-stack (stays s3-unresolved)', async () => {

@@ -378,6 +378,39 @@ describe('mixed mode: a bare role flag and the state record', () => {
     expect(await resolveAssumeRoleArnForLambda(true, state, undefined, 'Fn')).toBe(FROM_STATE);
   });
 
+  it('IAM excepted but real AWS unread: the record is the emulator side for every bare resolver (#1054)', async () => {
+    mixedMode(['IAM']);
+    const unread = { ...state, realSideUnread: true } as StackState & { realSideUnread: boolean };
+    expect(stateRoleRecordIsEmulatorSide(true)).toBe(true);
+    // invoke
+    expect(await resolveAssumeRoleArnForLambda(true, unread, undefined, 'Fn')).toBeUndefined();
+    // start-api
+    expect(
+      resolveStartApiAssumeRoleArn({
+        logicalId: 'Fn',
+        assumeRole: { bareAutoResolve: true } as never,
+        lambdaResource: { Type: 'AWS::Lambda::Function', Properties: { Role: { Ref: 'R' } } },
+        stateBundle: { state, realSideUnread: true },
+      })
+    ).toBeUndefined();
+    // invoke-agentcore
+    const runtime = {
+      stack: { stackName: 'App' },
+      logicalId: 'Agent',
+      resource: { Type: 'AWS::BedrockAgentCore::Runtime', Properties: {} },
+      containerUri: 'repo:tag',
+      environmentVariables: {},
+      protocol: 'HTTP',
+    } as unknown as ResolvedAgentCoreRuntime;
+    expect(
+      await resolveAgentCoreAssumeRoleArn({ assumeRole: true } as never, runtime, {
+        ...state,
+        realSideUnread: true,
+      } as never)
+    ).toBeUndefined();
+    expect(warnings().join('\n')).not.toContain(FROM_STATE);
+  });
+
   it('start-api: reads the record only when IAM is excepted', () => {
     const resolve = () =>
       resolveStartApiAssumeRoleArn({

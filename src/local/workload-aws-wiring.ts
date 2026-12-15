@@ -1642,10 +1642,12 @@ function emulatorIssuedCredentialsIn(
  * in AWS Emulator mixed mode the role is assumed in real AWS, while the
  * record's IAM resources are the emulator's unless `Parameters` marks IAM as a
  * `"real-aws"` exception. The record would then name an emulator role
- * (account 000000000000) to real STS.
+ * (account 000000000000) to real STS. Pass the record's `realSideUnread`.
  */
-export function stateRoleRecordIsEmulatorSide(): boolean {
-  return active?.mixed !== undefined && isAwsServiceRoutedToEmulator('IAM');
+export function stateRoleRecordIsEmulatorSide(realSideUnread = false): boolean {
+  // Real AWS unread (`LocalStateRecord.realSideUnread`): even an IAM marked
+  // "real-aws" kept its emulator record.
+  return active?.mixed !== undefined && (realSideUnread || isAwsServiceRoutedToEmulator('IAM'));
 }
 
 /** Test hook. */

@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 import {
   REAL_AWS_SENTINEL,
   createMixedModeStateProvider,
+  withRealSideRoleLookups,
   describeRealAwsExceptions,
   findLegacyAwsEmulatorSentinels,
   findRealAwsExceptions,
@@ -616,5 +617,91 @@ describe('CfnLocalStateProvider endpointOverride (the emulator side of mixed mod
     expect(creds.accessKeyId).toBe('EMUKEY');
     expect(client.config['profile']).toBeUndefined();
     p.dispose();
+  });
+});
+
+/**
+ * #1054: the role to assume is always looked up in real AWS, by the logical ID
+ * AND type of the resource the merged record names, against the LATEST load.
+ * No real counterpart (real AWS unread, resource removed) resolves no role:
+ * the emulator's name never reaches real AWS.
+ */
+describe('mixed mode: the real-AWS role lookups', () => {
+  const rec = (resources: Record<string, [string, string]>): LocalStateRecord => ({
+    resources: Object.fromEntries(
+      Object.entries(resources).map(([id, [type, phys]]) => [id, res(type, phys)])
+    ),
+    outputs: {},
+    region: 'us-east-1',
+  });
+  const FN = 'AWS::Lambda::Function';
+  const TABLE = 'AWS::DynamoDB::Table';
+
+  it('matches the type: a table sharing the function emulator name is not its counterpart', async () => {
+    const roleOf = vi.fn(async (id: string) => `arn:${id}`);
+    const p = createMixedModeStateProvider({
+      emulator: fakeProvider(rec({ Table: [TABLE, 'same'], Fn: [FN, 'same'] })),
+      real: fakeProvider(rec({ Table: [TABLE, 'real-t'], Fn: [FN, 'real-fn'] }), {
+        resolveLambdaExecutionRoleArn: roleOf,
+      }),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    await p.load('S', undefined);
+    expect(await p.resolveLambdaExecutionRoleArn!('same')).toBe('arn:real-fn');
+  });
+
+  it('a reload that drops the real function, or an unread real side, resolves no role', async () => {
+    let realRec: LocalStateRecord | undefined = rec({ Fn: [FN, 'real-fn'] });
+    const roleOf = vi.fn(async (id: string) => `arn:${id}`);
+    const p = createMixedModeStateProvider({
+      emulator: fakeProvider(rec({ Fn: [FN, 'emu-fn'] })),
+      real: fakeProvider(undefined, { load: vi.fn(async () => realRec), resolveLambdaExecutionRoleArn: roleOf }),
+      realServices: ['SECRETS_MANAGER'],
+    });
+    await p.load('S', undefined);
+    expect(await p.resolveLambdaExecutionRoleArn!('emu-fn')).toBe('arn:real-fn');
+    realRec = rec({});
+    await p.load('S', undefined);
+    expect(await p.resolveLambdaExecutionRoleArn!('emu-fn')).toBeUndefined();
+    realRec = undefined;
+    vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    await p.load('S', undefined);
+    expect(await p.resolveLambdaExecutionRoleArn!('emu-fn')).toBeUndefined();
+    expect(roleOf).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+  });
+
+  it('withRealSideRoleLookups: one real read per emulator load, typed, terminal, and a failure is no role', async () => {
+    const realLoad = vi.fn(async () => rec({ Table: [TABLE, 'real-t'], Fn: [FN, 'real-fn'] }));
+    const roleOf = vi.fn(async (id: string) => `arn:${id}`);
+    const createReal = vi.fn(() =>
+      fakeProvider(undefined, { load: realLoad, resolveLambdaExecutionRoleArn: roleOf })
+    );
+    const p = withRealSideRoleLookups(
+      fakeProvider(rec({ Table: [TABLE, 'same'], Fn: [FN, 'same'] })),
+      createReal
+    );
+    await p.load('S', undefined);
+    expect(createReal).not.toHaveBeenCalled();
+    expect(await p.resolveLambdaExecutionRoleArn!('same')).toBe('arn:real-fn');
+    expect(await p.resolveLambdaExecutionRoleArn!('same')).toBe('arn:real-fn');
+    expect(realLoad).toHaveBeenCalledTimes(1);
+    await p.load('S', undefined);
+    await p.resolveLambdaExecutionRoleArn!('same');
+    expect(realLoad).toHaveBeenCalledTimes(2);
+    expect(await p.resolveLambdaExecutionRoleArn!('unknown')).toBeUndefined();
+
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    const failing = withRealSideRoleLookups(fakeProvider(rec({ Fn: [FN, 'emu-fn'] })), () =>
+      fakeProvider(undefined, { load: vi.fn(async () => Promise.reject(new Error('private text'))) })
+    );
+    await failing.load('S', undefined);
+    expect(await failing.resolveLambdaExecutionRoleArn!('emu-fn')).toBeUndefined();
+    expect(warn.mock.calls.map((c: unknown[]) => String(c[0])).join('\n')).not.toContain('private text');
+    warn.mockRestore();
+
+    p.dispose();
+    await expect(p.resolveLambdaExecutionRoleArn!('same')).rejects.toThrow(/after dispose/);
+    expect(createReal).toHaveBeenCalledTimes(1);
   });
 });

@@ -2360,7 +2360,7 @@ export function resolveStartApiAssumeRoleArn(args: {
   }
   // Mixed mode: the record's roles are the emulator's, and the role is
   // assumed in real AWS (go-to-k/cdk-local#951).
-  if (stateBundle && stateRoleRecordIsEmulatorSide()) {
+  if (stateBundle && stateRoleRecordIsEmulatorSide(stateBundle.realSideUnread)) {
     getLogger().warn(mixedModeEmulatorRoleWarning(`--assume-role ${logicalId}=<arn>`));
     return undefined;
   }
@@ -3918,6 +3918,8 @@ async function reloadAllServers(args: {
  */
 export interface StackStateBundle {
   state: StackState;
+  /** The record's real-AWS side could not be read (`LocalStateRecord.realSideUnread`). */
+  realSideUnread?: boolean;
   /**
    * The region the state was loaded from — the owning stack's region, used
    * first when resolving a `{{resolve:...}}` env value (issue #784).
@@ -4204,7 +4206,11 @@ async function loadStackStateBundle(
       outputs: loaded.outputs,
       lastModified: 0,
     };
-    const bundle: StackStateBundle = { state: syntheticState, region: loaded.region };
+    const bundle: StackStateBundle = {
+      state: syntheticState,
+      region: loaded.region,
+      ...(loaded.realSideUnread === true && { realSideUnread: true }),
+    };
     if (args.intrinsicEnv) {
       const pseudo =
         args.pseudoParameters ??

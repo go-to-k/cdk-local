@@ -14,6 +14,8 @@ import { getLogger } from '../../../src/utils/logger.js';
 
 const LABEL = '--from-state (AWS Emulator)';
 
+class TrustedError extends Error {}
+
 function record(id: string): LocalStateRecord {
   return {
     resources: { T: { physicalId: id, resourceType: 'AWS::DynamoDB::Table', properties: {} } },
@@ -114,14 +116,13 @@ describe('createEmulatorStateDetector', () => {
         {
           flag: '--from-cfn-stack',
           create: () => {
-            const err = new Error('--from-cfn-stack requires a region\nto query CloudFormation.');
-            err.name = 'LocalStateSourceError';
-            throw err;
+            throw new TrustedError('--from-cfn-stack requires a region\nto query CloudFormation.');
           },
         },
         candidate('--from-other', throwing),
       ],
-      LABEL
+      LABEL,
+      { isTrustedError: (err) => err instanceof TrustedError }
     );
     expect(await d.load('S', undefined)).toBeUndefined();
     await d.load('S', undefined);
@@ -131,6 +132,39 @@ describe('createEmulatorStateDetector', () => {
     );
     expect(reason).not.toContain('private detail');
     expect(warn.mock.calls.map((c: unknown[]) => String(c[0]))).toEqual([`${LABEL}: ${reason}. Falling back.`]);
+  });
+
+  it('only an error of the trusted class prints verbatim: a look-alike name is withheld', async () => {
+    const lookAlike = new Error('s3://private-bucket/look-alike');
+    lookAlike.name = 'LocalStateSourceError';
+    const d = createEmulatorStateDetector(
+      [
+        {
+          flag: '--from-state',
+          create: () => {
+            throw lookAlike;
+          },
+        },
+      ],
+      LABEL,
+      { isTrustedError: (err) => err instanceof TrustedError }
+    );
+    await d.load('S', undefined);
+    expect(d.getLastLoadError!()).not.toContain('private-bucket');
+  });
+
+  it('a candidate that failed to build is built again on the next read', async () => {
+    let fail = true;
+    const host = fake('host', () => true);
+    const create = vi.fn(() => {
+      if (fail) throw new Error('transient');
+      return host;
+    });
+    const d = createEmulatorStateDetector([{ flag: '--from-state', create }], LABEL);
+    expect(await d.load('S', undefined)).toBeUndefined();
+    fail = false;
+    expect((await d.load('S', undefined))!.resources['T']!.physicalId).toBe('host');
+    expect(create).toHaveBeenCalledTimes(2);
   });
 
   it('a factory exception other than the dispatcher configuration error is withheld', async () => {

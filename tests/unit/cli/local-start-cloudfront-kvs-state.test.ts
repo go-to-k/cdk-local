@@ -6,7 +6,8 @@ import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
 // source is active, including a host's extra provider (e.g. a host's
 // `--from-state`), not only `--from-cfn-stack`. The KVS binding layer and the
 // provider dispatcher are stubbed; the state-source predicates run for real.
-const { resolveKvsMock, createProviderMock } = vi.hoisted(() => ({
+const { resolveKvsMock, createProviderMock, profileRegionMock } = vi.hoisted(() => ({
+  profileRegionMock: vi.fn(async () => undefined as string | undefined),
   resolveKvsMock: vi.fn(async () => ({ warnings: [] as string[] })),
   createProviderMock: vi.fn(),
 }));
@@ -15,6 +16,7 @@ vi.mock('../../../src/local/cloudfront-kvs-binding.js', async (importActual) => 
   ...(await importActual<typeof import('../../../src/local/cloudfront-kvs-binding.js')>()),
   resolveKvsModulesForDistribution: resolveKvsMock,
 }));
+vi.mock('../../../src/utils/profile-region.js', () => ({ resolveProfileRegion: profileRegionMock }));
 vi.mock('../../../src/cli/commands/local-state-source.js', async (importActual) => ({
   ...(await importActual<typeof import('../../../src/cli/commands/local-state-source.js')>()),
   createLocalStateProvider: createProviderMock,
@@ -68,6 +70,21 @@ describe('attachKvsModules — state-source gate', () => {
     expect(load).toHaveBeenCalledWith('Stack', 'us-west-2');
     expect(dispose).toHaveBeenCalledOnce();
     expect(ref).toMatchObject({ arn: 'arn:aws:cloudfront::123456789012:key-value-store/abc' });
+  });
+
+  it("an env-agnostic stack reads CloudFormation in the --profile's region (#1054)", async () => {
+    profileRegionMock.mockResolvedValueOnce('eu-west-1');
+    createProviderMock.mockReturnValue({ load: vi.fn().mockResolvedValue(undefined), dispose: vi.fn() });
+    await attachKvsModules(
+      dist,
+      [{ stackName: 'Stack', template: {} } as unknown as StackInfo],
+      { fromCfnStack: true, profile: 'p' } as never,
+      undefined,
+      logger,
+      undefined
+    );
+    await deployedKvsResolver()!('Store');
+    expect(createProviderMock.mock.calls.at(-1)![2]).toBe('eu-west-1');
   });
 
   it('wires no deployed-KVS reader when no state source is active', async () => {

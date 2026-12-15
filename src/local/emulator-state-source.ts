@@ -42,9 +42,10 @@ export interface EmulatorStateCandidate {
   /** How a user removes this copy from AWS Emulator, for the refusal. */
   destroyHint?: string | undefined;
   /**
-   * Builds the provider, at most once, on the first read. A throw (no region
-   * for CloudFormation, say) leaves the candidate out; the reason joins the
-   * warning a read that found nothing prints.
+   * Builds the provider on the first read, once it succeeds. A throw (no
+   * region for CloudFormation, say) leaves the candidate out of that read; the
+   * reason joins the warning a read that found nothing prints, and the next
+   * read tries again.
    */
   create: () => LocalStateProvider | Promise<LocalStateProvider>;
 }
@@ -58,23 +59,27 @@ export class AmbiguousEmulatorStateError extends Error {
 }
 
 interface Candidate extends EmulatorStateCandidate {
-  built?: Promise<LocalStateProvider | undefined>;
+  built?: Promise<LocalStateProvider | undefined> | undefined;
   provider?: LocalStateProvider;
   /** Why the provider could not be built. */
-  skipped?: string;
+  skipped?: string | undefined;
 }
 
 /**
- * A failure's text for a line a third party may read: the dispatcher's own
- * configuration errors verbatim, anything else through the AWS-failure policy
- * (a modeled service message kept, any other text withheld at warn and logged
- * at debug).
+ * A failure's text for a line a third party may read: an error `trusted`
+ * accepts (the dispatcher's own configuration error, by class) verbatim,
+ * anything else through the AWS-failure policy (a modeled service message
+ * kept, any other text withheld at warn and logged at debug).
  */
-function describeFailure(flag: string, err: unknown): string {
-  if (err instanceof Error && err.name === 'LocalStateSourceError') {
-    return flattenToOneLine(err.message);
-  }
+function describeFailure(flag: string, err: unknown, trusted: (err: unknown) => boolean): string {
+  if (err instanceof Error && trusted(err)) return flattenToOneLine(err.message);
   return describeAwsFailureForWarn(err, `${flag} state source`);
+}
+
+/** Options of {@link createEmulatorStateDetector}. */
+export interface EmulatorStateDetectorOptions {
+  /** Errors whose message is the caller's own, safe to print verbatim. */
+  isTrustedError?: (err: unknown) => boolean;
 }
 
 /** Stacks and sources announced in this process: one line each per command. */
@@ -88,8 +93,10 @@ export function resetEmulatorStateAnnouncements(): void {
 /** See the module comment. `label` starts its warnings. */
 export function createEmulatorStateDetector(
   candidates: readonly EmulatorStateCandidate[],
-  label: string
+  label: string,
+  opts: EmulatorStateDetectorOptions = {}
 ): LocalStateProvider {
+  const trusted = opts.isTrustedError ?? ((): boolean => false);
   const all: Candidate[] = candidates.map((c) => ({ ...c }));
   if (all.length === 0) throw new Error('createEmulatorStateDetector needs at least one candidate');
   let disposed = false;
@@ -97,17 +104,21 @@ export function createEmulatorStateDetector(
     if (disposed) throw new Error('AWS Emulator state detector used after dispose()');
   };
   const instance = (c: Candidate): Promise<LocalStateProvider | undefined> => {
-    c.built ??= (async () => {
+    // Run after the assignment, so a failure can clear it for the next read.
+    c.built ??= Promise.resolve().then(async () => {
       try {
         const built = await c.create();
         // Disposed while it was being built: nothing will dispose it later.
         if (disposed) built.dispose();
         else c.provider = built;
+        c.skipped = undefined;
       } catch (err) {
-        c.skipped = describeFailure(c.flag, err);
+        c.skipped = describeFailure(c.flag, err, trusted);
+        // Built again on the next read: a reload may find it buildable.
+        c.built = undefined;
       }
       return c.provider;
-    })();
+    });
     return c.built;
   };
   let current: Candidate | undefined;
@@ -136,7 +147,7 @@ export function createEmulatorStateDetector(
             const record = await p.load(stackName, synthRegion);
             return { c, record, why: record ? undefined : p.getLastLoadError?.() };
           } catch (err) {
-            return { c, record: undefined, why: describeFailure(c.flag, err) };
+            return { c, record: undefined, why: describeFailure(c.flag, err, trusted) };
           }
         })
       );

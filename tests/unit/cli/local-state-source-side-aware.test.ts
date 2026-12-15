@@ -97,6 +97,7 @@ function record(prefix: string): LocalStateRecord {
       Table: { physicalId: `${prefix}-t`, resourceType: 'AWS::DynamoDB::Table', properties: {} },
       Secret: { physicalId: `${prefix}-s`, resourceType: 'AWS::SecretsManager::Secret', properties: {} },
       Fn: { physicalId: `${prefix}-fn`, resourceType: 'AWS::Lambda::Function', properties: {} },
+      Rt: { physicalId: `${prefix}-rt`, resourceType: 'AWS::BedrockAgentCore::Runtime', properties: {} },
     },
     outputs: {},
     region: 'us-east-1',
@@ -169,7 +170,7 @@ function emulatorOnly(): void {
 const ids = (r: LocalStateRecord | undefined): Record<string, string | undefined> =>
   Object.fromEntries(
     Object.entries(r?.resources ?? {})
-      .filter(([k]) => k !== 'Fn')
+      .filter(([k]) => k !== 'Fn' && k !== 'Rt')
       .map(([k, v]) => [k, v.physicalId])
   );
 const infoLines = (): string[] => info.mock.calls.map((c: unknown[]) => String(c[0]));
@@ -231,6 +232,24 @@ describe('a marked host factory outside AWS Emulator', () => {
     expect(sides).toEqual([]);
     expect(warnLines()).toEqual([expect.stringMatching(/^--from-cfn-stack: ListStackResources\(.*S.*\) failed.*Falling back\.$/)]);
     expect(clients[0]!.endpoint).toBeUndefined();
+  });
+});
+
+describe('a marked host factory with forward wiring but no AWS Emulator', () => {
+  it('bare --from-cfn-stack reads real CloudFormation only; the host is never asked', async () => {
+    setActiveWorkloadAwsWiring({ ...wiring('mixed'), mixed: undefined, mode: 'forward' } as never);
+    cfnHas.real = true;
+    hostHas.emu = true;
+    const p = createLocalStateProvider(CFN, 'S', undefined, marked);
+    expect(p).toBeInstanceOf(CfnLocalStateProvider);
+    expect(ids(await p!.load('S', undefined))).toEqual({ Table: 'cfn-real-t', Secret: 'cfn-real-s' });
+    expect(sides).toEqual([]);
+  });
+
+  it('--from-state: the factory is called once with no side', () => {
+    setActiveWorkloadAwsWiring({ ...wiring('mixed'), mixed: undefined, mode: 'forward' } as never);
+    createLocalStateProvider(STATE, 'S', undefined, marked);
+    expect(sides).toEqual(['none']);
   });
 });
 
@@ -339,6 +358,21 @@ describe('a marked host factory in mixed mode', () => {
     );
   });
 
+  it('a host error only NAMED like the dispatcher configuration error is still withheld', async () => {
+    mixedMode();
+    cfnHas.real = true;
+    const lookAlike = {
+      fromState: withSideAwareStateProvider(() => {
+        const err = new Error('s3://private-bucket/look-alike');
+        err.name = 'LocalStateSourceError';
+        throw err;
+      }),
+    };
+    const p = createLocalStateProvider(CFN, 'S', undefined, lookAlike);
+    await p!.load('S', undefined);
+    expect(warnLines().join('\n')).not.toContain('private-bucket');
+  });
+
   it('a host factory that throws: left out, its text withheld', async () => {
     mixedMode();
     cfnHas.real = true;
@@ -421,7 +455,8 @@ describe('mixed mode: every provider method is answered by its side', () => {
     return {
       fnEnv: await p.resolveDeployedFunctionEnv!('host-emu-fn'),
       lambdaRole: await p.resolveLambdaExecutionRoleArn!('host-emu-fn'),
-      runtimeRole: await p.resolveAgentCoreRuntimeRoleArn!('host-emu-fn'),
+      runtimeRole: await p.resolveAgentCoreRuntimeRoleArn!('host-emu-rt'),
+      runtimeByFnId: await p.resolveAgentCoreRuntimeRoleArn!('host-emu-fn'),
       ssm: (await p.resolveTemplateSsmParameters!({} as never)).values['P'],
       crossStack: (await p.buildCrossStackResolver('us-east-1'), calls.find((c) => c.includes('crossStack'))),
       calls: [...calls],
@@ -437,6 +472,8 @@ describe('mixed mode: every provider method is answered by its side', () => {
       fnEnv: { FROM: 'host-emu' },
       lambdaRole: 'arn:host-real',
       runtimeRole: 'arn:host-real:rt',
+      // Typed: a Lambda function's ID names no AgentCore runtime.
+      runtimeByFnId: undefined,
       ssm: 'host-emu',
       crossStack: 'host-emu:crossStack()',
     });
