@@ -373,6 +373,29 @@ describe('a marked host factory in mixed mode', () => {
     expect(warnLines().join('\n')).not.toContain('private-bucket');
   });
 
+  it.each([
+    ['real copy present, resources dropped', { AWS_ENDPOINT_URL_DYNAMODB: 'real-aws' }, true],
+    ['real copy missing too', { AWS_ENDPOINT_URL_DYNAMODB: 'real-aws' }, false],
+    [
+      'every resource excepted',
+      {
+        AWS_ENDPOINT_URL_DYNAMODB: 'real-aws',
+        AWS_ENDPOINT_URL_SECRETS_MANAGER: 'real-aws',
+        AWS_ENDPOINT_URL_LAMBDA: 'real-aws',
+      },
+      true,
+    ],
+  ])('emulator copy missing, %s: exactly one warning naming every emulator source', async (_n, params, realHas) => {
+    mixedMode({ Parameters: params });
+    cfnHas.real = realHas;
+    const p = createLocalStateProvider(CFN, 'S', undefined, marked);
+    await p!.load('S', undefined);
+    await p!.load('S', undefined);
+    const lines = warnLines().filter((l) => l.includes('no AWS Emulator copy'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/--from-cfn-stack: ListStackResources.*; --from-state: no cdkd state \(host-emu\)/);
+  });
+
   it('no emulator copy anywhere: ONE warning, the merge quoting every source (the detector stays quiet)', async () => {
     mixedMode();
     cfnHas.real = true;

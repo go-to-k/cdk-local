@@ -35,6 +35,7 @@ import type { AwsEmulatorWorkload } from '../utils/aws-proxy.js';
 import type { LocalStateProvider, LocalStateRecord } from './local-state-provider.js';
 import type { ResourceState } from '../types/state.js';
 import { getLogger } from '../utils/logger.js';
+import { warnDeferredEmulatorMiss } from './emulator-state-source.js';
 import { describeAwsFailureForWarn } from './credential-error.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 
@@ -546,6 +547,8 @@ export function createMixedModeStateProvider(
               'or deploy the stack to real AWS too.'
           );
         }
+        // Neither copy: the emulator side's own reason, once (#1054).
+        if (!e) warnDeferredEmulatorMiss(emulator, stackName);
         // The excepted resources are the emulator's (go-to-k/cdkd#6223).
         return e ? { ...e, realSideUnread: true, realSideLogicalIds: [] } : e;
       }
@@ -559,6 +562,9 @@ export function createMixedModeStateProvider(
               `${displayUntrustedValue(id)} (${displayUntrustedValue(res.resourceType)})`
             );
         }
+        // Every resource excepted: nothing is lost, but the emulator side's
+        // own reason still prints once (#1054).
+        if (dropped.length === 0) warnDeferredEmulatorMiss(emulator, stackName);
         if (dropped.length > 0 && !warnedEmulator.has(stackName)) {
           warnedEmulator.add(stackName);
           const why = emulator.getLastLoadError?.();

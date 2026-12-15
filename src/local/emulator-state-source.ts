@@ -82,10 +82,23 @@ export interface EmulatorStateDetectorOptions {
   isTrustedError?: (err: unknown) => boolean;
   /**
    * Leave the miss to the caller: the mixed-mode merge prints one warning
-   * quoting `getLastLoadError`, so the detector printing its own would say
-   * it twice.
+   * quoting `getLastLoadError` when it reports the stack at all, and calls
+   * {@link warnDeferredEmulatorMiss} when it does not, so exactly one warning
+   * prints either way.
    */
   quietMiss?: boolean;
+}
+
+/** A quiet detector's own miss warning, for the merge to print when it reports nothing. */
+const deferredMisses = new WeakMap<LocalStateProvider, (stackName: string) => void>();
+
+/**
+ * Print `provider`'s miss warning for `stackName` if it is a quiet detector
+ * that missed the stack and the caller reported nothing itself. A no-op for
+ * any other provider.
+ */
+export function warnDeferredEmulatorMiss(provider: LocalStateProvider, stackName: string): void {
+  deferredMisses.get(provider)?.(stackName);
 }
 
 /** Stacks and sources announced in this process: one line each per command. */
@@ -130,6 +143,13 @@ export function createEmulatorStateDetector(
   let current: Candidate | undefined;
   let missReason: string | undefined;
   const warnedMiss = new Set<string>();
+  // The latest miss per stack, held for the merge under `quietMiss`.
+  const lastMiss = new Map<string, string>();
+  const warnMiss = (stackName: string, reason: string): void => {
+    if (warnedMiss.has(stackName)) return;
+    warnedMiss.add(stackName);
+    getLogger().warn(`${label}: ${reason}. Falling back.`);
+  };
   const active = async (): Promise<LocalStateProvider | undefined> => {
     live();
     if (current?.provider) return current.provider;
@@ -179,10 +199,8 @@ export function createEmulatorStateDetector(
           `no AWS Emulator copy of stack ${displayStackName(stackName)} in any source (` +
           results.map((r) => `${r.c.flag}: ${r.why ?? 'no record of the stack'}`).join('; ') +
           ')';
-        if (!opts.quietMiss && !warnedMiss.has(stackName)) {
-          warnedMiss.add(stackName);
-          getLogger().warn(`${label}: ${missReason}. Falling back.`);
-        }
+        if (!opts.quietMiss) warnMiss(stackName, missReason);
+        else lastMiss.set(stackName, missReason);
         return undefined;
       }
       current = hit.c;
@@ -229,5 +247,11 @@ export function createEmulatorStateDetector(
       if (failure !== undefined) throw failure;
     },
   };
+  if (opts.quietMiss) {
+    deferredMisses.set(provider, (stackName) => {
+      const reason = lastMiss.get(stackName);
+      if (reason !== undefined) warnMiss(stackName, reason);
+    });
+  }
   return provider;
 }
