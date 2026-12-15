@@ -286,6 +286,12 @@ export default defineConfig({
         command: 'node --experimental-strip-types scripts/gen-codex-agents.ts',
         cache: false,
       },
+      // `src/local/credential-attributes.generated.ts` from cdkd's generated table
+      // (go-to-k/cdk-local#1058); a hand edit fails tests/unit/local/credential-attributes.test.ts.
+      'sync:credential-attributes': {
+        command: 'node --experimental-strip-types scripts/sync-credential-attributes.ts',
+        cache: false,
+      },
       'runtime:smoke': {
         command: 'node dist/cli.js --version',
         dependsOn: ['build'],

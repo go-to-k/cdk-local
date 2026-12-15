@@ -467,6 +467,10 @@ pure, dependency-free helpers those modules expose:
   proxy response → HTTP response translation.
 - `getContainerNetworkIp` — read a container's per-network IP via
   `docker inspect`.
+- `applyDeployedEnvFallback` / `deployedFillMayBeSecret` — fill the env keys
+  static substitution left unresolved from a deployed function's
+  `Environment.Variables`, and tell which filled key to keep off the
+  `docker run` argv, for a host with its own `local invoke` / `start-api`.
 
 The `start-api` route-resolution layer is exposed on the same basis —
 pure functions over a synthesized Cloud Assembly that the local HTTP

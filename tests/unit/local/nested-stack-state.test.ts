@@ -231,6 +231,23 @@ describe('resolveNestedStackParameters secret marking', () => {
     expect(out.secureStringLogicalIds).toEqual(['P']);
   });
 
+  // go-to-k/cdk-local#1058: a table-only credential (no secret-looking name).
+  it('marks GetAtt ManagedBlockchain Accessor.BillingToken from the shared credential table', async () => {
+    const out = await sensitive(
+      { Acc: { Type: 'AWS::ManagedBlockchain::Accessor' } },
+      {
+        Acc: {
+          physicalId: 'ac-1',
+          resourceType: 'AWS::ManagedBlockchain::Accessor',
+          attributes: { BillingToken: 'billing-token-plaintext' },
+        },
+      },
+      { 'Fn::GetAtt': ['Acc', 'BillingToken'] }
+    );
+    expect(out.values['P']).toBe('billing-token-plaintext');
+    expect(out.secureStringLogicalIds).toEqual(['P']);
+  });
+
   it('leaves a value that resolves to the *** mask out of values (warned as unresolved)', async () => {
     const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
     const out = await sensitive(

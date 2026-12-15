@@ -33,11 +33,7 @@ import {
   crossStackSecretValueFromReason,
   watchResolved,
 } from './cross-stack-secret-check.js';
-import {
-  isCustomResourceType,
-  isSecretAttributeName,
-  isSecretValuedAttribute,
-} from './secret-attributes.js';
+import { getAttReads, isSecretCapableGetAtt } from './secret-attributes.js';
 import {
   DynamicReferenceResolver,
   containsDynamicReference,
@@ -1242,14 +1238,10 @@ function secretAttributeRead(
     const stored = recorded && Object.hasOwn(recorded, attribute) ? recorded[attribute] : undefined;
     const type = typeof record?.resourceType === 'string' ? record.resourceType : '';
     if (
-      isSecretAttributeName(attribute) ||
-      isSecretValuedAttribute(type, attribute) ||
-      // A custom resource can return anything (an `AwsCustomResource` reading a
-      // SecureString records the plaintext), and a nested stack's output can
-      // pass a secret through: the same classes `deployedFillMayBeSecret`
-      // keeps off the argv for Lambda env.
-      isCustomResourceType(type) ||
-      (type === 'AWS::CloudFormation::Stack' && attribute.startsWith('Outputs.')) ||
+      // The rule `deployedFillMayBeSecret` keeps off the argv for Lambda env: a
+      // credential name or table entry, a custom resource (an `AwsCustomResource`
+      // reading a SecureString records the plaintext), a nested stack's output.
+      isSecretCapableGetAtt(type, attribute) ||
       stored === STATE_SECRET_MASK
     ) {
       return (
@@ -1260,42 +1252,6 @@ function secretAttributeRead(
     }
   }
   return undefined;
-}
-
-/**
- * Every `[logicalId, attribute]` an intrinsic reads through `Fn::GetAtt`
- * (array or dotted-string form) or a `${LogicalId.Attribute}` placeholder of
- * `Fn::Sub`, at any depth.
- */
-function getAttReads(node: unknown, out: [string, string][] = []): [string, string][] {
-  if (node === null || typeof node !== 'object') return out;
-  if (Array.isArray(node)) {
-    for (const item of node) getAttReads(item, out);
-    return out;
-  }
-  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-    if (key === 'Fn::GetAtt') {
-      if (Array.isArray(value) && typeof value[0] === 'string' && typeof value[1] === 'string') {
-        out.push([value[0], value[1]]);
-      } else if (typeof value === 'string' && value.includes('.')) {
-        const dot = value.indexOf('.');
-        out.push([value.slice(0, dot), value.slice(dot + 1)]);
-      }
-    } else if (key === 'Fn::Sub') {
-      const template = Array.isArray(value) ? value[0] : value;
-      if (typeof template === 'string') {
-        for (const m of template.matchAll(/\$\{([^}!][^}]*)\}/g)) {
-          const ref = m[1]!.trim();
-          const dot = ref.indexOf('.');
-          if (dot > 0 && !ref.startsWith('AWS::')) {
-            out.push([ref.slice(0, dot), ref.slice(dot + 1)]);
-          }
-        }
-      }
-    }
-    getAttReads(value, out);
-  }
-  return out;
 }
 
 /**
@@ -1394,7 +1350,8 @@ function argvValue(
   if (consumedSensitive) {
     return {
       reason:
-        'resolved from a SecureString parameter, which would put the secret on the docker run argv; ' +
+        'resolved from a SecureString parameter or a credential attribute (go-to-k/cdk-local#1058), ' +
+        'which would put the secret on the docker run argv; ' +
         'move the value into an Environment variable or a Secrets entry',
     };
   }

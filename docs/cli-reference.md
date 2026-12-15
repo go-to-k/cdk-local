@@ -590,9 +590,10 @@ Template `Properties.Environment.Variables` entries:
   value MAY be a secret: it is, or contains anywhere (inside `Fn::Join` /
   `Fn::Sub` too), a `{{resolve:...}}` reference, an `Fn::ImportValue` /
   `Fn::GetStackOutput`, a `Ref` to a `NoEcho` parameter, or a `Fn::GetAtt`
-  on a secret-capable attribute (`AWS::IAM::AccessKey.SecretAccessKey`,
-  `AWS::AppSync::ApiKey.ApiKey`, `AWS::Cognito::UserPoolClient.ClientSecret`,
-  any custom-resource attribute, a nested stack's `Outputs.*`). Under
+  on a secret-capable attribute (a credential-looking name, every
+  credential-valued attribute in the service spec such as
+  `AWS::IAM::AccessKey.SecretAccessKey` or `AWS::IVS::StreamKey.Value`, any
+  custom-resource attribute, a nested stack's `Outputs.*`). Under
   `CDK_DOCKER=finch` on macOS / Windows such a value is refused like any
   other secret unless `CDKL_ALLOW_SECRETS_ON_ARGV=1` (see
   [finch on macOS and Windows](local-emulation.md#finch-on-macos-and-windows)).
