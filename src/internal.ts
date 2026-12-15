@@ -402,6 +402,16 @@ export { assertEcsTaskCommandsResolved } from './local/ecs-task-resolver.js';
 export { containsCrossStackIntrinsic } from './local/state-resolver.js';
 
 /**
+ * Fills the env keys static substitution left unresolved (e.g. a
+ * `Fn::GetAtt` under `--from-cfn-stack`) from a deployed function's
+ * `Environment.Variables` (`LocalStateProvider.resolveDeployedFunctionEnv`),
+ * as `local invoke` / `local start-api` do. A host with its own copy of those
+ * commands calls it the same way, and keeps a filled key that
+ * `deployedFillMayBeSecret` flags off the `docker run` argv.
+ */
+export { applyDeployedEnvFallback } from './local/state-resolver.js';
+
+/**
  * `invoke-agentcore` Bedrock AgentCore Runtime resolution + protocol clients.
  * `resolveAgentCoreTarget` maps a target argument to a runnable container
  * runtime; `waitForAgentCorePing` / `invokeAgentCore` speak the HTTP
