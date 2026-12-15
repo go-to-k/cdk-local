@@ -2055,6 +2055,11 @@ async function resolveServiceAndRunnerOpts(
   let assumedCredentials: RunEcsTaskOptions['taskCredentials'];
   let resolvedRoleArn: string | undefined;
   if (effectiveAssumeRole === true) {
+    if (!service.task.taskRoleArn && service.task.taskRoleUnresolved?.reason === 'emulator-copy') {
+      throw new LocalStartServiceError(
+        emulatorCopyTaskRoleMessage(service.task.taskRoleUnresolved.logicalId)
+      );
+    }
     if (!service.task.taskRoleArn) {
       throw new LocalStartServiceError(
         `--assume-role passed without an ARN but service ${displayIdent(service.serviceLogicalId)} ` +
@@ -2720,7 +2725,10 @@ async function resolvePlaceholderAccount(
   // Under `workloadIdentity: 'caller'` the account follows where the stack was
   // read: the caller under `--from-cfn-stack`, else the `--role-arn` role (the
   // deploy account); otherwise `--profile` is threaded (issue #245).
-  const sts = new STSClient(accountLookupStsClientConfig({ region, profile, readFromCfnStack }));
+  // The account fills a role assumed in real AWS (#1054).
+  const sts = new STSClient(
+    accountLookupStsClientConfig({ region, profile, readFromCfnStack, forRole: true })
+  );
   try {
     const identity = await sts.send(new GetCallerIdentityCommand({}));
     const account = identity.Account;
@@ -4025,6 +4033,18 @@ export function taskRoleRecordIsEmulatorSide(): boolean {
  *
  * Shared with `run-task`.
  */
+/**
+ * The bare role flag's refusal when the task role's record is AWS Emulator's
+ * copy (#1054): the role is assumed in real AWS, and nothing names its real ARN.
+ */
+export function emulatorCopyTaskRoleMessage(logicalId: string): string {
+  return (
+    `--assume-role passed without an ARN, but in AWS Emulator mixed mode the task role ${displayIdent(logicalId)}'s ` +
+    'deployed record is AWS Emulator\'s copy (the real stack lacks it, or IAM is not marked "real-aws"), and the role is ' +
+    "assumed in real AWS. Pass the real role's ARN: --assume-role <arn>"
+  );
+}
+
 export function warnIfTaskRoleIsLogicalId(
   task: Pick<ResolvedEcsTask, 'taskRoleUnresolved'>,
   stateProvider: unknown,

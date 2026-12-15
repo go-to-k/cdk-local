@@ -32,6 +32,7 @@ import { displayIdent, displayStackName } from '../../utils/ident-display.js';
 import {
   applyRoleArnIfSet,
   AssumeRoleFailure,
+  mixedModeRoleRefusal,
   describeRejectedRoleArn,
   isIamRoleArn,
   refusedRoleArnMessage,
@@ -2122,6 +2123,14 @@ async function assumeAgentCoreExecutionRole(
     throw new AssumeRoleFailure(
       refusedRoleArnMessage(roleArn),
       `the role ARN is not well-formed: ${describeRejectedRoleArn(roleArn)}`
+    );
+  }
+  // Mixed mode: a role from the emulator copy never reaches real STS (#1054).
+  const refusal = await mixedModeRoleRefusal(roleArn, region, profile);
+  if (refusal !== undefined) {
+    throw new AssumeRoleFailure(
+      `AssumeRole(${flattenToOneLine(roleArn)}) not attempted: ${refusal}`,
+      refusal
     );
   }
   const { STSClient, AssumeRoleCommand } = await import('@aws-sdk/client-sts');

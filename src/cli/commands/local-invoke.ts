@@ -902,7 +902,9 @@ export async function resolvePseudoParametersForInvoke(
   stackRegion: string | undefined,
   options: { region?: string; profile?: string; fromCfnStack?: string | boolean },
   /** The owning stack's physical name; fills `AWS::StackName` (issue #979). */
-  stackName?: string
+  stackName?: string,
+  /** The account fills a role ARN assumed in real AWS (#1054): the real caller's. */
+  forRole = false
 ): Promise<PseudoParameters | undefined> {
   const logger = getLogger();
   const region =
@@ -929,6 +931,7 @@ export async function resolvePseudoParametersForInvoke(
         region,
         profile: options.profile,
         readFromCfnStack: isCfnFlagPresent(options),
+        forRole,
       })
     );
     try {
@@ -1346,7 +1349,7 @@ async function resolveLambdaContainerEnvWith(
             lambda.resource.Properties?.['Role'],
             stateForRoleHint,
             lambda.stack.template,
-            () => resolvePseudoParametersForInvoke(lambda.stack.region, options)
+            () => resolvePseudoParametersForInvoke(lambda.stack.region, options, undefined, true)
           )
         : undefined;
     if (fromTemplate !== undefined) {

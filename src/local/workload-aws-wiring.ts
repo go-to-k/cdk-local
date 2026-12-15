@@ -1658,6 +1658,13 @@ export function stateRoleRecordIsEmulatorSide(realSideUnread = false): boolean {
  * (no mixed mode, a host's own merge) is never "emulator": callers keep their
  * earlier behaviour there.
  */
+/** Mixed mode, and `record` carries provenance (`realSideLogicalIds`). */
+export function stateProvenanceKnown(
+  record: { realSideLogicalIds?: readonly string[] | undefined } | undefined
+): boolean {
+  return active?.mixed !== undefined && record?.realSideLogicalIds !== undefined;
+}
+
 export function stateRecordIsEmulatorCopy(
   record: { realSideLogicalIds?: readonly string[] | undefined } | undefined,
   logicalId: string

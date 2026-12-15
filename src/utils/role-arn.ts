@@ -1,4 +1,4 @@
-import { STSClient, AssumeRoleCommand } from '@aws-sdk/client-sts';
+import { STSClient, AssumeRoleCommand, GetCallerIdentityCommand } from '@aws-sdk/client-sts';
 import type { AssumeRoleCommandOutput } from '@aws-sdk/client-sts';
 import { getLogger } from './logger.js';
 import { getEmbedConfig } from '../local/embed-config.js';
@@ -7,12 +7,16 @@ import { describeAwsFailureForWarn, flattenToOneLine } from '../local/credential
 import {
   SECOND_ASSUME_MESSAGE,
   workloadStsClientConfig,
+  accountLookupStsClientConfig,
   assumedRoleRecorded,
   readEnvCallerCredentials,
   recordAssumedRole,
 } from './workload-identity.js';
 import { emulateRoleAfterDeniedAssume } from './role-permission-emulation.js';
-import { keepEmulatorIssuedCredentials } from '../local/workload-aws-wiring.js';
+import {
+  getActiveWorkloadAwsWiring,
+  keepEmulatorIssuedCredentials,
+} from '../local/workload-aws-wiring.js';
 
 /**
  * Upper bound on a value this module is willing to treat as a role ARN.
@@ -269,6 +273,90 @@ export interface AssumedRoleCredentials {
  * because such a caller tests a class rather than a line number. That is what
  * {@link AssumeRoleFailure} is for, and why BOTH throws below use it.
  */
+interface CallerIdentity {
+  account: string;
+  partition: string;
+}
+
+/** Caller identities by client, read once per process on the role-assume path. */
+const callerIdentities = new Map<string, Promise<CallerIdentity | undefined>>();
+
+function callerIdentity(
+  key: string,
+  makeClient: () => STSClient
+): Promise<CallerIdentity | undefined> {
+  let pending = callerIdentities.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const sts = makeClient();
+      try {
+        const id = await sts.send(new GetCallerIdentityCommand({}));
+        const partition = /^arn:([^:]+):/.exec(id.Arn ?? '')?.[1];
+        return id.Account && partition ? { account: id.Account, partition } : undefined;
+      } catch {
+        return undefined;
+      } finally {
+        sts.destroy();
+      }
+    })();
+    callerIdentities.set(key, pending);
+  }
+  return pending;
+}
+
+/** Test hook. */
+export function resetCallerIdentitiesForTest(): void {
+  callerIdentities.clear();
+}
+
+/**
+ * The SINK guard of AWS Emulator mixed mode (go-to-k/cdk-local#1054): every
+ * role assumed through real STS, whatever route resolved it, is checked here
+ * first. A role in another partition than the real caller's, or in AWS
+ * Emulator's account (when that differs from the real caller's), was resolved
+ * from the emulator copy of the stack or its account: the reason, with the
+ * next step, is returned and STS is not called. A cross-account role in real
+ * AWS passes. Costs a `GetCallerIdentity` per side, on the role-assume path
+ * only (never on the normal one); an unreadable identity fails open, leaving
+ * the verdict to STS.
+ */
+export async function mixedModeRoleRefusal(
+  roleArn: string,
+  region: string | undefined,
+  profile: string | undefined
+): Promise<string | undefined> {
+  if (getActiveWorkloadAwsWiring()?.mixed === undefined) return undefined;
+  const parsed = /^arn:([^:]+):iam::(\d{12}):role\//.exec(roleArn);
+  if (!parsed) return undefined;
+  const [, partition, account] = parsed;
+  // The identity AssumeRole is signed with: the same client config.
+  const real = await callerIdentity(
+    `real\0${region ?? ''}\0${profile ?? ''}`,
+    () => new STSClient(workloadStsClientConfig({ region, profile }))
+  );
+  if (!real || (account === real.account && partition === real.partition)) return undefined;
+  if (partition !== real.partition) {
+    return (
+      `the role is in partition ${partition}, not the real AWS caller's (${real.partition}), so it was resolved ` +
+      'from the AWS Emulator copy of the stack. Pass the real role ARN: --assume-role <arn>'
+    );
+  }
+  // The account a stack's `${AWS::AccountId}` resolves to in mixed mode: AWS
+  // Emulator's, unless STS is excepted (then the two agree and nothing here
+  // can tell an emulator role apart; the provenance rule covers that case).
+  const emulator = await callerIdentity(
+    `account\0${region ?? ''}\0${profile ?? ''}`,
+    () => new STSClient(accountLookupStsClientConfig({ region, profile }))
+  );
+  if (emulator && emulator.account === account && emulator.account !== real.account) {
+    return (
+      "the role is in AWS Emulator's account, not the real AWS caller's, so it was resolved from the AWS Emulator " +
+      'copy of the stack or its account. Pass the real role ARN: --assume-role <arn>'
+    );
+  }
+  return undefined;
+}
+
 export async function assumeRoleCredentials(opts: {
   roleArn: string;
   region: string | undefined;
@@ -314,13 +402,21 @@ export async function assumeRoleCredentials(opts: {
     throw opts.makeError ? opts.makeError(message) : new AssumeRoleFailure(message, detail);
   }
 
+  const shownArn = flattenToOneLine(opts.roleArn);
+  // Mixed mode: a role from the emulator copy never reaches real STS, nor its
+  // session-policy emulation (#1054).
+  const refusal = await mixedModeRoleRefusal(opts.roleArn, opts.region, opts.profile);
+  if (refusal !== undefined) {
+    const message = `AssumeRole(${shownArn}) not attempted: ${refusal}`;
+    throw opts.makeError ? opts.makeError(message) : new AssumeRoleFailure(message, refusal);
+  }
+
   // Thread `--profile` so the AssumeRole call is signed with the
   // profile's credentials (matching `aws sts assume-role --profile
   // <p>`), not the default env-shadowed chain (issue #245).
   const sts = new STSClient(
     workloadStsClientConfig({ region: opts.region, profile: opts.profile })
   );
-  const shownArn = flattenToOneLine(opts.roleArn);
   let response: AssumeRoleCommandOutput | undefined;
   let refused: { err: unknown } | undefined;
   try {

@@ -297,7 +297,15 @@ export function accountLookupStsClientConfig(args: {
   region?: string | undefined;
   profile?: string | undefined;
   readFromCfnStack?: boolean | undefined;
+  /**
+   * The account fills a ROLE ARN, which is assumed in real AWS: in mixed mode
+   * it is the real caller's, never the emulator's (go-to-k/cdk-local#1054).
+   */
+  forRole?: boolean | undefined;
 }): { region?: string; profile?: string } & AwsProxyClientConfig {
+  if (args.forRole && getAwsEmulatorServiceRouting()) {
+    return workloadStsClientConfig({ region: args.region, profile: args.profile });
+  }
   if (getAwsEmulatorServiceRouting() && isAwsServiceRoutedToEmulator('STS')) {
     // The emulator's keys are the only identity: no profile, no role.
     return {

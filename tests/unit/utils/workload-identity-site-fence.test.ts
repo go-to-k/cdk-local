@@ -47,6 +47,8 @@ const EXPECTED_DEPLOY_ACCOUNT_SITES: Record<string, number> = {
   'src/cli/commands/local-invoke.ts': 1,
   'src/cli/commands/local-invoke-agentcore.ts': 1,
   'src/cli/commands/local-start-api.ts': 1,
+  // The mixed-mode role guard's AWS Emulator account (#1054).
+  'src/utils/role-arn.ts': 1,
 };
 const WORKLOAD_FLOOR = 24;
 
