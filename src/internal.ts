@@ -413,6 +413,55 @@ export { containsCrossStackIntrinsic } from './local/state-resolver.js';
 export { applyDeployedEnvFallback } from './local/state-resolver.js';
 
 /**
+ * The `--from-cfn-stack` `Fn::GetAtt` read-back (go-to-k/cdk-local#1063,
+ * #1072): a host with its own copy of `local invoke` / `local start-api` /
+ * `local invoke-agentcore` / `local run-task` (cdkd) calls these where
+ * cdk-local's commands do, so an attribute the record did not capture is read
+ * from the deployed resource instead of dropped. The contract, at every call:
+ *
+ * - call AFTER `provider.load()` and BEFORE `provider.dispose()`, passing that
+ *   load's `resources` and the SAME provider (in mixed mode, the workload's
+ *   own provider: the read goes to the side that owns the record);
+ * - substitute the values passed in against the RETURNED map (a copy; the
+ *   loaded map is never mutated), and only those values: keep the loaded map
+ *   for any other reader whose result can be printed (cdk-local's `start-api`
+ *   keeps it for authorizer settings);
+ * - `prefetchStateAttributes` reads exactly the `values` passed, so the
+ *   caller removes the env keys an `--env-vars` override replaces before
+ *   collecting them (cdk-local's `invoke` / `invoke-agentcore` do; its
+ *   `start-api` collects every key, which costs only an extra read). The ECS
+ *   form has no exclusion: it reads every container value, and an overridden
+ *   key costs only an extra read;
+ * - call it BEFORE `applyDeployedEnvFallback`: the template's expression,
+ *   read back, wins over the deployed function's copy;
+ * - a read-back value is an ordinary record attribute to the substituter: it
+ *   still goes through the caller's sensitivity classification downstream
+ *   (the audit's `sensitiveKeys` carried into the container env, never onto
+ *   the `docker run` argv), exactly as a captured attribute does.
+ *
+ * Nothing throws; a failed read leaves the attribute absent and the
+ * substituter's drop warning names the cause. A provider without
+ * `resolveAttribute` (`--from-state`) returns the map unchanged, with no AWS
+ * call.
+ */
+export { prefetchStateAttributes } from './local/state-attribute-readback.js';
+/**
+ * ECS form of {@link prefetchStateAttributes}: collects the values a task's
+ * containers substitute (`Environment`, `Secrets[].ValueFrom`, argv elements
+ * except those reading a secret-capable attribute, which are refused anyway).
+ * Scope the shared state with `sharedEcsPrefetchScope(stack, target)`; a
+ * mixed-mode container group routed apart reads through its own provider with
+ * `{ taskDefinitions: ecsTargetTaskDefinitions(target, stack), container }`
+ * naming that group's containers.
+ */
+export {
+  ecsTargetTaskDefinitions,
+  prefetchEcsStateAttributes,
+  type EcsPrefetchScope,
+} from './local/ecs-task-resolver.js';
+export { sharedEcsPrefetchScope } from './cli/commands/ecs-service-emulator.js';
+
+/**
  * `invoke-agentcore` Bedrock AgentCore Runtime resolution + protocol clients.
  * `resolveAgentCoreTarget` maps a target argument to a runnable container
  * runtime; `waitForAgentCorePing` / `invokeAgentCore` speak the HTTP
