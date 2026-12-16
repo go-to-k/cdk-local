@@ -418,8 +418,13 @@ term_server
 echo ""
 echo "==> Phase 4: same-stack ECR image without --image-override -> refused before boot"
 LOG_FILE_NOOV="$(mktemp)"
+# go-to-k/cdk-local#1065: this run's own cluster, so the docker events below
+# show only the shared network THIS refusal would have created.
+NOOV_CLUSTER="cdkl-1065-$$"
+NOOV_SINCE="$(date +%s)"
 set +e
 ${CDKL} start-service CdkLocalStartServiceImageOverrideFixture:SameStackService \
+  --cluster "${NOOV_CLUSTER}" \
   --env-vars "${ENV_FILE}" \
   --no-interactive-overrides \
   --no-pull \
@@ -449,6 +454,15 @@ if grep -q "Booting replica" "${LOG_FILE_NOOV}"; then
   exit 1
 fi
 rm -f "${LOG_FILE_NOOV}"
+# go-to-k/cdk-local#1065: refused BEFORE the shared network exists, not after
+# it was created and torn down again (a leftover check cannot see that).
+NOOV_EVENTS="$(docker events --since "${NOOV_SINCE}" --until "$(date +%s)" \
+  --filter type=network --filter event=create --format '{{.Actor.Attributes.name}}')"
+if grep -qF "${NOOV_CLUSTER}-svc-" <<<"${NOOV_EVENTS}"; then
+  echo "FAIL: the shared service network was created before the uncovered image was refused"
+  echo "${NOOV_EVENTS}"
+  exit 1
+fi
 echo "    [uncovered same-stack ECR refused before boot, remedy names --image-override] OK"
 
 # Defense-in-depth: a non-zero boot exit shouldn't leave orphans, but
