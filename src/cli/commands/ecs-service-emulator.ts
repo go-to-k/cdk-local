@@ -3505,8 +3505,8 @@ async function peekServiceOutcome(
 ): Promise<{ service: ResolvedEcsService } | { error: string }> {
   let stateProvider: ReturnType<typeof createLocalStateProvider> | undefined;
   try {
-    const candidate = pickCandidateStack(target, stacks);
     try {
+      const candidate = pickCandidateStack(target, stacks);
       stateProvider = createLocalStateProvider(
         options,
         candidate?.stackName ?? '',

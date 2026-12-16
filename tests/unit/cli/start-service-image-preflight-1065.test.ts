@@ -41,6 +41,7 @@ import {
   reloadAllServices,
   reloadImageRefusal,
   runEcsServiceEmulator,
+  selectImageOverrides,
 } from '../../../src/cli/commands/ecs-service-emulator.js';
 import { serviceStrategy } from '../../../src/cli/commands/local-start-service.js';
 import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
@@ -341,6 +342,22 @@ describe('state-source setup errors (#1065)', () => {
       overridden: false,
     });
     expect(refusal).toMatch(/could not be resolved: .*--from-cfn-stack requires a non-empty stack name/);
+  });
+});
+
+describe('target setup errors stay fatal in the boot selection (#1065)', () => {
+  it('a malformed target is reported, not swallowed by the peek', async () => {
+    await expect(
+      selectImageOverrides({
+        perTarget: ['S:'],
+        stacks: [serviceStack([{ name: 'app', image: PUBLIC, essential: true }])],
+        options: options(),
+        extraStateProviders: undefined,
+        logger: getLogger(),
+      })
+    ).rejects.toThrow();
+    expect(runImageOverrideBuilds).not.toHaveBeenCalled();
+    expect(createSharedSvcNetwork).not.toHaveBeenCalled();
   });
 });
 
