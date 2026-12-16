@@ -208,13 +208,23 @@ export async function resolveSsmParameters(
     if (list) list.push(ref);
     else byName.set(ref.ssmName, [ref]);
   }
-  const uniqueNames = [...byName.keys()];
+  // By-ARN requests go in their own batches: a parameter shared from another
+  // account may share its plain name with one of this account's, and an entry
+  // answers only the requests of the batch that asked for it.
+  const byForm = [...byName.keys()];
+  const arnNames = byForm.filter((n) => n.startsWith('arn:'));
+  const plainNames = byForm.filter((n) => !n.startsWith('arn:'));
+  const batches: string[][] = [];
+  for (const group of [plainNames, arnNames]) {
+    for (let i = 0; i < group.length; i += CHUNK) batches.push(group.slice(i, i + CHUNK));
+  }
 
-  for (let i = 0; i < uniqueNames.length; i += CHUNK) {
-    const names = uniqueNames.slice(i, i + CHUNK);
+  for (const names of batches) {
+    const asked = new Set(names);
     let resolved: Array<{
       Name?: string | undefined;
       ARN?: string | undefined;
+      Selector?: string | undefined;
       Value?: string | undefined;
       Type?: string | undefined;
     }>;
@@ -255,15 +265,18 @@ export async function resolveSsmParameters(
 
     for (const p of resolved) {
       if (typeof p.Name !== 'string' || typeof p.Value !== 'string') continue;
-      // A parameter shared from another account is requested by its full ARN
-      // (CloudFormation accepts that as an SSM-typed parameter's Default), and
-      // the response may name it by `Name` or by `ARN`: match either, so the
-      // value lands whichever form comes back (go-to-k/cdkd#8411).
+      // The key a requester used is not always the response's `Name`: a
+      // parameter shared from another account is requested by its full ARN
+      // (CloudFormation accepts that as an SSM-typed parameter's Default) and
+      // may come back named by `Name` or `ARN`, and a `name:version` /
+      // `name:label` request comes back as `Name` plus `Selector`. Match every
+      // key the entry answers, so the value lands whichever form comes back,
+      // and a selected version never answers the unselected request
+      // (go-to-k/cdkd#8411).
+      const selector = typeof p.Selector === 'string' ? p.Selector : '';
+      const keys = [p.Name, ...(typeof p.ARN === 'string' ? [p.ARN] : [])].map((k) => k + selector);
       const requesters = [
-        ...new Set([
-          ...(byName.get(p.Name) ?? []),
-          ...(typeof p.ARN === 'string' ? (byName.get(p.ARN) ?? []) : []),
-        ]),
+        ...new Set(keys.filter((k) => asked.has(k)).flatMap((k) => byName.get(k) ?? [])),
       ];
       if (requesters.length === 0) continue;
       const isSecure = p.Type === 'SecureString';
