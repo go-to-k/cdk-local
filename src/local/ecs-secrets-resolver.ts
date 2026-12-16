@@ -6,6 +6,7 @@ import { getLogger } from '../utils/logger.js';
 import { describeAwsFailureForWarn } from './credential-error.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { displayIdent } from '../utils/ident-display.js';
+import { firstUsableRegion } from './dynamic-reference-resolver.js';
 
 /**
  * Resolve `ContainerDefinitions[].Secrets[].ValueFrom` references to real
@@ -51,7 +52,10 @@ export interface ResolvedSecret extends SecretEntry {
 }
 
 export interface ResolveEcsSecretsOptions {
-  /** Region for the AWS SDK clients. Falls back to env defaults when unset. */
+  /**
+   * Region for an entry whose ARN names none: an entry's own ARN region always
+   * wins (go-to-k/cdkd#8404). Falls back to env defaults when unset.
+   */
   region?: string;
   /**
    * The CLI's `--profile`. Threaded into the Secrets Manager / SSM
@@ -85,34 +89,41 @@ export async function resolveEcsSecrets(
 
   // Mixed mode: each container's own exceptions decide where ITS secrets are
   // read (AWS Emulator or real AWS), as they decide where its runtime calls go.
-  // One client per (service, route), built on first use.
+  // REGION (go-to-k/cdkd#8404): the entry ARN's, as the ECS agent fetches it,
+  // and `options.region` only when the ARN names none. A secret is answered
+  // only in its own region, so the configured default (the profile's, or the
+  // AWS Emulator run's `config` region) failed a stack pinned elsewhere with
+  // `ResourceNotFoundException`. One client per (service, route, region), built
+  // on first use.
   const owned: Array<{ destroy(): void }> = [];
-  const smClients = new Map<boolean, SecretsManagerClient>();
-  const ssmClients = new Map<boolean, SSMClient>();
+  const smClients = new Map<string, SecretsManagerClient>();
+  const ssmClients = new Map<string, SSMClient>();
   const clientsFor = (
-    containerName: string
+    containerName: string,
+    valueFrom: string
   ): { secretsClient: SecretsManagerClient; ssmClient: SSMClient } => {
     const workload = { containerName };
-    const smRoute = isAwsServiceRoutedToEmulator('SECRETS_MANAGER', workload);
-    const ssmRoute = isAwsServiceRoutedToEmulator('SSM', workload);
-    let secretsClient = options.secretsManagerClient ?? smClients.get(smRoute);
+    const region = secretRegion(valueFrom, options.region);
+    const smKey = `${isAwsServiceRoutedToEmulator('SECRETS_MANAGER', workload)}|${region ?? ''}`;
+    const ssmKey = `${isAwsServiceRoutedToEmulator('SSM', workload)}|${region ?? ''}`;
+    let secretsClient = options.secretsManagerClient ?? smClients.get(smKey);
     if (!secretsClient) {
       secretsClient = new SecretsManagerClient({
         ...workloadClientConfig({ profile: options.profile, service: 'SECRETS_MANAGER', workload }),
-        ...(options.region && { region: options.region }),
+        ...(region && { region }),
         ...(options.profile && { profile: options.profile }),
       });
-      smClients.set(smRoute, secretsClient);
+      smClients.set(smKey, secretsClient);
       owned.push(secretsClient);
     }
-    let ssmClient = options.ssmClient ?? ssmClients.get(ssmRoute);
+    let ssmClient = options.ssmClient ?? ssmClients.get(ssmKey);
     if (!ssmClient) {
       ssmClient = new SSMClient({
         ...workloadClientConfig({ profile: options.profile, service: 'SSM', workload }),
-        ...(options.region && { region: options.region }),
+        ...(region && { region }),
         ...(options.profile && { profile: options.profile }),
       });
-      ssmClients.set(ssmRoute, ssmClient);
+      ssmClients.set(ssmKey, ssmClient);
       owned.push(ssmClient);
     }
     return { secretsClient, ssmClient };
@@ -121,7 +132,7 @@ export async function resolveEcsSecrets(
   try {
     const results = await Promise.all(
       entries.map(async (entry) => {
-        const { secretsClient, ssmClient } = clientsFor(entry.containerName);
+        const { secretsClient, ssmClient } = clientsFor(entry.containerName, entry.valueFrom);
         const value = await resolveOne(entry, secretsClient, ssmClient);
         logger.debug(
           `Resolved secret ${displayIdent(entry.containerName)}.${displayIdent(entry.name)} (${displayUntrustedValue(entry.valueFrom)})`
@@ -133,6 +144,16 @@ export async function resolveEcsSecrets(
   } finally {
     for (const c of owned) c.destroy();
   }
+}
+
+/**
+ * The region a `ValueFrom` is read in: its ARN's region segment, else
+ * `fallback` (go-to-k/cdkd#8404). Same order as the `{{resolve:...}}`
+ * resolver's `firstUsableRegion(ref.arnRegion, opts.region)`.
+ */
+export function secretRegion(valueFrom: string, fallback: string | undefined): string | undefined {
+  const parts = valueFrom.startsWith('arn:') ? valueFrom.split(':') : [];
+  return firstUsableRegion(parts.length >= 6 ? parts[3] : undefined, fallback);
 }
 
 async function resolveOne(
