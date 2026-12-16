@@ -152,3 +152,23 @@ export function readsSecretCapableAttribute(
   }
   return false;
 }
+
+/**
+ * Whether `value` reads, through a literal `Fn::GetAtt` or `Fn::Sub`
+ * placeholder, an attribute that IS a credential — its name looks
+ * credential-bearing or the type's attribute is in the credential table —
+ * as opposed to one {@link isSecretCapableGetAtt} only suspects (any
+ * custom-resource attribute, a nested stack output).
+ */
+export function readsCredentialAttribute(
+  value: unknown,
+  resources: Readonly<Record<string, { resourceType?: unknown } | undefined>>
+): boolean {
+  for (const [logicalId, attribute] of getAttReads(value)) {
+    const type = Object.hasOwn(resources, logicalId)
+      ? resources[logicalId]?.resourceType
+      : undefined;
+    if (isSecretAttributeName(attribute) || isSecretValuedAttribute(type, attribute)) return true;
+  }
+  return false;
+}

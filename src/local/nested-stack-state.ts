@@ -6,8 +6,16 @@ import { displayIdent, displayStackName } from '../utils/ident-display.js';
 import type { LocalStateProvider } from './local-state-provider.js';
 import { isSecretCapableGetAtt } from './secret-attributes.js';
 import type { ResolvedSsmParameters } from './ssm-parameter-resolver.js';
-import { substituteAgainstStateAsync, type SubstitutionContext } from './state-resolver.js';
+import {
+  substituteAgainstStateAsync,
+  sensitiveBuiltReference,
+  type SubstitutionContext,
+} from './state-resolver.js';
 import { deployedFillMayBeSecret } from './dynamic-reference-resolver.js';
+import { prefetchStateAttributes } from './state-attribute-readback.js';
+
+/** The clause `resolveGetAtt` puts before a read-back failure's cause. */
+const READBACK_FAILED = 'reading it from the deployed resource failed: ';
 
 /** How a state record spells a value it withheld (a NoEcho attribute). */
 const STATE_SECRET_MASK = '***';
@@ -93,7 +101,13 @@ export async function resolveNestedStackParameters(
   const loaded = await parentProvider.load(parent.stackName, parent.region);
   if (!loaded) return out;
   const context: SubstitutionContext = {
-    resources: loaded.resources,
+    // A parent `Fn::GetAtt` handed down (`queue.queueArn`) the parent's record
+    // did not capture, read back (go-to-k/cdk-local#1063).
+    resources: await prefetchStateAttributes(
+      parentProvider,
+      loaded.resources,
+      Object.values(origin.parameters)
+    ),
     consumerRegion: loaded.region,
   };
   let sensitiveParent = new Set<string>();
@@ -105,6 +119,9 @@ export async function resolveNestedStackParameters(
   }
   const parentResources = parent.template.Resources ?? {};
   const unresolved: string[] = [];
+  // Why a parent attribute could not be read back (AccessDenied, ...), per
+  // parameter: named in the warning, as a directly read value's drop names it.
+  const readbackCauses: string[] = [];
   for (const [name, value] of Object.entries(origin.parameters)) {
     let consumedSensitive = false;
     context.onSensitiveParameterConsumed = () => {
@@ -113,6 +130,12 @@ export async function resolveNestedStackParameters(
     const result = await substituteAgainstStateAsync(value, context);
     if (result.kind !== 'literal') {
       unresolved.push(name);
+      const at = result.reason.indexOf(READBACK_FAILED);
+      if (at !== -1) {
+        readbackCauses.push(
+          `${displayIdent(name)}: ${result.reason.slice(at + READBACK_FAILED.length)}`
+        );
+      }
       continue;
     }
     // A value the state records masked (a NoEcho custom-resource attribute)
@@ -122,12 +145,17 @@ export async function resolveNestedStackParameters(
       unresolved.push(name);
       continue;
     }
+    const sensitive = consumedSensitive || carriesSecret(value, parentResources);
+    // A `{{resolve:...}}` built from a sensitive value would reach the child
+    // as its token (the child skips a sensitive value's dynamic-reference
+    // pass): dropped like an unresolved one, as `resolveWithSensitivity` does
+    // for a value substituted directly (go-to-k/cdk-local#1063).
+    if (sensitiveBuiltReference(value, result, sensitive)) {
+      unresolved.push(name);
+      continue;
+    }
     out.values[name] = String(result.value);
-    if (
-      consumedSensitive ||
-      carriesSecret(value, parentResources) ||
-      deployedFillMayBeSecret(value, parent.template)
-    ) {
+    if (sensitive || deployedFillMayBeSecret(value, parent.template)) {
       out.secureStringLogicalIds.push(name);
     }
   }
@@ -137,7 +165,10 @@ export async function resolveNestedStackParameters(
         `${unresolved.map((n) => displayIdent(n, { listMember: true })).join(', ')} from ` +
         `${displayStackName(parent.stackName)}, which ${unresolved.length === 1 ? 'does' : 'do'} not ` +
         "resolve from the parent's deployed state; an environment variable reading one is filled " +
-        "from the deployed function's own environment when the state source can read it, else dropped."
+        "from the deployed function's own environment when the state source can read it, else dropped." +
+        (readbackCauses.length > 0
+          ? ` Reading the parent's attributes failed (${readbackCauses.join('; ')}).`
+          : '')
     );
   }
   return out;

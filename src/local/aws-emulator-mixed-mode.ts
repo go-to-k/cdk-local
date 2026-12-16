@@ -496,6 +496,7 @@ export interface MixedModeStateProviderOptions {
  *   template parameters follow the SSM route.
  * - The deployed execution / runtime role ARNs (assumed for the workload's
  *   real identity) come from real AWS.
+ * - A `Fn::GetAtt` read-back goes to the side the record came from.
  *
  * `realServices` is the workload's own set ({@link realAwsServicesForWorkload}),
  * or the `Parameters` set for names that serve no single workload.
@@ -661,6 +662,32 @@ export function createMixedModeStateProvider(
       return realId === undefined ? undefined : fn(realId);
     };
   }
+  // A `Fn::GetAtt` read-back (go-to-k/cdk-local#1063) goes to the side whose
+  // copy the record came from: a record the latest load took from real AWS
+  // is read there under the REAL copy's physical ID of that logical ID and
+  // type; every other record is the emulator copy's and is read from the
+  // emulator. An emulator physical ID is never sent to real AWS.
+  if (emulator.resolveAttribute || real.resolveAttribute) {
+    provider.resolveAttribute = async (logicalId, resourceType, physicalId, attribute) => {
+      const fromReal = lastServed?.realSideLogicalIds?.includes(logicalId) === true;
+      if (!fromReal) {
+        return emulator.resolveAttribute
+          ? emulator.resolveAttribute(logicalId, resourceType, physicalId, attribute)
+          : { reason: 'the AWS Emulator side cannot read attributes back', notAttempted: true };
+      }
+      const realRecord = Object.hasOwn(lastReal?.resources ?? {}, logicalId)
+        ? lastReal?.resources[logicalId]
+        : undefined;
+      if (
+        !real.resolveAttribute ||
+        realRecord?.resourceType !== resourceType ||
+        realRecord.physicalId !== physicalId
+      ) {
+        return { reason: 'the real AWS record of the resource is not the one substituted' };
+      }
+      return real.resolveAttribute(logicalId, resourceType, realRecord.physicalId, attribute);
+    };
+  }
   // The real side's SSM client routes per service (`service: 'SSM'`): the
   // emulator unless SSM is excepted for the workload.
   if (real.resolveTemplateSsmParameters) {
@@ -782,6 +809,10 @@ export function withRealSideRoleLookups(
   }
   if (emulator.resolveTemplateSsmParameters) {
     provider.resolveTemplateSsmParameters = emulator.resolveTemplateSsmParameters.bind(emulator);
+  }
+  // Every record is the emulator copy's, so is every attribute read back.
+  if (emulator.resolveAttribute) {
+    provider.resolveAttribute = emulator.resolveAttribute.bind(emulator);
   }
   if (emulator.getLastLoadError) {
     provider.getLastLoadError = emulator.getLastLoadError.bind(emulator);

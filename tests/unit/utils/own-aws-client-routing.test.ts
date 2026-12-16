@@ -35,6 +35,7 @@ const CLIENT_NAME = /^[A-Z][A-Za-z0-9_$]*Client$/;
 /** The SDK package of every client class cdk-local constructs. */
 const CLIENT_PACKAGES: Readonly<Record<string, string>> = {
   BedrockAgentCoreControlClient: '@aws-sdk/client-bedrock-agentcore-control',
+  CloudControlClient: '@aws-sdk/client-cloudcontrol',
   CloudFormationClient: '@aws-sdk/client-cloudformation',
   CloudFrontClient: '@aws-sdk/client-cloudfront',
   CloudFrontKeyValueStoreClient: '@aws-sdk/client-cloudfront-keyvaluestore',
@@ -70,6 +71,8 @@ const NOT_PER_SERVICE: Readonly<Record<string, string>> = {
     "--from-cfn-stack's real side (deployed-function env fallback, execution role)",
   'src/local/cfn-local-state-provider.ts#BedrockAgentCoreControlClient':
     "--from-cfn-stack's real side (deployed AgentCore runtime role)",
+  'src/local/cfn-local-state-provider.ts#CloudControlClient':
+    "--from-cfn-stack's real side (Fn::GetAtt read-back, #1063); the emulator side passes an endpointOverride",
 };
 
 const SERVICE_ARG = /\bservice:\s*'([^']*)'/g;

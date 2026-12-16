@@ -20,10 +20,9 @@ import {
 } from './intrinsic-image.js';
 import {
   containsCrossStackIntrinsic,
-  substituteAgainstState,
-  substituteAgainstStateAsync,
   resolveWithSensitivity,
   resolveWithSensitivityAsync,
+  substituteWithSensitivity,
   type CrossStackResolver,
   type StateSubstitutionResult,
   type SubstitutionContext,
@@ -34,7 +33,14 @@ import {
   crossStackSecretValueFromReason,
   watchResolved,
 } from './cross-stack-secret-check.js';
-import { getAttReads, isSecretCapableGetAtt } from './secret-attributes.js';
+import {
+  getAttReads,
+  isSecretCapableGetAtt,
+  readsSecretCapableAttribute,
+} from './secret-attributes.js';
+import { prefetchStateAttributes } from './state-attribute-readback.js';
+import type { LocalStateProvider } from './local-state-provider.js';
+import type { ResourceState } from '../types/state.js';
 import {
   DynamicReferenceResolver,
   containsDynamicReference,
@@ -45,6 +51,7 @@ import { parseEcrRegistryHost } from './ecr-uri.js';
 import { defineOwnKey } from '../utils/own-keys.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { displayIdent } from '../utils/ident-display.js';
+import { isIamRoleArn } from '../utils/role-arn.js';
 
 /**
  * Result of resolving a `cdkl run-task <target>` argument back to a
@@ -502,6 +509,100 @@ function containerArgvElements(c: Record<string, unknown>): unknown[] {
       : undefined,
   ];
   return lists.flatMap((l) => (Array.isArray(l) ? (l as unknown[]) : []));
+}
+
+/** Which containers {@link prefetchEcsStateAttributes} reads for. */
+export interface EcsPrefetchScope {
+  /** Only these task definitions (logical IDs); every one when absent. */
+  taskDefinitions?: ReadonlySet<string> | undefined;
+  /** Only the containers this accepts (by name); every one when absent. */
+  container?: ((name: string) => boolean) | undefined;
+}
+
+/**
+ * `resources` with the `Fn::GetAtt` attributes `stack`'s ECS containers
+ * substitute read back through `provider` (go-to-k/cdk-local#1063): every
+ * `Environment[].Value`, `Secrets[].ValueFrom` and argv element
+ * (`Command` / `EntryPoint` / `HealthCheck.Command`) of the containers `scope`
+ * selects. An argv element that reads a secret-capable attribute is left out:
+ * it is refused before substitution (`secretAttributeRead`), so its value is
+ * never needed. The image, task role and volume paths are not read back: each
+ * resolves from the record's physical ID. Returns `resources` itself when
+ * nothing is read.
+ */
+export async function prefetchEcsStateAttributes(
+  provider: LocalStateProvider | undefined,
+  resources: Record<string, ResourceState>,
+  stack: StackInfo,
+  scope: EcsPrefetchScope = {}
+): Promise<Record<string, ResourceState>> {
+  if (!provider?.resolveAttribute) return resources;
+  const values: unknown[] = [];
+  for (const [logicalId, resource] of Object.entries(stack.template.Resources ?? {})) {
+    if (resource?.Type !== 'AWS::ECS::TaskDefinition') continue;
+    if (scope.taskDefinitions && !scope.taskDefinitions.has(logicalId)) continue;
+    const defs = resource.Properties?.['ContainerDefinitions'];
+    if (!Array.isArray(defs)) continue;
+    for (const def of defs as unknown[]) {
+      if (!def || typeof def !== 'object') continue;
+      const c = def as Record<string, unknown>;
+      if (scope.container && !(typeof c['Name'] === 'string' && scope.container(c['Name']))) {
+        continue;
+      }
+      for (const key of ['Environment', 'Secrets'] as const) {
+        const entries = c[key];
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries as unknown[]) {
+          if (!entry || typeof entry !== 'object') continue;
+          values.push(
+            (entry as Record<string, unknown>)[key === 'Environment' ? 'Value' : 'ValueFrom']
+          );
+        }
+      }
+      for (const element of containerArgvElements(c)) {
+        if (!readsSecretCapableAttribute(element, resources)) values.push(element);
+      }
+    }
+  }
+  return prefetchStateAttributes(provider, resources, values);
+}
+
+/**
+ * The task definition(s) an ECS command `target` names in `stack`: the task
+ * definition itself (`run-task`), or the one a service references
+ * (`start-service` / `start-alb`). `undefined` when the target does not
+ * resolve here; the caller then reads for every task definition (the resolver
+ * reports the miss itself). Never throws.
+ */
+export function ecsTargetTaskDefinitions(
+  target: string | undefined,
+  stack: StackInfo
+): ReadonlySet<string> | undefined {
+  if (target === undefined) return undefined;
+  try {
+    const parsed = parseEcsTarget(target);
+    const resources = stack.template.Resources ?? {};
+    const ids = parsed.isPath
+      ? resolveCdkPathToLogicalIds(parsed.pathOrId, buildCdkPathIndex(stack.template)).map(
+          (r) => r.logicalId
+        )
+      : [parsed.pathOrId];
+    const out = new Set<string>();
+    for (const id of ids) {
+      const resource = Object.hasOwn(resources, id) ? resources[id] : undefined;
+      if (resource?.Type === 'AWS::ECS::TaskDefinition') out.add(id);
+      if (resource?.Type === 'AWS::ECS::Service') {
+        const ref = (resource.Properties?.['TaskDefinition'] as { Ref?: unknown } | undefined)?.Ref;
+        if (typeof ref === 'string') out.add(ref);
+        else if (typeof resource.Properties?.['TaskDefinition'] === 'string') {
+          out.add(resource.Properties['TaskDefinition'] as string);
+        }
+      }
+    }
+    return out.size > 0 ? out : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1050,8 +1151,13 @@ function parseContainerDefinition(
       // parameters; without it, drop the secret and warn — the user's
       // workaround is `fromSecretCompleteArn` (literal ARN at synth time).
       if (subContext) {
-        const sub = substituteAgainstState(valueFromRaw, subContext);
+        const { result: sub, sensitive } = substituteWithSensitivity(valueFromRaw, subContext);
         if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
+          const refused = sensitiveValueFromReason(sensitive, sub.value);
+          if (refused !== undefined) {
+            droppedSecretKeys.push({ key: sName, reason: refused });
+            continue;
+          }
           secrets.push({ name: sName, valueFrom: sub.value });
           continue;
         }
@@ -1334,6 +1440,23 @@ const SECRET_POINTER_ARN =
 
 function isSecretPointerArn(value: string): boolean {
   return SECRET_POINTER_ARN.test(value);
+}
+
+/**
+ * Why a `Secrets` `ValueFrom` that resolved to `value` is refused, or
+ * `undefined` to keep it (go-to-k/cdk-local#1063). A `ValueFrom` built from a
+ * sensitive value ({@link substituteWithSensitivity}: a secret-capable
+ * attribute such as a nested stack output, or a sensitive parameter) is kept
+ * only when it is a Secrets Manager / SSM ARN, a pointer: anything else may be
+ * the secret itself, which the secrets resolver would echo in its error. The
+ * reason never quotes the value.
+ */
+function sensitiveValueFromReason(sensitive: boolean, value: string): string | undefined {
+  if (!sensitive || isSecretPointerArn(value)) return undefined;
+  return (
+    'its ValueFrom is built from a value that is or may be a secret and did not resolve to a ' +
+    'Secrets Manager or SSM parameter ARN, so it is not used (the value is not shown)'
+  );
 }
 
 /**
@@ -1875,7 +1998,17 @@ function resolveVolumeSourcePath(
         `Pass --from-state to substitute it against the deployed state + AWS pseudo parameters.`
     );
   }
-  const sub = substituteAgainstState(raw, subContext);
+  // A host path lands on the `docker run -v` argv and in this module's
+  // messages: one built from a sensitive value (a secret-capable attribute or
+  // a sensitive parameter) is refused, as an argv element's is
+  // (go-to-k/cdk-local#1063). The value is never quoted.
+  const { result: sub, sensitive } = substituteWithSensitivity(raw, subContext);
+  if (sensitive) {
+    throw new EcsTaskResolutionError(
+      `Task ${displayIdent(taskLogicalId)} Volumes[${idx}] ${displayIdent(volumeName)} Host.SourcePath is built ` +
+        'from a value that is or may be a secret, which would put it on the docker run command line; use a literal path.'
+    );
+  }
   if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
     return sub.value;
   }
@@ -2081,11 +2214,26 @@ function resolveRoleArn(
   // as the existing Ref-to-missing-resource path.
   if ('Fn::Join' in obj || 'Fn::Sub' in obj) {
     if (!subContext) return {};
-    const sub = substituteAgainstState(value, subContext);
-    if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
-      return { arn: sub.value };
+    // A role ARN is printed (the assume line, its errors), so a secret must
+    // not build one (go-to-k/cdk-local#1063):
+    //   - a certain secret (a sensitive parameter, a credential attribute) is
+    //     refused whatever the shape: a role NAME can embed it;
+    //   - a value only SUSPECTED (any custom-resource attribute, a nested
+    //     stack output) is used when the result is a well-formed IAM role
+    //     ARN — the normal shape of a custom resource that creates or looks
+    //     up a role — and refused otherwise.
+    // A refused value is not used, and never printed.
+    const {
+      result: sub,
+      sensitive,
+      certainlySecret,
+    } = substituteWithSensitivity(value, subContext);
+    if (sub.kind !== 'literal' || typeof sub.value !== 'string' || sub.value.length === 0) {
+      return {};
     }
-    return {};
+    if (certainlySecret) return {};
+    if (sensitive && !isIamRoleArn(sub.value)) return {};
+    return { arn: sub.value };
   }
 
   return {};
@@ -2382,7 +2530,10 @@ export async function applyCrossStackResolverToTask(
           ownState ? withContainerState(secretContext, ownState) : secretContext,
           producerSecrets
         );
-        const sub = await substituteAgainstStateAsync(valueFromRaw, watched.context);
+        const { result: sub, consumedSensitive } = await resolveWithSensitivityAsync(
+          valueFromRaw,
+          watched.context
+        );
         // A producer's secret is no ARN, and the secrets resolver would name it
         // in its lookup line: it stays dropped, with this reason (go-to-k/cdkd#6339).
         // A value that could not be checked but IS a well-formed Secrets
@@ -2406,6 +2557,11 @@ export async function applyCrossStackResolverToTask(
           continue;
         }
         if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
+          const refused = sensitiveValueFromReason(consumedSensitive, sub.value);
+          if (refused !== undefined) {
+            redropSecret(task, container, containerName, sName, refused);
+            continue;
+          }
           container.secrets.push({ name: sName, valueFrom: sub.value });
           resolvedSecretNames.add(sName);
         }

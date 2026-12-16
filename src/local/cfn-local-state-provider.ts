@@ -18,18 +18,15 @@
  *     map built from `ListStackResources.StackResourceSummaries[]` (one
  *     entry per `(LogicalResourceId, PhysicalResourceId, ResourceType)`
  *     tuple).
- *   - `Fn::GetAtt: [<LogicalId>, <Attr>]` → not resolvable from
- *     `ListStackResources` (which returns physical IDs only, no
- *     per-attribute values). For a Lambda function's OWN env vars this
- *     gap is closed by {@link CfnLocalStateProvider.resolveDeployedFunctionEnv}:
- *     because `--from-cfn-stack` means the consumer function is itself
- *     deployed, CloudFormation already resolved every intrinsic (incl.
- *     `Fn::GetAtt <Sibling>.Arn`) into the function's
- *     `Environment.Variables` at deploy time, so the env-substitution
- *     layer reads the concrete value back via
- *     `lambda:GetFunctionConfiguration`. Intrinsic values that are NOT a
- *     consumer-Lambda env var (e.g. an ECS container env entry) still
- *     warn-and-drop and can be overridden via `--env-vars`.
+ *   - `Fn::GetAtt: [<LogicalId>, <Attr>]` → not in `ListStackResources`
+ *     (physical IDs only). A command reads each uncaptured attribute it
+ *     substitutes back through {@link CfnLocalStateProvider.resolveAttribute}
+ *     (Cloud Control `GetResource`, go-to-k/cdk-local#1063). A Lambda's own
+ *     env var the read-back cannot answer falls back to
+ *     {@link CfnLocalStateProvider.resolveDeployedFunctionEnv}
+ *     (`lambda:GetFunctionConfiguration`): CloudFormation resolved every
+ *     intrinsic into the deployed function's `Environment.Variables`. What
+ *     neither answers warns and drops, overridable via `--env-vars`.
  *   - `Fn::ImportValue: <exportName>` → resolved via `ListExports`
  *     (paginated). Same-region only — CFn exports are region-scoped.
  *   - `Fn::GetStackOutput` → rejected with a clear pointer that the
@@ -66,9 +63,11 @@ import {
   CloudFormationClient,
   DescribeStackResourceCommand,
   DescribeStacksCommand,
+  DescribeTypeCommand,
   ListExportsCommand,
   ListStackResourcesCommand,
 } from '@aws-sdk/client-cloudformation';
+import { CloudControlClient, GetResourceCommand } from '@aws-sdk/client-cloudcontrol';
 import { LambdaClient, GetFunctionConfigurationCommand } from '@aws-sdk/client-lambda';
 import {
   BedrockAgentCoreControlClient,
@@ -88,7 +87,13 @@ import type { ResolvedSsmParameters } from './ssm-parameter-resolver.js';
 import type { CloudFormationTemplate } from '../types/resource.js';
 import type { ResourceState } from '../types/state.js';
 import type { CrossStackResolver, JudgedCrossStackValue } from './state-resolver.js';
-import type { LocalStateProvider, LocalStateRecord } from './local-state-provider.js';
+import type {
+  AttributeReadback,
+  LocalStateProvider,
+  LocalStateRecord,
+} from './local-state-provider.js';
+import { isCustomResourceType } from './secret-attributes.js';
+import { attributeFromModel, cloudControlIdentifierFor } from './state-attribute-readback.js';
 import { CfnProducerSecretJudge, type CfnExportEntry } from './cfn-producer-secrets.js';
 
 export interface CfnLocalStateProviderOptions {
@@ -186,6 +191,21 @@ export class CfnLocalStateProvider implements LocalStateProvider {
   // never need the deployed-role fallback for an AgentCore Runtime
   // don't open a needless client.
   private agentCoreControlClient: BedrockAgentCoreControlClient | undefined;
+  // The Cloud Control client is constructed lazily on the first
+  // `resolveAttribute` call that reaches `GetResource`, so a run whose
+  // `Fn::GetAtt`s all resolve (or that has none) opens no client.
+  private cloudControlClient: CloudControlClient | undefined;
+  // `resolveAttribute` caches (go-to-k/cdk-local#1063), single-flight: one
+  // `DescribeType` per type for the run, one `GetResource` per resource and
+  // one `DescribeStacks` per nested stack per `load()` (a reload re-reads, so
+  // a changed attribute or nested output is not served stale). A failed AWS
+  // call is not cached: the next ask retries it.
+  private readonly typeIdentities = new Map<string, Promise<TypeIdentity | ReadFailure>>();
+  private readonly resourceModels = new Map<string, Promise<ResourceModel | ReadFailure>>();
+  private readonly nestedStackOutputs = new Map<
+    string,
+    Promise<{ outputs: Record<string, string> } | ReadFailure>
+  >();
   private readonly clientOptions: { region: string; profile?: string };
   private readonly endpointOverride: AwsEndpointOverride | undefined;
   private readonly workload: AwsEmulatorWorkload | undefined;
@@ -306,6 +326,193 @@ export class CfnLocalStateProvider implements LocalStateProvider {
       });
     }
     return this.ssmClient;
+  }
+
+  private getCloudControlClient(): CloudControlClient {
+    if (this.disposed) {
+      throw new Error('CfnLocalStateProvider used after dispose()');
+    }
+    if (!this.cloudControlClient) {
+      // Same side, region and profile as the CloudFormation client: the
+      // resource is read where the stack was (the emulator side of mixed mode
+      // passes its endpoint override, the real side none).
+      this.cloudControlClient = new CloudControlClient({
+        ...workloadClientConfig({ profile: this.clientOptions.profile }),
+        ...this.overrideClientConfig(),
+        region: this.region,
+        ...(this.clientOptions.profile !== undefined && { profile: this.clientOptions.profile }),
+      });
+    }
+    return this.cloudControlClient;
+  }
+
+  /**
+   * Read one `Fn::GetAtt` attribute of a deployed resource the
+   * `ListStackResources` record does not carry (go-to-k/cdk-local#1063). See
+   * {@link LocalStateProvider.resolveAttribute}.
+   *
+   * - A nested stack's `Outputs.<Name>`: `DescribeStacks` on the nested stack.
+   * - A custom resource: not readable (its handler returned the attributes).
+   * - Anything else: Cloud Control `GetResource`, the identifier picked by
+   *   {@link cloudControlIdentifierFor} from the type's schema
+   *   (`DescribeType`), the attribute read from the returned model.
+   *
+   * Every failure is a `{ reason }`; never throws (but after `dispose()`).
+   */
+  public async resolveAttribute(
+    logicalId: string,
+    resourceType: string,
+    physicalId: string,
+    attribute: string
+  ): Promise<AttributeReadback> {
+    if (this.disposed) {
+      throw new Error('CfnLocalStateProvider used after dispose()');
+    }
+    if (isCustomResourceType(resourceType)) {
+      return {
+        reason: "a custom resource's attributes come from its handler and cannot be read back",
+      };
+    }
+    if (resourceType === 'AWS::CloudFormation::Stack' && attribute.startsWith('Outputs.')) {
+      return this.nestedStackOutput(physicalId, attribute.slice('Outputs.'.length));
+    }
+    const key = `${logicalId}\0${resourceType}\0${physicalId}`;
+    let pending = this.resourceModels.get(key);
+    if (!pending) {
+      pending = this.readResourceModel(resourceType, physicalId);
+      this.cacheUnlessFailed(this.resourceModels, key, pending);
+    }
+    const read = await pending;
+    if ('reason' in read) return { reason: read.reason };
+    const value = attributeFromModel(read.model, attribute);
+    if (value === undefined) {
+      return {
+        reason: `the Cloud Control model of ${displayIdent(resourceType)} has no ${displayIdent(attribute)}`,
+      };
+    }
+    return { value };
+  }
+
+  /**
+   * Cache `pending` under `key`, and drop it again when it settles as a failed
+   * AWS call (`{ reason, transient: true }`): a throttle or a network blip must
+   * not stick for the run. A deterministic skip (a composite identifier, an
+   * attribute the model lacks) stays cached.
+   */
+  private cacheUnlessFailed<T>(
+    cache: Map<string, Promise<T | { reason: string; transient?: boolean }>>,
+    key: string,
+    pending: Promise<T | { reason: string; transient?: boolean }>
+  ): void {
+    cache.set(key, pending);
+    void pending.then((result) => {
+      if (
+        typeof result === 'object' &&
+        result !== null &&
+        'transient' in result &&
+        result.transient === true &&
+        cache.get(key) === pending
+      ) {
+        cache.delete(key);
+      }
+    });
+  }
+
+  private async readResourceModel(
+    resourceType: string,
+    physicalId: string
+  ): Promise<ResourceModel | ReadFailure> {
+    const identity = await this.typeIdentity(resourceType);
+    if ('reason' in identity) return identity;
+    const decided = cloudControlIdentifierFor(resourceType, physicalId, identity);
+    if ('reason' in decided) return decided;
+    try {
+      const resp = await retryThrottled(() =>
+        this.getCloudControlClient().send(
+          new GetResourceCommand({ TypeName: resourceType, Identifier: decided.identifier })
+        )
+      );
+      const raw = resp.ResourceDescription?.Properties;
+      const model: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
+      if (model === null || typeof model !== 'object' || Array.isArray(model)) {
+        return { reason: 'Cloud Control GetResource returned no resource model' };
+      }
+      getLogger().debug(
+        `${this.label}: read ${displayIdent(resourceType)} ${flattenToOneLine(physicalId)} through Cloud Control`
+      );
+      return { model: model as Record<string, unknown> };
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        return { reason: 'Cloud Control GetResource returned a model that is not JSON' };
+      }
+      return {
+        reason: `Cloud Control GetResource failed: ${formatAwsErrorForWarn(err, 'Cloud Control GetResource')}`,
+        transient: true,
+      };
+    }
+  }
+
+  /** The type's provisioning type and schema `primaryIdentifier`, once per type. */
+  private typeIdentity(resourceType: string): Promise<TypeIdentity | ReadFailure> {
+    let pending = this.typeIdentities.get(resourceType);
+    if (!pending) {
+      pending = (async (): Promise<TypeIdentity | ReadFailure> => {
+        try {
+          const resp = await retryThrottled(() =>
+            this.getClient().send(
+              new DescribeTypeCommand({ Type: 'RESOURCE', TypeName: resourceType })
+            )
+          );
+          let primaryIdentifier: string[] = [];
+          if (typeof resp.Schema === 'string') {
+            const schema = JSON.parse(resp.Schema) as { primaryIdentifier?: unknown };
+            if (Array.isArray(schema.primaryIdentifier)) {
+              primaryIdentifier = schema.primaryIdentifier.filter(
+                (p): p is string => typeof p === 'string'
+              );
+            }
+          }
+          return { provisioningType: resp.ProvisioningType, primaryIdentifier };
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            return { reason: `the ${displayIdent(resourceType)} schema is not JSON` };
+          }
+          return {
+            reason: `CloudFormation DescribeType failed: ${formatAwsErrorForWarn(err, 'CloudFormation DescribeType')}`,
+            transient: true,
+          };
+        }
+      })();
+      this.cacheUnlessFailed(this.typeIdentities, resourceType, pending);
+    }
+    return pending;
+  }
+
+  /** `Outputs.<name>` of a nested stack, from `DescribeStacks` on its ARN. */
+  private async nestedStackOutput(stackArn: string, name: string): Promise<AttributeReadback> {
+    let pending = this.nestedStackOutputs.get(stackArn);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const resp = await retryThrottled(() =>
+            this.getClient().send(new DescribeStacksCommand({ StackName: stackArn }))
+          );
+          return { outputs: buildOutputsMap(resp.Stacks?.[0]?.Outputs ?? []) };
+        } catch (err) {
+          return {
+            reason: `CloudFormation DescribeStacks failed: ${formatAwsErrorForWarn(err, 'CloudFormation DescribeStacks (nested stack outputs)')}`,
+            transient: true,
+          };
+        }
+      })();
+      this.cacheUnlessFailed(this.nestedStackOutputs, stackArn, pending);
+    }
+    const read = await pending;
+    if ('reason' in read) return { reason: read.reason };
+    if (!Object.hasOwn(read.outputs, name)) {
+      return { reason: `the nested stack has no output ${displayIdent(name)}` };
+    }
+    return { value: read.outputs[name] };
   }
 
   /**
@@ -517,6 +724,9 @@ export class CfnLocalStateProvider implements LocalStateProvider {
     // Clear any stale failure detail from a previous call so
     // `getLastLoadError()` only reflects this invocation's outcome.
     this.lastLoadError = undefined;
+    // A new load is a new snapshot of the stack: attributes are read afresh.
+    this.resourceModels.clear();
+    this.nestedStackOutputs.clear();
 
     let stackName: string;
     try {
@@ -716,15 +926,84 @@ export class CfnLocalStateProvider implements LocalStateProvider {
       this.agentCoreControlClient.destroy();
       this.agentCoreControlClient = undefined;
     }
+    if (this.cloudControlClient) {
+      this.cloudControlClient.destroy();
+      this.cloudControlClient = undefined;
+    }
   }
+}
+
+/** What `DescribeType` says about a type's Cloud Control identifier. */
+interface TypeIdentity {
+  provisioningType?: string | undefined;
+  primaryIdentifier: string[];
+}
+
+/**
+ * Error names AWS uses for a throttled call. `DescribeType` and Cloud Control
+ * have low per-account rates shared with every other session on the account,
+ * so a read-back call that the SDK's own (standard, 3-attempt) retries could
+ * not get through is retried here with a longer backoff before it fails.
+ */
+const THROTTLING_ERRORS = new Set([
+  'Throttling',
+  'ThrottlingException',
+  'ThrottledException',
+  'TooManyRequestsException',
+  'RequestLimitExceeded',
+  'RequestThrottled',
+  'RequestThrottledException',
+]);
+
+function isThrottled(err: unknown): boolean {
+  const e = err as { name?: unknown; $retryable?: { throttling?: unknown } } | undefined;
+  return (
+    (typeof e?.name === 'string' && THROTTLING_ERRORS.has(e.name)) ||
+    e?.$retryable?.throttling === true
+  );
+}
+
+/** Backoff before each retry of a throttled read-back call (ms; jittered up to 2x). */
+export const READBACK_THROTTLE_BACKOFF_MS: readonly number[] = [500, 1000, 2000, 4000, 8000];
+
+/**
+ * `call()`, retried after {@link READBACK_THROTTLE_BACKOFF_MS} while it fails
+ * throttled (go-to-k/cdk-local#1063). Any other error, or a throttle past the
+ * last backoff, is thrown as it is.
+ */
+export async function retryThrottled<T>(
+  call: () => Promise<T>,
+  backoffMs: readonly number[] = READBACK_THROTTLE_BACKOFF_MS
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await call();
+    } catch (err) {
+      const wait = backoffMs[attempt];
+      if (wait === undefined || !isThrottled(err)) throw err;
+      await new Promise((r) => setTimeout(r, wait + Math.floor(Math.random() * wait)));
+    }
+  }
+}
+
+/** Why a read failed; `transient` for a failed AWS call, retried on the next ask. */
+interface ReadFailure {
+  reason: string;
+  transient?: boolean;
+}
+
+/** A Cloud Control resource model (`GetResource`'s `Properties`, parsed). */
+interface ResourceModel {
+  model: Record<string, unknown>;
 }
 
 /**
  * Build the synthetic per-logical-id resource map from
  * `ListStackResources` output. Each `ResourceState` carries the
  * physical id (covers `Ref`) and the resource type; `attributes` is
- * left empty per issue #606's (a) recommendation — the warn-and-drop
- * policy on unresolvable `Fn::GetAtt` is the v1 contract. The other
+ * left empty: `ListStackResources` returns none, and the attributes a
+ * command substitutes are read back on demand
+ * ({@link CfnLocalStateProvider.resolveAttribute}). The other
  * `ResourceState` fields (`properties`, `dependencies`, etc.) are
  * also left empty since the substituter doesn't read them.
  *

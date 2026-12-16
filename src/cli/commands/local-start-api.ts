@@ -80,7 +80,8 @@ import {
 } from '../../local/embed-config.js';
 import type { StackInfo } from '../../synthesis/assembly-reader.js';
 import type { TemplateResource } from '../../types/resource.js';
-import type { StackState } from '../../types/state.js';
+import type { ResourceState, StackState } from '../../types/state.js';
+import { prefetchStateAttributes } from '../../local/state-attribute-readback.js';
 import {
   applyDeployedEnvFallback,
   substituteEnvVarsFromState,
@@ -2617,7 +2618,9 @@ export async function buildContainerSpec(args: {
   const plaintextKeys = new Set<string>();
   const deployedSecretKeys: string[] = [];
   if (stateBundle) {
-    const context: SubstitutionContext = { resources: stateBundle.state.resources };
+    const context: SubstitutionContext = {
+      resources: stateBundle.envResources ?? stateBundle.state.resources,
+    };
     if (stateBundle.pseudoParameters) {
       context.pseudoParameters = stateBundle.pseudoParameters;
     }
@@ -3937,6 +3940,13 @@ export function functionStateBundle(
 
 export interface StackStateBundle {
   state: StackState;
+  /**
+   * `state.resources` with the reachable functions' uncaptured `Fn::GetAtt`s
+   * read back (go-to-k/cdk-local#1063). Read ONLY by the env substitution:
+   * the authorizer settings resolve against `state.resources`, so a value
+   * read back for an env var never resolves (and is printed) there.
+   */
+  envResources?: Record<string, ResourceState>;
   /** The record's real-AWS side could not be read (`LocalStateRecord.realSideUnread`). */
   realSideUnread?: boolean;
   /** The record's provenance (`LocalStateRecord.realSideLogicalIds`). */
@@ -4212,6 +4222,16 @@ async function loadStackStateBundle(
     const loaded = await provider.load(stack.stackName, stack.region);
     if (!loaded) return undefined;
 
+    // `Fn::GetAtt`s the record did not capture, read back for the reachable
+    // functions' env (go-to-k/cdk-local#1063). Authorizer settings are not
+    // read back: a value resolved there can be printed.
+    const readValues: unknown[] = [];
+    for (const logicalId of args.lambdaIds) {
+      const env = getTemplateEnv(stack.template.Resources?.[logicalId] ?? {});
+      if (env) readValues.push(...Object.values(env));
+    }
+    const envResources = await prefetchStateAttributes(provider, loaded.resources, readValues);
+
     // Synthesize a `StackState` shape from the provider's
     // `LocalStateRecord` so the downstream `buildContainerSpec` path
     // (which reads `stateBundle.state.resources`) keeps working
@@ -4229,6 +4249,7 @@ async function loadStackStateBundle(
     };
     const bundle: StackStateBundle = {
       state: syntheticState,
+      ...(envResources !== loaded.resources && { envResources }),
       region: loaded.region,
       ...(loaded.realSideUnread === true && { realSideUnread: true }),
       ...(loaded.realSideLogicalIds !== undefined && {
@@ -4586,7 +4607,9 @@ export function addStartApiSpecificOptions(cmd: Command): Command {
             'in Lambda env vars with the deployed physical IDs / exports. ' +
             'Use for CDK apps deployed via the upstream CDK CLI (`cdk deploy`). ' +
             'Bare form uses the resolved stack name per routed stack; pass an explicit value when a single CFn stack should serve every routed stack. ' +
-            'Fn::GetAtt is warn-and-dropped in v1 (CFn ListStackResources does not return per-attribute values).'
+            'Fn::GetAtt is read from the deployed resource through Cloud Control (cloudformation:GetResource + DescribeType, ' +
+            'plus the service read permission), else from the deployed function env (lambda:GetFunctionConfiguration); ' +
+            'one neither answers is warn-and-dropped with the cause.'
         )
       )
       .addOption(

@@ -219,3 +219,25 @@ describe('createEmulatorStateDetector', () => {
     expect(late.dispose).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('createEmulatorStateDetector Fn::GetAtt read-back (#1063)', () => {
+  it('delegates to the copy read, or reports nothing attempted when that source has no read-back', async () => {
+    const withReadback = {
+      ...fake('cfn', () => true),
+      resolveAttribute: vi.fn(async () => ({ value: 'arn:emu' })),
+    };
+    const d = createEmulatorStateDetector([candidate('--from-cfn-stack', withReadback)], LABEL);
+    await d.load('S', 'us-east-1');
+    expect(await d.resolveAttribute!('T', 'AWS::DynamoDB::Table', 'cfn', 'Arn')).toEqual({
+      value: 'arn:emu',
+    });
+    expect(withReadback.resolveAttribute).toHaveBeenCalledWith('T', 'AWS::DynamoDB::Table', 'cfn', 'Arn');
+
+    const host = createEmulatorStateDetector([candidate('--from-state', fake('host', () => true))], LABEL);
+    await host.load('S', 'us-east-1');
+    expect(await host.resolveAttribute!('T', 'AWS::DynamoDB::Table', 'host', 'Arn')).toEqual({
+      reason: expect.any(String),
+      notAttempted: true,
+    });
+  });
+});

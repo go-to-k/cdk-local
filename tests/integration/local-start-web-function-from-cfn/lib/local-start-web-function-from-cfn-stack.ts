@@ -60,9 +60,9 @@ export interface WebFunctionConsumerStackProps extends cdk.StackProps {
  *   deployed physical id (the CloudFormation-generated parameter name).
  * - `IMPORTED_VALUE` — `Fn::ImportValue` of the producer's export: resolved
  *   through `ListExports`.
- * - `GETATT_VALUE` — `Fn::GetAtt` of the execution role's `Arn`: NOT resolved
- *   (ListStackResources returns physical ids only, and start-web-function
- *   does not fall back to a Lambda API lookup), so it is warned and dropped.
+ * - `GETATT_VALUE` — `Fn::GetAtt` of the execution role's `Arn`: not in
+ *   ListStackResources, read back from the role through Cloud Control
+ *   (go-to-k/cdk-local#1063).
  *
  * The execution role trusts the account root as well as Lambda, so a bare
  * `--assume-role` (resolving the GetAtt ExecutionRoleArn by the role's

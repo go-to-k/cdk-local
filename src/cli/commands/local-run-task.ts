@@ -52,6 +52,8 @@ import {
   resolveEcsTaskTarget,
   type EcsImageResolutionContext,
   type ResolvedEcsTask,
+  ecsTargetTaskDefinitions,
+  prefetchEcsStateAttributes,
 } from '../../local/ecs-task-resolver.js';
 import type { StackInfo } from '../../synthesis/assembly-reader.js';
 import {
@@ -71,6 +73,7 @@ import {
   isBareAssumeRole,
   resolveEcsAssumeRoleOption,
   loadMixedModeContainerStates,
+  sharedEcsPrefetchScope,
   taskRoleRecordIsEmulatorSide,
   warnIfTaskRoleIsLogicalId,
   type StateProviderForWorkload,
@@ -338,7 +341,8 @@ async function localRunTaskCommand(
       candidate,
       stateProvider,
       options,
-      stateProviderFor
+      stateProviderFor,
+      resolvedTarget
     );
     const task = resolveEcsTaskTarget(resolvedTarget, stacks, imageContext);
     // Issue #388 / go-to-k/cdkd#8418 — decide the `--image-override`
@@ -762,7 +766,9 @@ export async function buildEcsImageResolutionContext(
    * whose own `--env-vars` section routes other services reads its own names
    * (#905). Omitted, every container reads `stateProvider`'s.
    */
-  stateProviderFor?: StateProviderForWorkload
+  stateProviderFor?: StateProviderForWorkload,
+  /** The command's target: only its task definition's attributes are read back (#1063). */
+  target?: string
 ): Promise<EcsImageResolutionContext | undefined> {
   const logger = getLogger();
   if (!candidate) return undefined;
@@ -829,7 +835,16 @@ export async function buildEcsImageResolutionContext(
   if (stateProvider && wantsState) {
     const loaded = await stateProvider.load(candidate.stackName, candidate.region);
     if (loaded) {
-      ctx.stateResources = loaded.resources;
+      // `Fn::GetAtt`s the record did not capture, read back for the values the
+      // containers substitute (go-to-k/cdk-local#1063).
+      ctx.stateResources = needs.needsEnvOrSecretSubstitution
+        ? await prefetchEcsStateAttributes(
+            stateProvider,
+            loaded.resources,
+            candidate,
+            sharedEcsPrefetchScope(candidate, target)
+          )
+        : loaded.resources;
       ctx.stateRegion = loaded.region;
       if (loaded.realSideLogicalIds !== undefined) {
         ctx.stateRealSideLogicalIds = loaded.realSideLogicalIds;
@@ -864,7 +879,12 @@ export async function buildEcsImageResolutionContext(
       }
     }
     if (needs.needsEnvOrSecretSubstitution && stateProviderFor) {
-      await loadMixedModeContainerStates(ctx, candidate, stateProviderFor);
+      await loadMixedModeContainerStates(
+        ctx,
+        candidate,
+        stateProviderFor,
+        ecsTargetTaskDefinitions(target, candidate)
+      );
     }
   } else if (!stateProvider && needs.needsStateResources) {
     // Issue #847 — `--image-override` can replace a same-stack ECR image, so
@@ -1353,9 +1373,8 @@ export function addRunTaskSpecificOptions(cmd: Command): Command {
           'in container env vars / secrets / image URIs with the deployed physical IDs / exports. ' +
           'Use for CDK apps deployed via the upstream CDK CLI (`cdk deploy`). ' +
           `Bare form uses the ${getEmbedConfig().binaryName} stack name; pass an explicit value when the CFn stack name differs. ` +
-          'Fn::GetAtt in container Environment[].Value is warn-and-dropped: CFn ListStackResources does not return per-attribute values, ' +
-          'and unlike Lambda (where `cdkl invoke --from-cfn-stack` recovers Fn::GetAtt from the deployed function via lambda:GetFunctionConfiguration), ' +
-          'no ECS-side equivalent resolves attributes off a deployed task / service.'
+          'Fn::GetAtt in container env vars / secrets / Command elements is read from the deployed resource through Cloud Control ' +
+          '(cloudformation:GetResource + DescribeType, plus the service read permission); one that cannot be read is warn-and-dropped with the cause.'
       )
     )
     .addOption(
