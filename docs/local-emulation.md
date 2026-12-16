@@ -520,6 +520,11 @@ The rules:
   same rule, by the workload they belong to: the ECR image token (and so the
   `docker pull`) by `AWS_ENDPOINT_URL_ECR`, an AgentCore `fromS3` code bundle
   by `AWS_ENDPOINT_URL_S3`, a literal layer ARN by `AWS_ENDPOINT_URL_LAMBDA`.
+  On either route, a value named by its ARN (an ECS container's `Secrets`
+  `ValueFrom`, a `{{resolve:...}}` reference to a full ARN) is read in the
+  ARN's region, as ECS reads a task secret, not in your default region; a
+  `{{resolve:...}}` reference by name is read in the region of the stack that
+  holds it.
   Unmarked, they come from the emulator, where the stack was deployed; marked,
   from real AWS with your real identity (`--ecr-role-arn` /
   `--layer-role-arn` apply there as without `--aws-emulator`). An ECR image
