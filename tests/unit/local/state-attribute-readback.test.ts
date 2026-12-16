@@ -423,3 +423,34 @@ describe('the assembled reference, not the template text, decides (#1063 round 3
   });
 });
 
+describe('a cross-stack value resolved from a dynamic reference counts as sensitive (#1063 round 5)', () => {
+  const context = (plaintext: string) => ({
+    resources: {},
+    consumerRegion: 'us-east-1',
+    crossStackResolver: {
+      resolveImport: async () => '{{resolve:ssm:/shared/part}}',
+      resolveGetStackOutput: async () => undefined,
+    },
+    resolveDynamicReferences: async () => plaintext,
+  });
+
+  it('refuses a reference the template completes around the resolved plaintext', async () => {
+    const value = {
+      'Fn::Join': ['', [{ 'Fn::ImportValue': 'X' }, 'olve:secretsmanager:a:SecretString:b}}']],
+    };
+    const out = await substituteEnvVarsFromStateAsync({ K: value }, context('{{res'));
+    expect(out.env['K']).toBeUndefined();
+    expect(out.audit.unresolved[0]!.reason).toMatch(/dynamic reference/);
+  });
+
+  it('serves the resolved plaintext whole, token text and all', async () => {
+    const plaintext = 'p-{{resolve:secretsmanager:a:SecretString:b}}';
+    const out = await substituteEnvVarsFromStateAsync(
+      { K: { 'Fn::ImportValue': 'X' } },
+      context(plaintext)
+    );
+    expect(out.env['K']).toBe(plaintext);
+    expect(out.audit.sensitiveKeys).toEqual(['K']);
+  });
+});
+

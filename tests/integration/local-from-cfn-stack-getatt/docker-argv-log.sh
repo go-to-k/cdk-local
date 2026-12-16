@@ -10,7 +10,8 @@
 #     ever touched. Only what docker actually CREATED is recorded, by its ID,
 #     never by name: the ID `create` / `run -d` / `network create` returns, and
 #     for a foreground `run` the ID docker writes to its `--cidfile` (injected
-#     when the caller passed none) once the container exists. A create that
+#     when the caller passed none) once the container exists; a caller's
+#     cidfile that existed before the call is never read. A create that
 #     fails (a name another session holds) writes no ID and records nothing.
 # Both files are temp files verify.sh deletes; they are never printed.
 set -euo pipefail
@@ -64,6 +65,9 @@ case "${1:-}" in
     # forwarded) and record the ID as soon as the file holds one.
     cid="$(cidfile_of "$@")"
     own_cid=0
+    # A caller's cidfile that already exists is not this call's: docker
+    # refuses to overwrite it, and its ID belongs to some other run.
+    if [ -n "${cid}" ] && [ -e "${cid}" ]; then exec docker "$@"; fi
     if [ -z "${cid}" ]; then
       cid="$(mktemp -u "${TMPDIR:-/tmp}/integ-cid.XXXXXX")"
       own_cid=1

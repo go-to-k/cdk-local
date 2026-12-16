@@ -1484,11 +1484,12 @@ const SENSITIVE_BUILT_REFERENCE: StateSubstitutionResult = {
 
 /**
  * The fail-closed rule (go-to-k/cdk-local#1063): a value that a sensitive
- * value contributed to (`sensitive`: a secret-capable `Fn::GetAtt` or a
- * sensitive parameter `Ref`) and that resolves to text holding `{{resolve:`
+ * value contributed to (`sensitive`: a secret-capable `Fn::GetAtt`, a
+ * sensitive parameter `Ref`, or a cross-stack value whose dynamic reference
+ * was resolved to plaintext) and that resolves to text holding `{{resolve:`
  * is refused — UNLESS the template is exactly one sensitive value served
- * whole (`Ref` / `Fn::GetAtt` alone: a SecureString whose own plaintext holds
- * such text is served as-is). Provenance through `Fn::Join` / `Fn::Split` /
+ * whole ({@link servedWhole}: a SecureString whose own plaintext holds such
+ * text is served as-is). Provenance through `Fn::Join` / `Fn::Split` /
  * `Fn::Select` is not tracked, so a sensitive SUBSTRING that merely contains
  * token text is refused too (a false positive no CDK app emits). Shared with
  * the nested-stack parameter pass.
@@ -1507,11 +1508,18 @@ export function sensitiveBuiltReference(
   );
 }
 
-/** A template value that is one `Ref` or `Fn::GetAtt`, nothing around it. */
+/**
+ * A template value that is one value reference and nothing around it: a `Ref`,
+ * a `Fn::GetAtt`, or a cross-stack `Fn::ImportValue` / `Fn::GetStackOutput`
+ * (a value its dynamic reference was resolved in, served whole).
+ */
 function servedWhole(template: unknown): boolean {
   if (template === null || typeof template !== 'object' || Array.isArray(template)) return false;
   const keys = Object.keys(template as Record<string, unknown>);
-  return keys.length === 1 && (keys[0] === 'Ref' || keys[0] === 'Fn::GetAtt');
+  return (
+    keys.length === 1 &&
+    ['Ref', 'Fn::GetAtt', 'Fn::ImportValue', 'Fn::GetStackOutput'].includes(keys[0]!)
+  );
 }
 
 /**
@@ -1524,11 +1532,10 @@ export async function resolveWithSensitivityAsync(
   value: unknown,
   context: SubstitutionContext
 ): Promise<{ result: StateSubstitutionResult; consumedSensitive: boolean }> {
+  // Every source counts for the token guard, a cross-stack value whose
+  // dynamic reference was resolved to plaintext included: that plaintext can
+  // hold part of a `{{resolve:` the template completes.
   let consumedSensitive = readsSecretCapableAttribute(value, context.resources);
-  // A parameter counts only when consumed; a dynamic reference resolved at the
-  // cross-stack boundary marks the value sensitive but is plaintext by then,
-  // so it never trips the token guard.
-  let parameterSensitive = consumedSensitive;
   const keyContext: SubstitutionContext =
     (!context.sensitiveParameters || context.sensitiveParameters.size === 0) &&
     !context.resolveDynamicReferences
@@ -1537,7 +1544,6 @@ export async function resolveWithSensitivityAsync(
           ...context,
           onSensitiveParameterConsumed: () => {
             consumedSensitive = true;
-            parameterSensitive = true;
           },
           onDynamicReferenceResolved: () => {
             consumedSensitive = true;
@@ -1545,7 +1551,7 @@ export async function resolveWithSensitivityAsync(
         };
   const sub = await substituteAgainstStateAsync(value, keyContext);
   return {
-    result: sensitiveBuiltReference(value, sub, parameterSensitive)
+    result: sensitiveBuiltReference(value, sub, consumedSensitive)
       ? SENSITIVE_BUILT_REFERENCE
       : sub,
     consumedSensitive,
