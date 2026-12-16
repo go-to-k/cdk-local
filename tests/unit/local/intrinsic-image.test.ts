@@ -154,6 +154,18 @@ describe('tryResolveImageFnJoin', () => {
     });
   });
 
+  it('reads only own records: a repository named like an Object.prototype key is still missing', () => {
+    const resources = { toString: { Type: 'AWS::ECR::Repository', Properties: {} } } as Record<
+      string,
+      TemplateResource
+    >;
+    const join = { 'Fn::Join': ['', [{ Ref: 'toString' }, ':latest']] };
+    expect(tryResolveImageFnJoin(join, resources, { stateResources: {} })).toEqual({
+      kind: 'needs-state',
+      repoLogicalId: 'toString',
+    });
+  });
+
   it('keeps unsupported-join when the record is present but the walk still fails', () => {
     // A present record with no pseudo parameters: the Arn cannot be synthesized.
     const ctx: ImageResolutionContext = {

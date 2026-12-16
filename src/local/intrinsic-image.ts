@@ -528,12 +528,12 @@ function resolveImageIntrinsicAny(
     }
     const refResource = resources[arg];
     if (refResource?.Type !== 'AWS::ECR::Repository') return undefined;
-    const stateEntry = context?.stateResources?.[arg];
-    if (!stateEntry) {
-      if (context?.stateResources) missingRecords?.push(arg);
+    const stateResources = context?.stateResources;
+    if (!stateResources || !Object.hasOwn(stateResources, arg)) {
+      if (stateResources) missingRecords?.push(arg);
       return undefined;
     }
-    return stateEntry.physicalId;
+    return stateResources[arg]!.physicalId;
   }
 
   if (intrinsic === 'Fn::GetAtt') {

@@ -83,7 +83,7 @@ cleanup() {
   integ_image_cleanup_run
   # Step 5's own cluster names its task network outside `cdkl-task-`.
   if [ -n "${UNDEPLOYED_CLUSTER:-}" ]; then
-    docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}" | xargs -r docker network rm >/dev/null 2>&1
+    docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}-task-" | xargs -r docker network rm >/dev/null 2>&1
   fi
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then
     echo "[verify] teardown: cdk destroy ${STACK}"
@@ -255,9 +255,9 @@ for needle in "references same-stack ECR repository UndeployedRepo" \
   grep -qF "${needle}" "${OUT_FILE}" || fail "5a: the refusal did not carry '${needle}'"
 done
 if grep -qF "unsupported Fn::Join" "${OUT_FILE}"; then fail "5a: the refusal still names an unsupported Fn::Join shape"; fi
-[ -z "$(docker ps -aq --filter name=ecr-pull-undeployed-8418)$(docker ps -aq --filter "name=${UNDEPLOYED_CLUSTER}")" ] \
+[ -z "$(docker ps -aq --filter name=ecr-pull-undeployed-8418)$(docker ps -aq --filter "name=${UNDEPLOYED_CLUSTER}-task-")" ] \
   || fail "5a: a container was left after the refusal"
-[ -z "$(docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}")" ] || fail "5a: a network was left after the refusal"
+[ -z "$(docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}-task-")" ] || fail "5a: a network was left after the refusal"
 echo "[verify]   5a: OK"
 
 echo "[verify] step 5b: run-task --image-override runs it although the repository is not deployed"
@@ -272,7 +272,7 @@ cat "${OUT_FILE}"
 sleep 5
 body="$(curl -s "http://127.0.0.1:18763/" || true)"
 teardown_task
-docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}" | xargs -r docker network rm >/dev/null 2>&1 || true
+docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}-task-" | xargs -r docker network rm >/dev/null 2>&1 || true
 grep -qF 'ecr-pull-undeployed-repo-sentinel-8418' <<<"${body}" \
   || fail "5b: the task did not serve the override build (body: ${body:0:200})"
 echo "[verify]   5b: OK"
