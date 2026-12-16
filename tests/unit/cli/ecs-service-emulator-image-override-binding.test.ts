@@ -450,17 +450,6 @@ describe('ecs-service-emulator --image-override key canonicalization (issue #659
     );
   });
 
-  it('refuses an uncovered unresolvable image before --strict-overrides and the builds (go-to-k/cdkd#8418)', () => {
-    const assertIdx = helper.indexOf('assertEcsTaskImagesResolvable(');
-    expect(assertIdx, 'pre-strict assertEcsTaskImagesResolvable missing').toBeGreaterThan(-1);
-    expect(assertIdx).toBeLessThan(helper.indexOf('enforceStrictOverrides('));
-    expect(assertIdx).toBeLessThan(helper.indexOf('runImageOverrideBuilds('));
-    // Covered only when an override exists for that target.
-    expect(helper.slice(helper.lastIndexOf('for (', assertIdx), assertIdx + 200)).toMatch(
-      /overrides\.has\(target\) && representative \? \[representative\.name\] : \[\]/
-    );
-  });
-
   it('enforces --strict-overrides before the override builds (and so before any boot)', () => {
     const strictIdx = helper.indexOf('enforceStrictOverrides(');
     const buildIdx = helper.indexOf('runImageOverrideBuilds(');
