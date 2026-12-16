@@ -1640,8 +1640,10 @@ resolution tiers fire **before** the URI is fed to tier 2:
   stack has no such repository, the image is a pinned target
   `--image-override` (with `--image-context` for a monorepo Dockerfile)
   can replace with a local build (issue #847); left uncovered, the run
-  stops before any container starts. Any other image cdk-local cannot
-  resolve is handled the same way.
+  stops before any container starts, with an error naming the missing
+  state source or, for a deployed stack without the repository, the
+  missing record. Any other image cdk-local cannot resolve is handled the
+  same way.
 
 ### Env / Secrets substitution (`--from-cfn-stack`)
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vite-plus/test';
 import {
   derivePseudoParametersFromRegion,
+  formatSameStackRepoGap,
   formatStateRemedy,
   substituteImagePlaceholders,
   tryResolveImageFnJoin,
@@ -91,6 +92,96 @@ describe('tryResolveImageFnJoin', () => {
       ctx
     );
     expect(result).toEqual({ kind: 'needs-state', repoLogicalId: 'Repo1' });
+  });
+
+  it('returns needs-state when a loaded state has no record of the repository (go-to-k/cdkd#8418)', () => {
+    const ctx: ImageResolutionContext = {
+      pseudoParameters: { urlSuffix: 'amazonaws.com', region: 'us-east-1', accountId: '111111111111', partition: 'aws' },
+      stateResources: {
+        Other: {
+          physicalId: 'p',
+          resourceType: 'AWS::SSM::Parameter',
+          properties: {},
+          attributes: {},
+          dependencies: [],
+        },
+      },
+    };
+    expect(tryResolveImageFnJoin(canonicalFromEcrJoin('Repo1', 'latest'), repoResources, ctx)).toEqual({
+      kind: 'needs-state',
+      repoLogicalId: 'Repo1',
+    });
+  });
+
+  it('still resolves a join that does not need the missing record (Fn::Select of a literal)', () => {
+    const join = {
+      'Fn::Join': [
+        '',
+        [{ 'Fn::Select': [0, ['nginx', { 'Fn::GetAtt': ['Repo1', 'RepositoryUri'] }]] }, ':alpine'],
+      ],
+    };
+    expect(tryResolveImageFnJoin(join, repoResources, { stateResources: {} })).toEqual({
+      kind: 'resolved',
+      uri: 'nginx:alpine',
+    });
+  });
+
+  it('names the repository the selected branch needed, not the first one in the tree', () => {
+    const resources = {
+      ...repoResources,
+      Repo2: { Type: 'AWS::ECR::Repository', Properties: {} },
+    } as Record<string, TemplateResource>;
+    const join = {
+      'Fn::Join': [
+        '',
+        [
+          {
+            'Fn::Select': [
+              1,
+              [
+                { 'Fn::GetAtt': ['Repo1', 'RepositoryUri'] },
+                { 'Fn::GetAtt': ['Repo2', 'RepositoryUri'] },
+              ],
+            ],
+          },
+          ':latest',
+        ],
+      ],
+    };
+    expect(tryResolveImageFnJoin(join, resources, { stateResources: {} })).toEqual({
+      kind: 'needs-state',
+      repoLogicalId: 'Repo2',
+    });
+  });
+
+  it('reads only own records: a repository named like an Object.prototype key is still missing', () => {
+    const resources = { toString: { Type: 'AWS::ECR::Repository', Properties: {} } } as Record<
+      string,
+      TemplateResource
+    >;
+    const join = { 'Fn::Join': ['', [{ Ref: 'toString' }, ':latest']] };
+    expect(tryResolveImageFnJoin(join, resources, { stateResources: {} })).toEqual({
+      kind: 'needs-state',
+      repoLogicalId: 'toString',
+    });
+  });
+
+  it('keeps unsupported-join when the record is present but the walk still fails', () => {
+    // A present record with no pseudo parameters: the Arn cannot be synthesized.
+    const ctx: ImageResolutionContext = {
+      stateResources: {
+        Repo1: {
+          physicalId: 'my-repo',
+          resourceType: 'AWS::ECR::Repository',
+          properties: {},
+          attributes: {},
+          dependencies: [],
+        },
+      },
+    };
+    expect(tryResolveImageFnJoin(canonicalFromEcrJoin('Repo1', 'latest'), repoResources, ctx)).toMatchObject({
+      kind: 'unsupported-join',
+    });
   });
 
   it('resolves canonical from-ECR Fn::Join when full state + pseudo-parameters are supplied', () => {
@@ -346,6 +437,21 @@ describe('derivePseudoParametersFromRegion (issue #637)', () => {
   it('returns undefined for empty / falsy region', () => {
     expect(derivePseudoParametersFromRegion(undefined)).toBeUndefined();
     expect(derivePseudoParametersFromRegion('')).toBeUndefined();
+  });
+});
+
+describe('formatSameStackRepoGap (go-to-k/cdkd#8418)', () => {
+  it('names the missing record and the deploy step when a loaded state lacks the repository', () => {
+    const out = formatSameStackRepoGap({ stateResources: {} }, 'Repo1', 'cdkl');
+    expect(out).toBe(
+      'The loaded stack state has no record of the repository — deploy the stack if the repository is missing, or check that the selected state source reads it'
+    );
+  });
+
+  it('keeps the no-state remedy when no state was loaded', () => {
+    expect(formatSameStackRepoGap(undefined, 'Repo1', 'cdkl')).toBe(
+      'cdkl cannot resolve the repository URI without state — pass --from-cfn-stack to load the deployed stack state'
+    );
   });
 });
 

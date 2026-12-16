@@ -49,6 +49,9 @@ const fromEcrRepositoryJoin = (repo: string): unknown => ({
 
 const SAME_STACK = /references same-stack ECR repository .*Repo.*--image-override/s;
 const UNSUPPORTED_JOIN = /unsupported Fn::Join Image shape/;
+/** A loaded state with no record of the repository names that, not the shape. */
+const NOT_DEPLOYED =
+  /references same-stack ECR repository .*Repo.* via Fn::Join.*has no record of the repository — deploy the stack if the repository is missing.*--image-override/s;
 const PSEUDO = /references AWS pseudo parameters/;
 const PLACEHOLDER = /unresolved \$\{\.\.\.\} placeholders/;
 const UNPARSEABLE = /unparseable Image property/;
@@ -56,14 +59,15 @@ const UNPARSEABLE = /unparseable Image property/;
 /**
  * Each image shape the resolver can fail on, plus a resolvable control. `error`
  * is the refusal WITHOUT an override, by whether a state record was loaded
- * (it never carries the repository): the message each shape threw before the
- * fix, unchanged.
+ * (it never carries the repository): the message each shape threw before
+ * go-to-k/cdkd#8418, except the canonical `Fn::Join` against a loaded state,
+ * which now names the missing record instead of an "unsupported shape".
  */
 const SHAPES: Array<{ name: string; image: unknown; error: { noState: RegExp | null; state: RegExp | null } }> = [
   {
     name: 'fromEcrRepository Fn::Join',
     image: fromEcrRepositoryJoin('Repo'),
-    error: { noState: SAME_STACK, state: UNSUPPORTED_JOIN },
+    error: { noState: SAME_STACK, state: NOT_DEPLOYED },
   },
   {
     name: 'Fn::Join with a non-string delimiter',
@@ -251,4 +255,46 @@ describe('an overridden container never needs its original image (go-to-k/cdkd#8
       );
     }
   );
+
+  it.each([
+    ['base lacks the repository, the container record has it', false, true],
+    ['base has the repository, the container record lacks it', true, false],
+  ] as const)(
+    'mixed mode: the image follows the stack-level record (%s)',
+    async (_n, baseHasRepo, ownHasRepo) => {
+      const repoRecord = {
+        Repo: {
+          physicalId: 'repo',
+          resourceType: 'AWS::ECR::Repository',
+          properties: {},
+          attributes: { Arn: 'arn:aws:ecr:us-east-1:123456789012:repository/repo' },
+          dependencies: [],
+        },
+      };
+      const base = provider(record({ realSideLogicalIds: [], ...(baseHasRepo && { resources: repoRecord }) }));
+      const own = provider(record({ realSideLogicalIds: [], ...(ownHasRepo && { resources: repoRecord }) }));
+      const stack = stackFor([{ name: 'app', image: fromEcrRepositoryJoin('Repo') }]);
+      const built = await runTask.buildEcsImageResolutionContext(
+        stack,
+        base as never,
+        { region: 'us-east-1' } as never,
+        (() => own) as never
+      );
+      // The container's own record, as mixed routing puts it for a container
+      // routed apart; the image must still follow the stack-level record.
+      const ownResources = (await (own as { load: () => Promise<{ resources: object }> }).load())
+        .resources;
+      const context = { ...built, containerStates: { app: { stateResources: ownResources } } };
+      expect(Object.hasOwn(context.containerStates.app.stateResources, 'Repo')).toBe(ownHasRepo);
+      expect(Object.hasOwn(built?.stateResources ?? {}, 'Repo')).toBe(baseHasRepo);
+      const task = resolveEcsTaskTarget('S:TD', [stack], context as never);
+      if (baseHasRepo) {
+        expect(task.containers[0]!.image.kind).toBe('ecr');
+      } else {
+        expect(() => assertEcsTaskImagesResolvable(task)).toThrow(NOT_DEPLOYED);
+        expect(() => assertEcsTaskImagesResolvable(task, new Set(['app']))).not.toThrow();
+      }
+    }
+  );
 });
+

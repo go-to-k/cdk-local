@@ -173,6 +173,29 @@ export function formatStateRemedy(context: ImageResolutionContext | undefined): 
 }
 
 /**
+ * go-to-k/cdkd#8418 — the clause naming why a same-stack ECR repository has no
+ * URI, and the next step: with a state loaded that has no record of the
+ * repository, it is missing from the deployed stack or from what the state
+ * source read (a mixed-mode or host state can be partial); with no state, a
+ * state source is missing ({@link formatStateRemedy}). `cliName` is the host's
+ * command name. No trailing punctuation, so callers append their
+ * alternatives.
+ */
+export function formatSameStackRepoGap(
+  context: ImageResolutionContext | undefined,
+  repoLogicalId: string,
+  cliName: string
+): string {
+  if (context?.stateResources && !Object.hasOwn(context.stateResources, repoLogicalId)) {
+    return (
+      'The loaded stack state has no record of the repository — deploy the stack if the ' +
+      'repository is missing, or check that the selected state source reads it'
+    );
+  }
+  return `${cliName} cannot resolve the repository URI without state — ${formatStateRemedy(context)}`;
+}
+
+/**
  * Region-prefix -> partition / URL-suffix table, most-specific prefix
  * first. Covers all seven non-commercial partitions; the COMMERCIAL
  * partition is deliberately NOT a row but the fallback in
@@ -288,6 +311,11 @@ export function derivePseudoParametersFromRegion(
 export type FnJoinResolveOutcome =
   | { kind: 'not-applicable' }
   | { kind: 'resolved'; uri: string }
+  /**
+   * The join names a same-stack repository the context cannot resolve: no
+   * state, or (go-to-k/cdkd#8418) a loaded state with no record of it. Render
+   * the cause with {@link formatSameStackRepoGap}.
+   */
   | { kind: 'needs-state'; repoLogicalId: string }
   | { kind: 'unsupported-join'; reason: string };
 
@@ -352,14 +380,25 @@ export function tryResolveImageFnJoin(
   // Walk every element through the generic intrinsic resolver. Any
   // unresolvable element aborts with `unsupported-join`.
   const parts: string[] = [];
+  // The same-stack repositories the walk EVALUATED and found no state record
+  // for, in evaluation order (go-to-k/cdkd#8418).
+  const missingRecords: string[] = [];
   for (const element of elements) {
-    const r = resolveImageIntrinsic(element, resources, context);
+    const r = resolveImageIntrinsic(element, resources, context, missingRecords);
     if (r === undefined) {
       // No ECR Repository reference AND we could not produce a string —
       // this isn't a canonical CDK 2.x ECR Fn::Join. Surface
       // `not-applicable` so the caller falls back to its existing
       // flat-string / Fn::Sub path.
       if (!repoLogicalId) return { kind: 'not-applicable' };
+      // go-to-k/cdkd#8418 — the walk failed on a repository the loaded state
+      // has no record of: that is the cause, not an "unsupported Fn::Join
+      // shape" (the canonical shape the user wrote). Decided by what the
+      // walk evaluated, so a join that resolves without the record (an
+      // `Fn::Select` picking a literal) still resolves, and the repository
+      // named is the one the selected branch needed.
+      const missing = missingRecords[0];
+      if (missing !== undefined) return { kind: 'needs-state', repoLogicalId: missing };
       return {
         kind: 'unsupported-join',
         reason: 'one or more Fn::Join elements could not be resolved',
@@ -441,9 +480,10 @@ function findEcrRepositoryRefInTree(
 function resolveImageIntrinsic(
   node: unknown,
   resources: Record<string, TemplateResource>,
-  context: ImageResolutionContext | undefined
+  context: ImageResolutionContext | undefined,
+  missingRecords?: string[]
 ): string | undefined {
-  const v = resolveImageIntrinsicAny(node, resources, context);
+  const v = resolveImageIntrinsicAny(node, resources, context, missingRecords);
   if (typeof v === 'string') return v;
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
   return undefined;
@@ -457,7 +497,8 @@ function resolveImageIntrinsic(
 function resolveImageIntrinsicAny(
   node: unknown,
   resources: Record<string, TemplateResource>,
-  context: ImageResolutionContext | undefined
+  context: ImageResolutionContext | undefined,
+  missingRecords?: string[]
 ): string | number | boolean | string[] | undefined {
   if (node === null || node === undefined) return undefined;
   if (typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean') {
@@ -487,9 +528,12 @@ function resolveImageIntrinsicAny(
     }
     const refResource = resources[arg];
     if (refResource?.Type !== 'AWS::ECR::Repository') return undefined;
-    const stateEntry = context?.stateResources?.[arg];
-    if (!stateEntry) return undefined;
-    return stateEntry.physicalId;
+    const stateResources = context?.stateResources;
+    if (!stateResources || !Object.hasOwn(stateResources, arg)) {
+      if (stateResources) missingRecords?.push(arg);
+      return undefined;
+    }
+    return stateResources[arg]!.physicalId;
   }
 
   if (intrinsic === 'Fn::GetAtt') {
@@ -512,6 +556,10 @@ function resolveImageIntrinsicAny(
     }
     if (!logicalId || !attr) return undefined;
     if (resources[logicalId]?.Type !== 'AWS::ECR::Repository') return undefined;
+    if (context?.stateResources && !Object.hasOwn(context.stateResources, logicalId)) {
+      missingRecords?.push(logicalId);
+      return undefined;
+    }
     const cached = context?.stateResources?.[logicalId]?.attributes?.[attr];
     if (typeof cached === 'string' && cached.length > 0) return cached;
     // No recorded attribute. `--from-cfn-stack` resolves state from
@@ -542,7 +590,7 @@ function resolveImageIntrinsicAny(
     const argArr = arg as unknown[];
     const delim = argArr[0];
     if (typeof delim !== 'string') return undefined;
-    const src = resolveImageIntrinsicAny(argArr[1], resources, context);
+    const src = resolveImageIntrinsicAny(argArr[1], resources, context, missingRecords);
     if (typeof src !== 'string') return undefined;
     return src.split(delim);
   }
@@ -558,7 +606,7 @@ function resolveImageIntrinsicAny(
       index = Number.parseInt(rawIndex, 10);
     }
     if (index === undefined || !Number.isFinite(index)) return undefined;
-    const list = resolveImageIntrinsicAny(argArr[1], resources, context);
+    const list = resolveImageIntrinsicAny(argArr[1], resources, context, missingRecords);
     if (Array.isArray(list)) {
       if (index < 0 || index >= list.length) return undefined;
       const picked = list[index];
@@ -570,7 +618,7 @@ function resolveImageIntrinsicAny(
     if (Array.isArray(argArr[1])) {
       const listLiteral = argArr[1] as unknown[];
       if (index < 0 || index >= listLiteral.length) return undefined;
-      return resolveImageIntrinsic(listLiteral[index], resources, context);
+      return resolveImageIntrinsic(listLiteral[index], resources, context, missingRecords);
     }
     return undefined;
   }
@@ -581,7 +629,7 @@ function resolveImageIntrinsicAny(
     if (typeof delim !== 'string' || !Array.isArray(parts)) return undefined;
     const resolved: string[] = [];
     for (const part of parts) {
-      const r = resolveImageIntrinsic(part, resources, context);
+      const r = resolveImageIntrinsic(part, resources, context, missingRecords);
       if (r === undefined) return undefined;
       resolved.push(r);
     }

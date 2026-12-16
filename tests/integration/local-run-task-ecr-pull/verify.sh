@@ -80,6 +80,11 @@ cleanup() {
   for ref in ${PULLED_REFS}; do docker image rm "${ref}" >/dev/null 2>&1; done
   rm -rf "${BASE_DOCKER_CONFIG}" "${ARM_DOCKER_CONFIG}"
   rm -f "${OUT_FILE}"
+  integ_image_cleanup_run
+  # Step 5's own cluster names its task network outside `cdkl-task-`.
+  if [ -n "${UNDEPLOYED_CLUSTER:-}" ]; then
+    docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}-task-" | xargs -r docker network rm >/dev/null 2>&1
+  fi
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then
     echo "[verify] teardown: cdk destroy ${STACK}"
     (cd "${TEST_DIR}" && cdk destroy "${STACK}" --force --region "${REGION}" \
@@ -88,6 +93,14 @@ cleanup() {
   exit "${rc}"
 }
 trap cleanup EXIT INT TERM
+# go-to-k/cdkd#8418's override build (this fixture's target slug only): only the tags this run creates are
+# removed (snapshot-and-delta; peers share the daemon).
+source "$(dirname "${BASH_SOURCE[0]}")/../_lib/image-cleanup.sh"
+# The daemon probe the image-cleanup snapshot is taken after.
+docker version --format '{{.Server.Version}}' >/dev/null
+integ_image_cleanup_init 'cdkl-override-cdklocalruntaskecrpullfi-*'
+# This run's own cluster, so the leftover checks see only this run's resources.
+UNDEPLOYED_CLUSTER="cdkl-8418-$$"
 
 fail() {
   echo "[verify] FAIL: $*" >&2
@@ -102,7 +115,7 @@ echo "[verify] step 1: install + build cdk-local"
 (cd "${REPO_ROOT}" && pnpm install)
 (cd "${REPO_ROOT}" && vp run build)
 
-cd "${TEST_DIR}"
+cd "$(dirname "$0")"
 echo "[verify] step 1b: install fixture deps + pull the public images"
 [ -d node_modules ] || vp install --prefer-offline
 docker pull "${SIDECAR_IMAGE}"
@@ -223,4 +236,47 @@ case "${REGION}" in
     ;;
 esac
 
-echo "[verify] PASS: run-task authenticated and pulled the private ECR image through the plain, dual-stack and (where served) FIPS registry hosts, each login stored against the host it pulled from."
+# go-to-k/cdkd#8418 — UndeployedRepoTask's image is `fromEcrRepository` on a
+# repository the deployed stack does not have, so the `--from-cfn-stack` state
+# holds no record of it.
+#   5a: uncovered, the run refuses before any container starts, naming the
+#       missing record and --image-override (before the fix: "unsupported
+#       Fn::Join Image shape").
+#   5b: --image-override runs it from a local build.
+echo "[verify] step 5a: run-task, repository not deployed, no override: refused naming the missing record"
+rc=0
+${CLI} run-task "${STACK}/UndeployedRepoTask" \
+  -c withTasks=true --from-cfn-stack --region "${REGION}" \
+  --cluster "${UNDEPLOYED_CLUSTER}" \
+  --no-interactive-overrides --detach --no-pull --container-host 127.0.0.1 >"${OUT_FILE}" 2>&1 || rc=$?
+cat "${OUT_FILE}"
+[ "${rc}" -ne 0 ] || fail "5a: run-task exited 0 with an uncovered, undeployed repository"
+for needle in "references same-stack ECR repository UndeployedRepo" \
+  "The loaded stack state has no record of the repository" \
+  "pass --image-override"; do
+  grep -qF "${needle}" "${OUT_FILE}" || fail "5a: the refusal did not carry '${needle}'"
+done
+if grep -qF "unsupported Fn::Join" "${OUT_FILE}"; then fail "5a: the refusal still names an unsupported Fn::Join shape"; fi
+[ -z "$(docker ps -aq --filter name=ecr-pull-undeployed-8418)$(docker ps -aq --filter "name=${UNDEPLOYED_CLUSTER}-task-")" ] \
+  || fail "5a: a container was left after the refusal"
+[ -z "$(docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}-task-")" ] || fail "5a: a network was left after the refusal"
+echo "[verify]   5a: OK"
+
+echo "[verify] step 5b: run-task --image-override runs it although the repository is not deployed"
+rc=0
+${CLI} run-task "${STACK}/UndeployedRepoTask" \
+  -c withTasks=true --from-cfn-stack --region "${REGION}" \
+  --image-override "${STACK}/UndeployedRepoTask=${TEST_DIR}/override/Dockerfile" \
+  --cluster "${UNDEPLOYED_CLUSTER}" \
+  --no-interactive-overrides --detach --no-pull --container-host 127.0.0.1 >"${OUT_FILE}" 2>&1 || rc=$?
+cat "${OUT_FILE}"
+[ "${rc}" -eq 0 ] || fail "5b: run-task --image-override exited ${rc}; the original image was resolved first"
+sleep 5
+body="$(curl -s "http://127.0.0.1:18763/" || true)"
+teardown_task
+docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}-task-" | xargs -r docker network rm >/dev/null 2>&1 || true
+grep -qF 'ecr-pull-undeployed-repo-sentinel-8418' <<<"${body}" \
+  || fail "5b: the task did not serve the override build (body: ${body:0:200})"
+echo "[verify]   5b: OK"
+
+echo "[verify] PASS: run-task authenticated and pulled the private ECR image through the plain, dual-stack and (where served) FIPS registry hosts, each login stored against the host it pulled from; a repository the deployed stack lacks is refused by name, and --image-override runs it."

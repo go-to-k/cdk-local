@@ -251,6 +251,7 @@ export {
  */
 export {
   derivePseudoParametersFromRegion,
+  formatSameStackRepoGap,
   formatStateRemedy,
   substituteImagePlaceholders,
   tryResolveImageFnJoin,

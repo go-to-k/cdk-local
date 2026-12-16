@@ -4,7 +4,7 @@ import { buildCdkPathIndex, resolveCdkPathToLogicalIds } from '../cli/cdk-path.j
 import { candidateTargetStack, describeStacks, selectTargetStack } from '../cli/stack-matcher.js';
 import {
   derivePseudoParametersFromRegion,
-  formatStateRemedy,
+  formatSameStackRepoGap,
   substituteImagePlaceholders,
   tryResolveImageFnJoin,
   type ImageResolutionContext,
@@ -906,8 +906,7 @@ function resolveImageUri(
     if (joinResolved.kind === 'needs-state') {
       throw new AgentCoreResolutionError(
         `AgentCore Runtime ${displayIdent(logicalId)} in ${stackName} references same-stack ECR repository ${displayIdent(joinResolved.repoLogicalId)} via Fn::Join. ` +
-          `${getEmbedConfig().cliName} cannot resolve the repository URI without state — ` +
-          formatStateRemedy(context) +
+          formatSameStackRepoGap(context, joinResolved.repoLogicalId, getEmbedConfig().cliName) +
           ', build via Runtime.fromAsset, or pin a literal / imported ECR image URI.'
       );
     }
