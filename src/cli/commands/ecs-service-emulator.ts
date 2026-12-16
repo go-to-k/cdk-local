@@ -804,6 +804,35 @@ export async function runEcsServiceEmulator(
         : frontDoor;
     perTarget = boots.map((boot) => ({ boot, runState: createServiceRunState() }));
 
+    // Issue #238 — resolve `--image-override` (+ the boot prompt for
+    // any still-uncovered pinned target in a TTY) BEFORE the boot loop
+    // so docker build budget for the override is spent up-front, and
+    // the boot path can inject the locally-built tag into the runner.
+    // Walks four stages:
+    //   1. Peek every target's resolved image to identify pinned ones
+    //      (representative essential container — same anchor the
+    //      boot WARN + reload-skip use).
+    //   2. Parse `--image-override` / `--image-build-arg` /
+    //      `--image-build-secret` / `--image-target` flag values.
+    //   3. Resolve explicit + picker-form mappings + boot prompt
+    //      against the pinned target set.
+    //   4. Build every covered Dockerfile via `docker build` and
+    //      record the resulting local-only tags.
+    // Throws on a malformed flag / missing Dockerfile / build failure
+    // — the emulator's outer try/finally tears down what was set up.
+    // Runs BEFORE the shared sidecar credentials, the shared network and the
+    // front-door (go-to-k/cdk-local#1065): it needs none of them, and it is
+    // where a service image nothing covers is refused, so a refused run
+    // creates nothing first.
+    const { tags: imageOverrideTags, overrides: imageOverrideMap } =
+      await resolveAndBuildImageOverrides({
+        perTarget: perTarget.map((pt) => pt.boot.target),
+        stacks,
+        options,
+        extraStateProviders,
+        logger,
+      });
+
     const cloudMapIndexByStack = new Map<string, CloudMapIndex>();
     for (const stack of stacks) {
       const index = buildCloudMapIndex(stack);
@@ -872,31 +901,6 @@ export async function runEcsServiceEmulator(
       frontDoorServers = built.servers;
       frontDoorByService = built.frontDoorByService;
     }
-
-    // Issue #238 — resolve `--image-override` (+ the boot prompt for
-    // any still-uncovered pinned target in a TTY) BEFORE the boot loop
-    // so docker build budget for the override is spent up-front, and
-    // the boot path can inject the locally-built tag into the runner.
-    // Walks four stages:
-    //   1. Peek every target's resolved image to identify pinned ones
-    //      (representative essential container — same anchor the
-    //      boot WARN + reload-skip use).
-    //   2. Parse `--image-override` / `--image-build-arg` /
-    //      `--image-build-secret` / `--image-target` flag values.
-    //   3. Resolve explicit + picker-form mappings + boot prompt
-    //      against the pinned target set.
-    //   4. Build every covered Dockerfile via `docker build` and
-    //      record the resulting local-only tags.
-    // Throws on a malformed flag / missing Dockerfile / build failure
-    // — the emulator's outer try/finally tears down what was set up.
-    const { tags: imageOverrideTags, overrides: imageOverrideMap } =
-      await resolveAndBuildImageOverrides({
-        perTarget: perTarget.map((pt) => pt.boot.target),
-        stacks,
-        options,
-        extraStateProviders,
-        logger,
-      });
 
     // Boot every target SEQUENTIALLY so a first-target failure surfaces before
     // we burn docker budget on the rest.
@@ -1274,8 +1278,24 @@ export async function reloadAllServices(args: {
   // `enforceImageOverrideOrphans` (the `ImageOverrideMap` shape is
   // stable post-boot, so re-validating would be a tautology).
   const imageOverrideTags = new Map<string, string>(boottimeImageOverrideTags);
+  // go-to-k/cdk-local#1065 — targets whose re-synthesized image cannot run:
+  // neither rebuilt nor rolled, so their previous replicas keep serving.
+  const refusedOnReload = new Set<string>();
   for (const [target, entry] of imageOverrideMap.entries()) {
     if (reloadCancelled(signal, logger)) return;
+    const refusal = await reloadImageRefusal({
+      target,
+      stacks,
+      options,
+      extraStateProviders,
+      logger,
+      overridden: true,
+    });
+    if (refusal !== undefined) {
+      warnReloadRefused(logger, target, refusal);
+      refusedOnReload.add(target);
+      continue;
+    }
     try {
       // #1038 — rebuild for the platform the re-synthesized task runs as.
       const oneTagMap = await runImageOverrideBuilds(
@@ -1368,6 +1388,7 @@ export async function reloadAllServices(args: {
       );
       continue;
     }
+    if (refusedOnReload.has(newBoot.target)) continue;
     // Phase 4 — classify this firing for THIS target. The classifier
     // is pure + synchronous; the only async work is the asset
     // manifest load which we do once per target per reload.
@@ -1446,6 +1467,21 @@ export async function reloadAllServices(args: {
       !isLocalCdkAssetImage(controller.service) &&
       !imageOverrideTags.has(newBoot.target)
     ) {
+      // go-to-k/cdk-local#1065 — the skip reads the RUNNING image; a
+      // re-synthesized image that can no longer run is reported, not skipped
+      // silently as a no-op.
+      const refusal = await reloadImageRefusal({
+        target: newBoot.target,
+        stacks,
+        options,
+        extraStateProviders,
+        logger,
+        overridden: false,
+      });
+      if (refusal !== undefined) {
+        warnReloadRefused(logger, newBoot.target, refusal);
+        continue;
+      }
       logger.info(
         `Reload skipped for ${displayStackName(newBoot.target)} (no-op): image pinned to deployed ` +
           'registry; no local rebuild possible.'
@@ -3448,6 +3484,56 @@ async function peekServiceForTarget(
   } finally {
     if (stateProvider) stateProvider.dispose();
   }
+}
+
+/**
+ * go-to-k/cdk-local#1065 — the reason a reload must not rebuild or roll
+ * `target`, or `undefined`: the re-synthesized service (resolved with its own
+ * state, as the roll would) has an image that cannot be resolved and that
+ * the target's `--image-override` (`overridden`) does not replace. An
+ * override covers the representative container only.
+ *
+ * @internal — exported for unit tests; `peek` is the test seam.
+ */
+export async function reloadImageRefusal(args: {
+  target: string;
+  stacks: StackInfo[];
+  options: EcsServiceEmulatorOptions;
+  extraStateProviders: ExtraStateProviders | undefined;
+  logger: ReturnType<typeof getLogger>;
+  overridden: boolean;
+  peek?: typeof peekServiceForTarget;
+}): Promise<string | undefined> {
+  const peek = args.peek ?? peekServiceForTarget;
+  const service = await peek(
+    args.target,
+    args.stacks,
+    args.options,
+    args.extraStateProviders,
+    args.logger
+  );
+  if (!service) return undefined;
+  const representative =
+    service.task.containers.find((c) => c.essential) ?? service.task.containers[0];
+  try {
+    assertEcsTaskImagesResolvable(
+      service.task,
+      new Set(args.overridden && representative ? [representative.name] : [])
+    );
+    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+function warnReloadRefused(
+  logger: ReturnType<typeof getLogger>,
+  target: string,
+  reason: string
+): void {
+  logger.warn(
+    `Reload of ${displayStackName(target)} refused; keeping the previous replica(s) serving. ${reason}`
+  );
 }
 
 /**
