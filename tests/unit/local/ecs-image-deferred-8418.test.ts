@@ -274,13 +274,20 @@ describe('an overridden container never needs its original image (go-to-k/cdkd#8
       const base = provider(record({ realSideLogicalIds: [], ...(baseHasRepo && { resources: repoRecord }) }));
       const own = provider(record({ realSideLogicalIds: [], ...(ownHasRepo && { resources: repoRecord }) }));
       const stack = stackFor([{ name: 'app', image: fromEcrRepositoryJoin('Repo') }]);
-      const context = await runTask.buildEcsImageResolutionContext(
+      const built = await runTask.buildEcsImageResolutionContext(
         stack,
         base as never,
         { region: 'us-east-1' } as never,
         (() => own) as never
       );
-      const task = resolveEcsTaskTarget('S:TD', [stack], context);
+      // The container's own record, as mixed routing puts it for a container
+      // routed apart; the image must still follow the stack-level record.
+      const ownResources = (await (own as { load: () => Promise<{ resources: object }> }).load())
+        .resources;
+      const context = { ...built, containerStates: { app: { stateResources: ownResources } } };
+      expect(Object.hasOwn(context.containerStates.app.stateResources, 'Repo')).toBe(ownHasRepo);
+      expect(Object.hasOwn(built?.stateResources ?? {}, 'Repo')).toBe(baseHasRepo);
+      const task = resolveEcsTaskTarget('S:TD', [stack], context as never);
       if (baseHasRepo) {
         expect(task.containers[0]!.image.kind).toBe('ecr');
       } else {

@@ -126,6 +126,34 @@ describe('tryResolveImageFnJoin', () => {
     });
   });
 
+  it('names the repository the selected branch needed, not the first one in the tree', () => {
+    const resources = {
+      ...repoResources,
+      Repo2: { Type: 'AWS::ECR::Repository', Properties: {} },
+    } as Record<string, TemplateResource>;
+    const join = {
+      'Fn::Join': [
+        '',
+        [
+          {
+            'Fn::Select': [
+              1,
+              [
+                { 'Fn::GetAtt': ['Repo1', 'RepositoryUri'] },
+                { 'Fn::GetAtt': ['Repo2', 'RepositoryUri'] },
+              ],
+            ],
+          },
+          ':latest',
+        ],
+      ],
+    };
+    expect(tryResolveImageFnJoin(join, resources, { stateResources: {} })).toEqual({
+      kind: 'needs-state',
+      repoLogicalId: 'Repo2',
+    });
+  });
+
   it('keeps unsupported-join when the record is present but the walk still fails', () => {
     // A present record with no pseudo parameters: the Arn cannot be synthesized.
     const ctx: ImageResolutionContext = {

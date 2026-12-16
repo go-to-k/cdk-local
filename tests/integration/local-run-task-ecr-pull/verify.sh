@@ -93,10 +93,10 @@ cleanup() {
   exit "${rc}"
 }
 trap cleanup EXIT INT TERM
-# go-to-k/cdkd#8418's override build: only the tags this run creates are
+# go-to-k/cdkd#8418's override build (this fixture's target slug only): only the tags this run creates are
 # removed (snapshot-and-delta; peers share the daemon).
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/image-cleanup.sh"
-integ_image_cleanup_init 'cdkl-override-*'
+integ_image_cleanup_init 'cdkl-override-cdklocalruntaskecrpullfi-*'
 # This run's own cluster, so the leftover checks see only this run's resources.
 UNDEPLOYED_CLUSTER="cdkl-8418-$$"
 
