@@ -269,6 +269,27 @@ describe('resolveAgentCoreTarget — unresolvable container URI', () => {
       /pass --from-cfn-stack to load/
     );
   });
+
+  it('names the missing repository record when a loaded state lacks it (go-to-k/cdkd#8418)', () => {
+    const join = {
+      'Fn::Join': ['', [{ 'Fn::GetAtt': ['MyRepo', 'RepositoryUri'] }, ':latest']],
+    };
+    const stack = buildStack(
+      'App',
+      {
+        MyRepo: { Type: 'AWS::ECR::Repository', Properties: {} },
+        ChatAgent: containerRuntime({}, join),
+      },
+      'us-east-1'
+    );
+    const imageContext = { stateResources: {} };
+    expect(() => resolveAgentCoreTarget('ChatAgent', [stack], imageContext)).toThrow(
+      /references same-stack ECR repository MyRepo via Fn::Join\. The loaded stack state has no record of the repository, so it is not deployed yet — deploy the stack to create it/
+    );
+    expect(() => resolveAgentCoreTarget('ChatAgent', [stack], imageContext)).not.toThrow(
+      /unsupported|without state/
+    );
+  });
 });
 
 describe('resolveAgentCoreTarget — target matching', () => {

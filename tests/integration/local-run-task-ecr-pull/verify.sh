@@ -223,4 +223,46 @@ case "${REGION}" in
     ;;
 esac
 
-echo "[verify] PASS: run-task authenticated and pulled the private ECR image through the plain, dual-stack and (where served) FIPS registry hosts, each login stored against the host it pulled from."
+# go-to-k/cdkd#8418 — UndeployedRepoTask's image is `fromEcrRepository` on a
+# repository the deployed stack does not have, so the `--from-cfn-stack` state
+# holds no record of it.
+#   5a: uncovered, the run refuses before any container starts, naming the
+#       missing record and --image-override (before the fix: "unsupported
+#       Fn::Join Image shape").
+#   5b: --image-override runs it from a local build.
+echo "[verify] step 5a: run-task, repository not deployed, no override: refused naming the missing record"
+rc=0
+${CLI} run-task "${STACK}/UndeployedRepoTask" \
+  -c withTasks=true --from-cfn-stack --region "${REGION}" \
+  --no-interactive-overrides --detach --no-pull --container-host 127.0.0.1 >"${OUT_FILE}" 2>&1 || rc=$?
+cat "${OUT_FILE}"
+[ "${rc}" -ne 0 ] || fail "5a: run-task exited 0 with an uncovered, undeployed repository"
+for needle in "references same-stack ECR repository UndeployedRepo" \
+  "The loaded stack state has no record of the repository, so it is not deployed yet" \
+  "pass --image-override"; do
+  grep -qF "${needle}" "${OUT_FILE}" || fail "5a: the refusal did not carry '${needle}'"
+done
+if grep -qF "unsupported Fn::Join" "${OUT_FILE}"; then fail "5a: the refusal still names an unsupported Fn::Join shape"; fi
+[ -z "$(docker ps -aq --filter name=cdkl-)" ] || fail "5a: a container was left after the refusal"
+echo "[verify]   5a: OK"
+
+echo "[verify] step 5b: run-task --image-override runs it although the repository is not deployed"
+OVR_BEFORE="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^cdkl-override-' | sort || true)"
+rc=0
+${CLI} run-task "${STACK}/UndeployedRepoTask" \
+  -c withTasks=true --from-cfn-stack --region "${REGION}" \
+  --image-override "${STACK}/UndeployedRepoTask=${TEST_DIR}/override/Dockerfile" \
+  --no-interactive-overrides --detach --no-pull --container-host 127.0.0.1 >"${OUT_FILE}" 2>&1 || rc=$?
+cat "${OUT_FILE}"
+for ref in $(comm -13 <(echo "${OVR_BEFORE}") <(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^cdkl-override-' | sort || true)); do
+  PULLED_REFS="${PULLED_REFS} ${ref}"
+done
+[ "${rc}" -eq 0 ] || fail "5b: run-task --image-override exited ${rc}; the original image was resolved first"
+sleep 5
+body="$(curl -s "http://127.0.0.1:18763/" || true)"
+teardown_task
+grep -qF 'ecr-pull-undeployed-repo-sentinel-8418' <<<"${body}" \
+  || fail "5b: the task did not serve the override build (body: ${body:0:200})"
+echo "[verify]   5b: OK"
+
+echo "[verify] PASS: run-task authenticated and pulled the private ECR image through the plain, dual-stack and (where served) FIPS registry hosts, each login stored against the host it pulled from; a repository the deployed stack lacks is refused by name, and --image-override runs it."

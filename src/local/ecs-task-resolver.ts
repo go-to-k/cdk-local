@@ -12,6 +12,7 @@ import type { TemplateResource } from '../types/resource.js';
 import { buildCdkPathIndex, resolveCdkPathToLogicalIds } from '../cli/cdk-path.js';
 import { describeStacks, selectTargetStack } from '../cli/stack-matcher.js';
 import {
+  formatSameStackRepoGap,
   formatStateRemedy,
   substituteImagePlaceholders,
   tryResolveImageFnJoin,
@@ -1760,8 +1761,7 @@ function sameStackEcrImage(
     repoLogicalId,
     unresolvedReason:
       `Container ${displayIdent(containerName)} in task ${displayIdent(taskLogicalId)} references same-stack ECR repository ${displayIdent(repoLogicalId)}${via}. ` +
-      `${getEmbedConfig().cliName} cannot resolve the repository URI without state — ` +
-      formatStateRemedy(context) +
+      formatSameStackRepoGap(context, repoLogicalId, getEmbedConfig().cliName) +
       ', build via ContainerImage.fromAsset, pin a public image, or pass --image-override to build it from a local Dockerfile.',
   };
 }

@@ -49,6 +49,9 @@ const fromEcrRepositoryJoin = (repo: string): unknown => ({
 
 const SAME_STACK = /references same-stack ECR repository .*Repo.*--image-override/s;
 const UNSUPPORTED_JOIN = /unsupported Fn::Join Image shape/;
+/** A loaded state with no record of the repository names that, not the shape. */
+const NOT_DEPLOYED =
+  /references same-stack ECR repository .*Repo.* via Fn::Join.*has no record of the repository.*deploy the stack.*--image-override/s;
 const PSEUDO = /references AWS pseudo parameters/;
 const PLACEHOLDER = /unresolved \$\{\.\.\.\} placeholders/;
 const UNPARSEABLE = /unparseable Image property/;
@@ -56,14 +59,15 @@ const UNPARSEABLE = /unparseable Image property/;
 /**
  * Each image shape the resolver can fail on, plus a resolvable control. `error`
  * is the refusal WITHOUT an override, by whether a state record was loaded
- * (it never carries the repository): the message each shape threw before the
- * fix, unchanged.
+ * (it never carries the repository): the message each shape threw before
+ * go-to-k/cdkd#8418, except the canonical `Fn::Join` against a loaded state,
+ * which now names the missing record instead of an "unsupported shape".
  */
 const SHAPES: Array<{ name: string; image: unknown; error: { noState: RegExp | null; state: RegExp | null } }> = [
   {
     name: 'fromEcrRepository Fn::Join',
     image: fromEcrRepositoryJoin('Repo'),
-    error: { noState: SAME_STACK, state: UNSUPPORTED_JOIN },
+    error: { noState: SAME_STACK, state: NOT_DEPLOYED },
   },
   {
     name: 'Fn::Join with a non-string delimiter',

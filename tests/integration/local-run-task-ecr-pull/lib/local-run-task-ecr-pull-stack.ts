@@ -53,5 +53,26 @@ export class LocalRunTaskEcrPullStack extends cdk.Stack {
         ],
       });
     }
+
+    // go-to-k/cdkd#8418: a repository the DEPLOYED stack lacks (it exists only
+    // in this local synth), so the `--from-cfn-stack` state has no record of
+    // it. Uncovered, run-task must say the repository is not deployed (not
+    // "unsupported Fn::Join shape"); under `--image-override` it must run.
+    const undeployedRepo = new ecr.Repository(this, 'UndeployedRepo', {
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    const undeployedTask = new ecs.TaskDefinition(this, 'UndeployedRepoTask', {
+      compatibility: ecs.Compatibility.EC2,
+      networkMode: ecs.NetworkMode.BRIDGE,
+    });
+    undeployedTask.addContainer('web', {
+      image: ecs.ContainerImage.fromEcrRepository(undeployedRepo, 'latest'),
+      essential: true,
+      memoryReservationMiB: 64,
+      portMappings: [{ containerPort: 80, hostPort: 18763, protocol: ecs.Protocol.TCP }],
+    });
+    (undeployedTask.node.defaultChild as ecs.CfnTaskDefinition).overrideLogicalId(
+      'UndeployedRepoTask'
+    );
   }
 }

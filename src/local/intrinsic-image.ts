@@ -162,6 +162,32 @@ export function contextForContainer(
  * ContainerImage.fromAsset, or pin a public image.").
  */
 export function formatStateRemedy(context: ImageResolutionContext | undefined): string {
+  return formatStateRemedyText(context);
+}
+
+/**
+ * go-to-k/cdkd#8418 — the clause naming why a same-stack ECR repository has no
+ * URI, and the next step: with a state loaded that has no record of the
+ * repository, the repository is not deployed yet; with no state, a state
+ * source is missing ({@link formatStateRemedy}). `cliName` is the host's
+ * command name. No trailing punctuation, so callers append their
+ * alternatives.
+ */
+export function formatSameStackRepoGap(
+  context: ImageResolutionContext | undefined,
+  repoLogicalId: string,
+  cliName: string
+): string {
+  if (context?.stateResources && !Object.hasOwn(context.stateResources, repoLogicalId)) {
+    return (
+      'The loaded stack state has no record of the repository, so it is not deployed yet — ' +
+      'deploy the stack to create it'
+    );
+  }
+  return `${cliName} cannot resolve the repository URI without state — ${formatStateRemedy(context)}`;
+}
+
+function formatStateRemedyText(context: ImageResolutionContext | undefined): string {
   if (context?.stateLoadFailureMessage) {
     return (
       `the state-source attempt failed: ${context.stateLoadFailureMessage}; ` +
@@ -288,7 +314,16 @@ export function derivePseudoParametersFromRegion(
 export type FnJoinResolveOutcome =
   | { kind: 'not-applicable' }
   | { kind: 'resolved'; uri: string }
-  | { kind: 'needs-state'; repoLogicalId: string }
+  | {
+      kind: 'needs-state';
+      repoLogicalId: string;
+      /**
+       * go-to-k/cdkd#8418 — true when a state WAS loaded but holds no record
+       * of the repository (it is not deployed yet), as opposed to no state at
+       * all. Render it with {@link formatSameStackRepoGap}.
+       */
+      stateLoaded?: true;
+    }
   | { kind: 'unsupported-join'; reason: string };
 
 /**
@@ -347,6 +382,14 @@ export function tryResolveImageFnJoin(
   const stateResources = context?.stateResources;
   if (repoLogicalId && !stateResources) {
     return { kind: 'needs-state', repoLogicalId };
+  }
+  // go-to-k/cdkd#8418 — a loaded state with no record of the repository (the
+  // stack was deployed before the repository was added) cannot resolve it
+  // either; reporting that as an "unsupported Fn::Join shape" misnamed the
+  // canonical shape the user wrote. Decided on the record's presence, before
+  // the walk.
+  if (repoLogicalId && stateResources && !Object.hasOwn(stateResources, repoLogicalId)) {
+    return { kind: 'needs-state', repoLogicalId, stateLoaded: true };
   }
 
   // Walk every element through the generic intrinsic resolver. Any
