@@ -3500,8 +3500,11 @@ export async function reloadPlatformFor(args: {
  * The boot prompt is fired only when STDIN+STDOUT are TTYs AND
  * `--no-interactive-overrides` is unset; non-TTY contexts silently
  * skip the prompt and rely on whatever the explicit flags resolved.
+ *
+ * @internal — exported for the go-to-k/cdkd#8418 unit rows only; not part of
+ * the host surface.
  */
-async function resolveAndBuildImageOverrides(args: {
+export async function resolveAndBuildImageOverrides(args: {
   perTarget: string[];
   stacks: StackInfo[];
   options: EcsServiceEmulatorOptions;
@@ -3572,6 +3575,10 @@ async function resolveAndBuildImageOverrides(args: {
     rawFlags.pickerPaths.length === 0 &&
     rawFlags.perService.size === 0
   ) {
+    // go-to-k/cdkd#8418 — nothing can cover any image here, so a service
+    // whose image cannot be resolved (a sidecar's, behind a CDK-asset
+    // representative) refuses now, before any target boots.
+    for (const { service } of resolvedForPeek) assertEcsTaskImagesResolvable(service.task);
     return { tags: new Map(), overrides: new Map() };
   }
 

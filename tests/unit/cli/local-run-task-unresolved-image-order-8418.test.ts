@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 const h = vi.hoisted(() => ({
   runEcsTask: vi.fn(),
   runImageOverrideBuilds: vi.fn(),
+  resolveImageOverrides: undefined as undefined | ((...a: unknown[]) => Promise<unknown>),
   stsSend: vi.fn(),
   stacks: [] as unknown[],
 }));
@@ -48,10 +49,19 @@ vi.mock('../../../src/synthesis/synthesizer.js', async (importOriginal) => ({
     synthesize: vi.fn(async () => ({ stacks: h.stacks })),
   })),
 }));
-vi.mock('../../../src/local/image-override-engine.js', async (importOriginal) => ({
-  ...(await importOriginal<object>()),
-  runImageOverrideBuilds: h.runImageOverrideBuilds,
-}));
+vi.mock('../../../src/local/image-override-engine.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../../src/local/image-override-engine.js')>();
+  return {
+    ...real,
+    runImageOverrideBuilds: h.runImageOverrideBuilds,
+    // The boot prompt, answered "no Dockerfile" when a case sets it.
+    resolveImageOverrides: vi.fn((...a: unknown[]) =>
+      h.resolveImageOverrides
+        ? h.resolveImageOverrides(...a)
+        : (real.resolveImageOverrides as (...x: unknown[]) => Promise<unknown>)(...a)
+    ),
+  };
+});
 vi.mock('../../../src/local/ecs-task-runner.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   createEcsRunState: vi.fn().mockReturnValue({ containers: [], entries: new Map() }),
@@ -125,7 +135,7 @@ afterEach(() => {
 });
 
 /** Run the command; the refusal's text, or `undefined` when it did not refuse. */
-async function runTask(args: string[]): Promise<string | undefined> {
+async function runTask(args: string[], interactive = false): Promise<string | undefined> {
   const cmd = createLocalRunTaskCommand();
   cmd.exitOverride();
   const out: string[] = [];
@@ -140,7 +150,7 @@ async function runTask(args: string[]): Promise<string | undefined> {
   const savedExitCode = process.exitCode;
   process.exitCode = undefined;
   try {
-    await cmd.parseAsync(['S/TD', '--no-pull', '--no-interactive-overrides', ...args], {
+    await cmd.parseAsync(['S/TD', '--no-pull', ...(interactive ? [] : ['--no-interactive-overrides']), ...args], {
       from: 'user',
     }).catch((e: unknown) => out.push(String(e)));
     const failed =
@@ -186,6 +196,26 @@ describe('cdkl run-task: an unresolvable image refuses at the right point (go-to
     h.stacks = [stackWith([{ name: 'app', image: UNPARSEABLE, essential: true }])];
     const err = await runTask(['--assume-role', 'arn:aws:iam::123456789012:role/r']);
     expect(err).toMatch(/app.* has an unparseable Image property/);
+    expect(h.stsSend).not.toHaveBeenCalled();
+    expect(h.runEcsTask).not.toHaveBeenCalled();
+  });
+
+  it('in a terminal, a declined boot prompt refuses before the --assume-role STS call', async () => {
+    h.stacks = [stackWith([{ name: 'app', image: UNPARSEABLE, essential: true }])];
+    h.resolveImageOverrides = async () => new Map();
+    const tty = [process.stdin, process.stdout].map((s) => Object.getOwnPropertyDescriptor(s, 'isTTY'));
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    try {
+      const refusal = await runTask(['--assume-role', 'arn:aws:iam::123456789012:role/r'], true);
+      expect(refusal).toMatch(/app.* has an unparseable Image property/);
+    } finally {
+      h.resolveImageOverrides = undefined;
+      [process.stdin, process.stdout].forEach((s, i) => {
+        if (tty[i]) Object.defineProperty(s, 'isTTY', tty[i]!);
+        else delete (s as { isTTY?: boolean }).isTTY;
+      });
+    }
     expect(h.stsSend).not.toHaveBeenCalled();
     expect(h.runEcsTask).not.toHaveBeenCalled();
   });

@@ -343,8 +343,10 @@ async function localRunTaskCommand(
     const task = resolveEcsTaskTarget(resolvedTarget, stacks, imageContext);
     // go-to-k/cdkd#8418 — an override (flag or boot prompt) can only ever
     // replace the representative container (first essential, else first), so
-    // an unresolvable image anywhere else refuses HERE, before any AWS call
-    // or credential; so does the representative's when nothing can cover it.
+    // an unresolvable image anywhere else refuses HERE, before the cross-stack
+    // reads; so does the representative's when nothing can cover it. A
+    // representative an override MAY cover is decided right after the
+    // override pass below, still before any task-role or sidecar credential.
     const canPromptOverride =
       options.interactiveOverrides !== false &&
       Boolean(process.stdin.isTTY && process.stdout.isTTY);
@@ -413,6 +415,25 @@ async function localRunTaskCommand(
     sigtermHandler = (): void => onSignal('SIGTERM');
     process.on('SIGINT', sigintHandler);
     process.on('SIGTERM', sigtermHandler);
+
+    // Issue #388 — `--image-override`: rebuild a pinned (deployed-registry)
+    // task-def container image from a local Dockerfile and thread the built tag
+    // into the run. A pinned-but-uncovered image WARNs (local edits won't take
+    // effect); a local CDK asset already rebuilds locally, so this is a no-op.
+    // Resolved BEFORE the task role and the sidecar credentials
+    // (go-to-k/cdkd#8418): which containers the override covers decides the
+    // image refusal below, and the override needs no credential.
+    const imageOverrideResult = await resolveRunTaskImageOverride({
+      task,
+      target: resolvedTarget,
+      options,
+      cwd: process.cwd(),
+    });
+    // Issue #847 / go-to-k/cdkd#8418 — an image no override covered has no URI
+    // to pull: refuse it before any credential, the task network or any
+    // container exists (and before the "local edits will not take effect" WARN,
+    // which would mislead).
+    assertEcsTaskImagesResolvable(task, imageOverrideResult.imageOverrideByContainer);
 
     // `--assume-task-role` branches: bare flag (boolean `true`) uses the
     // task definition's resolved `TaskRoleArn`; otherwise the
@@ -515,23 +536,9 @@ async function localRunTaskCommand(
       runOpts.defaultCredentials = sidecarCredentials;
     }
 
-    // Issue #388 — `--image-override`: rebuild a pinned (deployed-registry)
-    // task-def container image from a local Dockerfile and thread the built tag
-    // into the run. A pinned-but-uncovered image WARNs (local edits won't take
-    // effect); a local CDK asset already rebuilds locally, so this is a no-op.
-    const imageOverrideResult = await resolveRunTaskImageOverride({
-      task,
-      target: resolvedTarget,
-      options,
-      cwd: process.cwd(),
-    });
     if (imageOverrideResult.imageOverrideByContainer) {
       runOpts.imageOverrideByContainer = imageOverrideResult.imageOverrideByContainer;
     }
-    // Issue #847 — a same-stack ECR image no override covered has no URI to
-    // pull: refuse it before the task network or any container exists (and
-    // before the "local edits will not take effect" WARN, which would mislead).
-    assertEcsTaskImagesResolvable(task, runOpts.imageOverrideByContainer);
     if (!imageOverrideResult.imageOverrideByContainer && imageOverrideResult.pinnedUncovered) {
       logger.warn(
         'Task definition image is pinned to a deployed registry; local source edits will not take ' +
