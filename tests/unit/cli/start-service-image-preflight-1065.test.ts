@@ -320,3 +320,27 @@ describe('reloadAllServices with a live controller (#1065)', () => {
     expect(info.mock.calls.map((c) => String(c[0])).join('\n')).not.toMatch(/\(no-op\)/);
   });
 });
+
+describe('state-source setup errors (#1065)', () => {
+  it('boot: an invalid state-source flag is still reported, before the shared network', async () => {
+    const err = await boot(
+      serviceStack([{ name: 'app', image: PUBLIC, essential: true }]),
+      options({ fromCfnStack: '' })
+    );
+    expect(String(err)).toMatch(/--from-cfn-stack requires a non-empty stack name/);
+    expect(createSharedSvcNetwork).not.toHaveBeenCalled();
+  });
+
+  it('reload: the same setup error refuses the target instead of rolling it', async () => {
+    const { refusal } = await reloadImageRefusal({
+      target: 'S/Web',
+      stacks: [serviceStack([{ name: 'app', image: PUBLIC, essential: true }])],
+      options: options({ fromCfnStack: '' }),
+      extraStateProviders: undefined,
+      logger: getLogger(),
+      overridden: false,
+    });
+    expect(refusal).toMatch(/could not be resolved: .*--from-cfn-stack requires a non-empty stack name/);
+  });
+});
+

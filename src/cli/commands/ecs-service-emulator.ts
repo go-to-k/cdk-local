@@ -820,10 +820,12 @@ export async function runEcsServiceEmulator(
     //      record the resulting local-only tags.
     // Throws on a malformed flag / missing Dockerfile / build failure
     // — the emulator's outer try/finally tears down what was set up.
-    // Runs BEFORE the shared sidecar credentials, the shared network and the
-    // front-door (go-to-k/cdk-local#1065): it needs none of them, and it is
-    // where a service image nothing covers is refused, so a refused run
-    // creates nothing first.
+    // Stages 1-3 (`selectImageOverrides`) run HERE, before the shared sidecar
+    // credentials, the shared network and the front-door
+    // (go-to-k/cdk-local#1065): they need none of them, and they are where a
+    // service image nothing covers is refused, so a refused run creates
+    // nothing first. Stage 4 (`buildImageOverrides`) runs after the front-door,
+    // just before the boot loop.
     const imageOverrideSelection = await selectImageOverrides({
       perTarget: perTarget.map((pt) => pt.boot.target),
       stacks,
@@ -905,6 +907,7 @@ export async function runEcsServiceEmulator(
     // The override builds (#238 stage 4) run here, after the shared
     // credentials, network and front-door: a host-port bind or credential
     // failure still surfaces before any docker build budget is spent.
+    throwIfStopping();
     const { tags: imageOverrideTags, overrides: imageOverrideMap } =
       await buildImageOverrides(imageOverrideSelection);
     throwIfStopping();
@@ -1304,8 +1307,8 @@ export async function reloadAllServices(args: {
       continue;
     }
     // The preflight loaded state: a signal during it must not start a build.
-    // The platform below reuses the preflight's peek, so no await is left
-    // between this check and the build.
+    // The platform below reuses the preflight's peek (an await with no I/O
+    // or Docker work), so nothing slow sits between this check and the build.
     if (reloadCancelled(signal, logger)) return;
     try {
       // #1038 — rebuild for the platform the re-synthesized task runs as.
@@ -3471,8 +3474,20 @@ async function peekServiceForTarget(
   extraStateProviders: ExtraStateProviders | undefined,
   logger: ReturnType<typeof getLogger>
 ): Promise<ResolvedEcsService | undefined> {
-  const outcome = await peekServiceOutcome(target, stacks, options, extraStateProviders, logger);
+  // A state-source setup error (an invalid flag) still throws here, as it did
+  // before #1065: the boot reports it instead of booting without state.
+  const outcome = await peekServiceOutcome(target, stacks, options, extraStateProviders, logger, {
+    rethrowSetupErrors: true,
+  });
   return 'service' in outcome ? outcome.service : undefined;
+}
+
+/** Carries a state-source setup error past {@link peekServiceOutcome}'s catch. */
+class PeekSetupError {
+  readonly cause: unknown;
+  constructor(cause: unknown) {
+    this.cause = cause;
+  }
 }
 
 /**
@@ -3485,18 +3500,24 @@ async function peekServiceOutcome(
   stacks: StackInfo[],
   options: EcsServiceEmulatorOptions,
   extraStateProviders: ExtraStateProviders | undefined,
-  logger: ReturnType<typeof getLogger>
+  logger: ReturnType<typeof getLogger>,
+  opts: { rethrowSetupErrors?: boolean } = {}
 ): Promise<{ service: ResolvedEcsService } | { error: string }> {
   let stateProvider: ReturnType<typeof createLocalStateProvider> | undefined;
   try {
     const candidate = pickCandidateStack(target, stacks);
-    stateProvider = createLocalStateProvider(
-      options,
-      candidate?.stackName ?? '',
-      await resolveCfnFallbackRegion(options, candidate?.region),
-      extraStateProviders,
-      { workload: UNNAMED_WORKLOAD }
-    );
+    try {
+      stateProvider = createLocalStateProvider(
+        options,
+        candidate?.stackName ?? '',
+        await resolveCfnFallbackRegion(options, candidate?.region),
+        extraStateProviders,
+        { workload: UNNAMED_WORKLOAD }
+      );
+    } catch (err) {
+      if (opts.rethrowSetupErrors) throw new PeekSetupError(err);
+      throw err;
+    }
     // Suppress the "needs deployed state" WARN here: this is a peek (its own
     // errors are DEBUG, below), and the real boot path emits the WARN once.
     const imageContext: EcsImageResolutionContext | undefined =
@@ -3509,6 +3530,7 @@ async function peekServiceOutcome(
       }),
     };
   } catch (err) {
+    if (err instanceof PeekSetupError) throw err.cause;
     const error = err instanceof Error ? err.message : String(err);
     logger.debug(`Service peek failed for ${displayStackName(target)}: ${error}.`);
     return { error };
