@@ -208,12 +208,12 @@ describe('CfnLocalStateProvider.resolveAttribute', () => {
       return {};
     });
     ccSend
-      .mockRejectedValueOnce(Object.assign(new Error('slow down'), { name: 'ThrottlingException' }))
+      .mockRejectedValueOnce(Object.assign(new Error('try again'), { name: 'ServiceUnavailableException' }))
       .mockResolvedValueOnce(model({ Arn: 'first' }))
       .mockResolvedValueOnce(model({ Arn: 'second' }));
     const p = provider();
     expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
-      reason: expect.stringMatching(/ThrottlingException/),
+      reason: expect.stringMatching(/ServiceUnavailableException/),
     });
     // Not cached: the next ask retries.
     expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
@@ -233,14 +233,14 @@ describe('CfnLocalStateProvider.resolveAttribute', () => {
     p.dispose();
   });
 
-  it('retries a throttled DescribeType instead of caching the failure', async () => {
+  it('retries a failed DescribeType on the next ask instead of caching the failure', async () => {
     cfnSend
-      .mockRejectedValueOnce(Object.assign(new Error('Rate exceeded'), { name: 'Throttling' }))
+      .mockRejectedValueOnce(Object.assign(new Error('internal'), { name: 'InternalFailure' }))
       .mockResolvedValueOnce(describeType(['/properties/QueueUrl']));
     ccSend.mockResolvedValue(model({ Arn: QUEUE_ARN }));
     const p = provider();
     expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
-      reason: expect.stringMatching(/DescribeType failed: .*Throttling/),
+      reason: expect.stringMatching(/DescribeType failed: .*InternalFailure/),
     });
     expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
       value: QUEUE_ARN,
@@ -255,6 +255,58 @@ describe('CfnLocalStateProvider.resolveAttribute', () => {
     await p.resolveAttribute('X', 'AWS::X::Y', 'x', 'Arn');
     await p.resolveAttribute('X', 'AWS::X::Y', 'x', 'Arn');
     expect(cfnSend).toHaveBeenCalledTimes(1);
+    p.dispose();
+  });
+
+  it('rides out a throttled DescribeType / GetResource with backoff before failing', async () => {
+    vi.useFakeTimers();
+    try {
+      const throttle = (name: string) => Object.assign(new Error('Rate exceeded'), { name });
+      cfnSend
+        .mockRejectedValueOnce(throttle('Throttling'))
+        .mockRejectedValueOnce(throttle('Throttling'))
+        .mockResolvedValueOnce(describeType(['/properties/QueueUrl']));
+      ccSend
+        .mockRejectedValueOnce(throttle('ThrottlingException'))
+        .mockResolvedValueOnce(model({ Arn: QUEUE_ARN }));
+      const p = provider();
+      const read = p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn');
+      await vi.runAllTimersAsync();
+      expect(await read).toEqual({ value: QUEUE_ARN });
+      expect(cfnSend).toHaveBeenCalledTimes(3);
+      expect(ccSend).toHaveBeenCalledTimes(2);
+      p.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('fails with the throttle as the cause once the backoff is exhausted', async () => {
+    vi.useFakeTimers();
+    try {
+      cfnSend.mockRejectedValue(Object.assign(new Error('Rate exceeded'), { name: 'Throttling' }));
+      const p = provider();
+      const read = p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn');
+      await vi.runAllTimersAsync();
+      expect(await read).toEqual({
+        reason: expect.stringMatching(/DescribeType failed: .*Throttling/),
+      });
+      // The first attempt plus one per backoff step.
+      expect(cfnSend).toHaveBeenCalledTimes(6);
+      p.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not retry an error that is not a throttle', async () => {
+    cfnSend.mockResolvedValue(describeType(['/properties/QueueUrl']));
+    ccSend.mockRejectedValueOnce(Object.assign(new Error('denied'), { name: 'AccessDeniedException' }));
+    const p = provider();
+    expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
+      reason: expect.stringMatching(/AccessDeniedException/),
+    });
+    expect(ccSend).toHaveBeenCalledTimes(1);
     p.dispose();
   });
 

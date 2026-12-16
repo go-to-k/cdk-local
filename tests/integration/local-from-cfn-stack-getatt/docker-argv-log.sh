@@ -21,16 +21,21 @@ if [ "${1:-}" = "run" ] && [ -n "${INTEG_ARGV_LOG:-}" ]; then
 fi
 [ -n "${INTEG_CREATED_LOG:-}" ] || exec docker "$@"
 
-# Run docker, pass its stdout through unchanged, and on success record the
-# returned ID (the first line) as `<kind> <id>`.
+# Run docker with its argv, stdin and stdout byte-for-byte as given (stdout
+# is teed, not re-printed), and on success record the returned ID (the first
+# line) as `<kind> <id>`.
 record_returned_id() { # record_returned_id <kind> <docker args...>
-  local kind="$1" out rc=0
+  local kind="$1" out rc
   shift
-  out=$(docker "$@") || rc=$?
-  [ -z "${out}" ] || printf '%s\n' "${out}"
-  if [ "${rc}" -eq 0 ] && [ -n "${out}" ]; then
-    printf '%s %s\n' "${kind}" "$(printf '%s\n' "${out}" | head -1)" >>"${INTEG_CREATED_LOG}"
+  out="$(mktemp "${TMPDIR:-/tmp}/integ-out.XXXXXX")"
+  set +e
+  docker "$@" | tee "${out}"
+  rc=${PIPESTATUS[0]}
+  set -e
+  if [ "${rc}" -eq 0 ] && [ -s "${out}" ]; then
+    printf '%s %s\n' "${kind}" "$(head -1 "${out}")" >>"${INTEG_CREATED_LOG}"
   fi
+  rm -f "${out}"
   return "${rc}"
 }
 

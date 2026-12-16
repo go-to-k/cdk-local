@@ -140,8 +140,17 @@ CREATED_LOG=$(mktemp)
 export INTEG_CREATED_LOG="${CREATED_LOG}"
 
 echo "[verify] step 5: cdkl invoke — the Lambda env GetAtts are read back"
-rc=0
-CDK_DOCKER="${TEST_DIR}/docker-argv-log.sh" ${CLI} invoke "${STACK}/Fn" --from-cfn-stack --no-pull --verbose >"${OUT_FILE}" 2>&1 || rc=$?
+# A cold docker can accept the RIE port before its HTTP listener is up, and
+# the invoke then fails with `TypeError: fetch failed` (the same known flake
+# local-invoke-from-cfn-stack retries): retry that one failure, up to 3 times.
+for attempt in 1 2 3; do
+  rc=0
+  CDK_DOCKER="${TEST_DIR}/docker-argv-log.sh" ${CLI} invoke "${STACK}/Fn" --from-cfn-stack --no-pull --verbose \
+    >"${OUT_FILE}" 2>&1 || rc=$?
+  [ "${rc}" -ne 0 ] && [ "${attempt}" -lt 3 ] && grep -q 'TypeError: fetch failed' "${OUT_FILE}" || break
+  echo "[verify]   invoke attempt ${attempt}: RIE not ready (fetch failed); retrying"
+  sleep 2
+done
 [ "${rc}" -eq 0 ] || fail "invoke exited ${rc}"
 grep -qF "\"queueArn\":\"${QUEUE_ARN}\"" "${OUT_FILE}" || fail "QUEUE_ARN is not the deployed queue ARN"
 grep -qF "\"queueName\":\"${QUEUE_NAME}\"" "${OUT_FILE}" || fail "QUEUE_NAME is not the deployed queue name"

@@ -427,8 +427,10 @@ export class CfnLocalStateProvider implements LocalStateProvider {
     const decided = cloudControlIdentifierFor(resourceType, physicalId, identity);
     if ('reason' in decided) return decided;
     try {
-      const resp = await this.getCloudControlClient().send(
-        new GetResourceCommand({ TypeName: resourceType, Identifier: decided.identifier })
+      const resp = await retryThrottled(() =>
+        this.getCloudControlClient().send(
+          new GetResourceCommand({ TypeName: resourceType, Identifier: decided.identifier })
+        )
       );
       const raw = resp.ResourceDescription?.Properties;
       const model: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
@@ -456,8 +458,10 @@ export class CfnLocalStateProvider implements LocalStateProvider {
     if (!pending) {
       pending = (async (): Promise<TypeIdentity | ReadFailure> => {
         try {
-          const resp = await this.getClient().send(
-            new DescribeTypeCommand({ Type: 'RESOURCE', TypeName: resourceType })
+          const resp = await retryThrottled(() =>
+            this.getClient().send(
+              new DescribeTypeCommand({ Type: 'RESOURCE', TypeName: resourceType })
+            )
           );
           let primaryIdentifier: string[] = [];
           if (typeof resp.Schema === 'string') {
@@ -490,8 +494,8 @@ export class CfnLocalStateProvider implements LocalStateProvider {
     if (!pending) {
       pending = (async () => {
         try {
-          const resp = await this.getClient().send(
-            new DescribeStacksCommand({ StackName: stackArn })
+          const resp = await retryThrottled(() =>
+            this.getClient().send(new DescribeStacksCommand({ StackName: stackArn }))
           );
           return { outputs: buildOutputsMap(resp.Stacks?.[0]?.Outputs ?? []) };
         } catch (err) {
@@ -933,6 +937,53 @@ export class CfnLocalStateProvider implements LocalStateProvider {
 interface TypeIdentity {
   provisioningType?: string | undefined;
   primaryIdentifier: string[];
+}
+
+/**
+ * Error names AWS uses for a throttled call. `DescribeType` and Cloud Control
+ * have low per-account rates shared with every other session on the account,
+ * so a read-back call that the SDK's own (standard, 3-attempt) retries could
+ * not get through is retried here with a longer backoff before it fails.
+ */
+const THROTTLING_ERRORS = new Set([
+  'Throttling',
+  'ThrottlingException',
+  'ThrottledException',
+  'TooManyRequestsException',
+  'RequestLimitExceeded',
+  'RequestThrottled',
+  'RequestThrottledException',
+]);
+
+function isThrottled(err: unknown): boolean {
+  const e = err as { name?: unknown; $retryable?: { throttling?: unknown } } | undefined;
+  return (
+    (typeof e?.name === 'string' && THROTTLING_ERRORS.has(e.name)) ||
+    e?.$retryable?.throttling === true
+  );
+}
+
+/** Backoff before each retry of a throttled read-back call (ms; jittered up to 2x). */
+export const READBACK_THROTTLE_BACKOFF_MS: readonly number[] = [500, 1000, 2000, 4000, 8000];
+
+/**
+ * `call()`, retried after {@link READBACK_THROTTLE_BACKOFF_MS} while it fails
+ * throttled (go-to-k/cdk-local#1063). Any other error, or a throttle past the
+ * last backoff, is thrown as it is.
+ */
+export async function retryThrottled<T>(
+  call: () => Promise<T>,
+  backoffMs: readonly number[] = READBACK_THROTTLE_BACKOFF_MS
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await call();
+    } catch (err) {
+      const wait = backoffMs[attempt];
+      if (wait === undefined || !isThrottled(err)) throw err;
+      await new Promise((r) => setTimeout(r, wait + Math.floor(Math.random() * wait)));
+    }
+  }
 }
 
 /** Why a read failed; `transient` for a failed AWS call, retried on the next ask. */
