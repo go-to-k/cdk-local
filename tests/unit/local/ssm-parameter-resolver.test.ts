@@ -187,6 +187,91 @@ describe('resolveSsmParameters', () => {
     expect(out.secureStringLogicalIds).toEqual([]);
   });
 
+  // go-to-k/cdkd#8411: a parameter shared from another account is requested by
+  // its full ARN. Whichever form the response names it by, the value lands.
+  const SHARED_ARN = 'arn:aws:ssm:us-east-1:111111111111:parameter/shared/db-host';
+  it.each([
+    ['its ARN as Name', { Name: SHARED_ARN, ARN: SHARED_ARN }],
+    ['its plain name as Name, the ARN as ARN', { Name: '/shared/db-host', ARN: SHARED_ARN }],
+  ])('resolves a shared parameter requested by ARN when the response carries %s', async (_, shape) => {
+    sendMock.mockResolvedValueOnce({
+      Parameters: [{ ...shape, Value: 'db.shared', Type: 'SecureString' }],
+      InvalidParameters: [],
+    });
+    const client = new SSMClient({ region: 'us-east-1' });
+    const out = await resolveSsmParameters(
+      client,
+      [{ logicalId: 'SharedHost', ssmName: SHARED_ARN, isList: false }],
+      '--from-state'
+    );
+    expect(out.values).toEqual({ SharedHost: 'db.shared' });
+    expect(out.secureStringLogicalIds).toEqual(['SharedHost']);
+  });
+
+  it('serves one parameter to a by-name and a by-ARN request alike, once each', async () => {
+    const ownArn = 'arn:aws:ssm:us-east-1:222222222222:parameter/app/db-host';
+    // The by-name and the by-ARN request go in separate calls; SSM names the
+    // parameter the same way in both answers.
+    const entry = { Name: '/app/db-host', ARN: ownArn, Value: 'db.internal', Type: 'SecureString' };
+    sendMock.mockImplementation(async () => ({ Parameters: [{ ...entry }], InvalidParameters: [] }));
+    const client = new SSMClient({ region: 'us-east-1' });
+    const out = await resolveSsmParameters(
+      client,
+      [
+        { logicalId: 'ByName', ssmName: '/app/db-host', isList: false },
+        { logicalId: 'ByArn', ssmName: ownArn, isList: false },
+      ],
+      '--from-state'
+    );
+    expect(out.values).toEqual({ ByName: 'db.internal', ByArn: 'db.internal' });
+    expect(out.secureStringLogicalIds.sort()).toEqual(['ByArn', 'ByName']);
+  });
+
+  it('never answers an own-account by-name request with a same-named shared parameter', async () => {
+    // Requests by name and by ARN go in separate calls; each entry answers only
+    // its own call's requests, whichever way it names the parameter.
+    sendMock.mockImplementation(async (cmd: { input: { Names: string[] } }) =>
+      cmd.input.Names[0]!.startsWith('arn:')
+        ? { Parameters: [{ Name: '/shared/db-host', ARN: SHARED_ARN, Value: 'shared' }] }
+        : { Parameters: [], InvalidParameters: ['/shared/db-host'] }
+    );
+    const client = new SSMClient({ region: 'us-east-1' });
+    const out = await resolveSsmParameters(
+      client,
+      [
+        { logicalId: 'Own', ssmName: '/shared/db-host', isList: false },
+        { logicalId: 'Shared', ssmName: SHARED_ARN, isList: false },
+      ],
+      '--from-state'
+    );
+    expect(out.values).toEqual({ Shared: 'shared' });
+    const calls = sendMock.mock.calls.map((c) => (c[0] as { input: { Names: string[] } }).input.Names);
+    expect(calls).toEqual([['/shared/db-host'], [SHARED_ARN]]);
+  });
+
+  it('answers a version- or label-selected request from its own entry, never the unselected one', async () => {
+    // SSM returns `/x:1` as Name `/x` plus Selector `:1`.
+    sendMock.mockResolvedValueOnce({
+      Parameters: [
+        { Name: '/app/x', Selector: ':1', Value: 'v1' },
+        { Name: '/app/x', Value: 'latest' },
+        { Name: '/app/x', Selector: ':prod', Value: 'labelled' },
+      ],
+      InvalidParameters: [],
+    });
+    const client = new SSMClient({ region: 'us-east-1' });
+    const out = await resolveSsmParameters(
+      client,
+      [
+        { logicalId: 'Pinned', ssmName: '/app/x:1', isList: false },
+        { logicalId: 'Latest', ssmName: '/app/x', isList: false },
+        { logicalId: 'Labelled', ssmName: '/app/x:prod', isList: false },
+      ],
+      '--from-state'
+    );
+    expect(out.values).toEqual({ Pinned: 'v1', Latest: 'latest', Labelled: 'labelled' });
+  });
+
   it('maps multiple logical IDs that share one SSM name', async () => {
     sendMock.mockResolvedValueOnce({
       Parameters: [{ Name: '/shared', Value: 'one' }],
