@@ -341,24 +341,18 @@ async function localRunTaskCommand(
       stateProviderFor
     );
     const task = resolveEcsTaskTarget(resolvedTarget, stacks, imageContext);
-    // go-to-k/cdkd#8418 — an override (flag or boot prompt) can only ever
-    // replace the representative container (first essential, else first), so
-    // an unresolvable image anywhere else refuses HERE, before the cross-stack
-    // reads; so does the representative's when nothing can cover it. A
-    // representative an override MAY cover is decided right after the
-    // override pass below, still before any task-role or sidecar credential.
-    const canPromptOverride =
-      options.interactiveOverrides !== false &&
-      Boolean(process.stdin.isTTY && process.stdout.isTTY);
-    const representative = task.containers.find((c) => c.essential) ?? task.containers[0];
-    assertEcsTaskImagesResolvable(
+    // Issue #388 / go-to-k/cdkd#8418 — decide the `--image-override`
+    // mappings (boot prompt included) right after resolving the task: which
+    // container an override replaces decides whether an image cdk-local cannot
+    // resolve refuses, and that refusal (with its own message) comes before
+    // the cross-stack reads, any credential, the task network or any
+    // container. The build itself runs later, after the credential checks.
+    const imageOverrideSelection = await selectRunTaskImageOverride({
       task,
-      new Set(
-        (options.imageOverride?.length || canPromptOverride) && representative
-          ? [representative.name]
-          : []
-      )
-    );
+      target: resolvedTarget,
+      options,
+      cwd: process.cwd(),
+    });
     logger.info(
       `Target: ${displayStackName(`${task.stack.stackName}/${task.taskDefinitionLogicalId}`)} (family=${displayIdent(task.family)}, containers=${task.containers.length})`
     );
@@ -415,25 +409,6 @@ async function localRunTaskCommand(
     sigtermHandler = (): void => onSignal('SIGTERM');
     process.on('SIGINT', sigintHandler);
     process.on('SIGTERM', sigtermHandler);
-
-    // Issue #388 — `--image-override`: rebuild a pinned (deployed-registry)
-    // task-def container image from a local Dockerfile and thread the built tag
-    // into the run. A pinned-but-uncovered image WARNs (local edits won't take
-    // effect); a local CDK asset already rebuilds locally, so this is a no-op.
-    // Resolved BEFORE the task role and the sidecar credentials
-    // (go-to-k/cdkd#8418): which containers the override covers decides the
-    // image refusal below, and the override needs no credential.
-    const imageOverrideResult = await resolveRunTaskImageOverride({
-      task,
-      target: resolvedTarget,
-      options,
-      cwd: process.cwd(),
-    });
-    // Issue #847 / go-to-k/cdkd#8418 — an image no override covered has no URI
-    // to pull: refuse it before any credential, the task network or any
-    // container exists (and before the "local edits will not take effect" WARN,
-    // which would mislead).
-    assertEcsTaskImagesResolvable(task, imageOverrideResult.imageOverrideByContainer);
 
     // `--assume-task-role` branches: bare flag (boolean `true`) uses the
     // task definition's resolved `TaskRoleArn`; otherwise the
@@ -536,9 +511,19 @@ async function localRunTaskCommand(
       runOpts.defaultCredentials = sidecarCredentials;
     }
 
+    // Issue #388 — `--image-override`: rebuild a pinned (deployed-registry)
+    // task-def container image from a local Dockerfile and thread the built tag
+    // into the run. A pinned-but-uncovered image WARNs (local edits won't take
+    // effect); a local CDK asset already rebuilds locally, so this is a no-op.
+    const imageOverrideResult = await buildRunTaskImageOverride(imageOverrideSelection);
     if (imageOverrideResult.imageOverrideByContainer) {
       runOpts.imageOverrideByContainer = imageOverrideResult.imageOverrideByContainer;
     }
+    // Issue #847 — an image no override covered has no URI to pull: refuse it
+    // before the task network or any container exists (and before the "local
+    // edits will not take effect" WARN, which would mislead). The selection
+    // above already refused every case it could decide.
+    assertEcsTaskImagesResolvable(task, runOpts.imageOverrideByContainer);
     if (!imageOverrideResult.imageOverrideByContainer && imageOverrideResult.pinnedUncovered) {
       logger.warn(
         'Task definition image is pinned to a deployed registry; local source edits will not take ' +
@@ -1148,7 +1133,14 @@ function runTaskOverrideKeyAliases(task: ResolvedEcsTask): string[] {
  * stays uncovered, or when a per-service build-input flag is orphaned
  * (`enforceImageOverrideOrphans`). Exported for unit testing.
  */
-export async function resolveRunTaskImageOverride(args: {
+export async function resolveRunTaskImageOverride(
+  args: RunTaskImageOverrideArgs
+): Promise<RunTaskImageOverrideResult> {
+  return buildRunTaskImageOverride(await selectRunTaskImageOverride(args));
+}
+
+/** The arguments of {@link resolveRunTaskImageOverride}. */
+export interface RunTaskImageOverrideArgs {
   task: ResolvedEcsTask;
   target: string;
   options: Pick<
@@ -1163,7 +1155,31 @@ export async function resolveRunTaskImageOverride(args: {
     | 'platform'
   >;
   cwd?: string;
-}): Promise<RunTaskImageOverrideResult> {
+}
+
+/**
+ * The override decisions {@link selectRunTaskImageOverride} made, before any
+ * build: either a final result, or the mappings
+ * {@link buildRunTaskImageOverride} builds.
+ */
+export type RunTaskImageOverrideSelection =
+  | { result: RunTaskImageOverrideResult }
+  | {
+      args: RunTaskImageOverrideArgs;
+      overrides: Awaited<ReturnType<typeof resolveImageOverrides>>;
+      pinned: boolean;
+      uncovered: string[];
+    };
+
+/**
+ * The selection half of {@link resolveRunTaskImageOverride}: flag parsing, the
+ * boot prompt, the orphan check, the image refusal and `--strict-overrides`.
+ * It builds nothing and needs no credential, so the command runs it right
+ * after resolving the task (go-to-k/cdkd#8418) and builds later.
+ */
+export async function selectRunTaskImageOverride(
+  args: RunTaskImageOverrideArgs
+): Promise<RunTaskImageOverrideSelection> {
   const { task, target, options, cwd } = args;
   const essential = task.containers.find((c) => c.essential) ?? task.containers[0];
   const pinned = essential !== undefined && essential.image.kind !== 'cdk-asset';
@@ -1197,7 +1213,9 @@ export async function resolveRunTaskImageOverride(args: {
     rawFlags.pickerPaths.length === 0 &&
     rawFlags.perService.size === 0
   ) {
-    return {};
+    // go-to-k/cdkd#8418 — nothing can cover any image.
+    assertEcsTaskImagesResolvable(task);
+    return { result: {} };
   }
 
   const overrides = await resolveImageOverrides({
@@ -1228,8 +1246,18 @@ export async function resolveRunTaskImageOverride(args: {
     );
   }
 
-  if (overrides.size === 0) return { pinnedUncovered: pinned };
+  if (overrides.size === 0) return { result: { pinnedUncovered: pinned } };
+  return { args, overrides, pinned, uncovered };
+}
 
+/** The build half of {@link resolveRunTaskImageOverride}. */
+export async function buildRunTaskImageOverride(
+  selection: RunTaskImageOverrideSelection
+): Promise<RunTaskImageOverrideResult> {
+  if ('result' in selection) return selection.result;
+  const { args, overrides, pinned, uncovered } = selection;
+  const { task, target, options } = args;
+  const essential = task.containers.find((c) => c.essential) ?? task.containers[0];
   // #1038 — build for the platform the task runs as.
   const tags = await runImageOverrideBuilds(
     overrides,

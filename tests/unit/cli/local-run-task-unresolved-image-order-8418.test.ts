@@ -75,7 +75,9 @@ const { createLocalRunTaskCommand, resolveRunTaskImageOverride } = await import(
 
 const UNPARSEABLE = { 'Fn::If': ['Cond', 'a', 'b'] };
 
-function stackWith(containers: Array<{ name: string; image: unknown; essential: boolean }>) {
+function stackWith(
+  containers: Array<{ name: string; image: unknown; essential: boolean; command?: unknown[] }>
+) {
   return {
     stackName: 'S',
     displayName: 'S',
@@ -93,6 +95,7 @@ function stackWith(containers: Array<{ name: string; image: unknown; essential: 
               Name: c.name,
               Image: c.image,
               Essential: c.essential,
+              ...(c.command && { Command: c.command }),
             })),
           },
         },
@@ -217,6 +220,47 @@ describe('cdkl run-task: an unresolvable image refuses at the right point (go-to
       });
     }
     expect(h.stsSend).not.toHaveBeenCalled();
+    expect(h.runEcsTask).not.toHaveBeenCalled();
+  });
+
+  it('an unresolved Command element does not mask the image refusal', async () => {
+    h.stacks = [
+      stackWith([
+        {
+          name: 'app',
+          image: UNPARSEABLE,
+          essential: true,
+          command: ['run', { 'Fn::ImportValue': 'SomeExport' }],
+        },
+      ]),
+    ];
+    // A terminal whose boot prompt is declined: the image is decided by the
+    // override pass, which must come before the Command check.
+    h.resolveImageOverrides = async () => new Map();
+    const tty = [process.stdin, process.stdout].map((s) => Object.getOwnPropertyDescriptor(s, 'isTTY'));
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+    try {
+      const refusal = await runTask([], true);
+      expect(refusal).toMatch(/app.* has an unparseable Image property/);
+    } finally {
+      h.resolveImageOverrides = undefined;
+      [process.stdin, process.stdout].forEach((s, i) => {
+        if (tty[i]) Object.defineProperty(s, 'isTTY', tty[i]!);
+        else delete (s as { isTTY?: boolean }).isTTY;
+      });
+    }
+    expect(h.runEcsTask).not.toHaveBeenCalled();
+  });
+
+  it('the override build waits for the task-role check', async () => {
+    // Bare --assume-role with no TaskRoleArn refuses; the build must not run first.
+    h.stacks = [
+      stackWith([{ name: 'app', image: 'public.ecr.aws/docker/library/nginx:latest', essential: true }]),
+    ];
+    const refusal = await runTask(['--image-override', `S/TD=${dockerfile}`, '--assume-role']);
+    expect(refusal).toBeDefined();
+    expect(h.runImageOverrideBuilds).not.toHaveBeenCalled();
     expect(h.runEcsTask).not.toHaveBeenCalled();
   });
 

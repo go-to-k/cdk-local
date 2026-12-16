@@ -81,7 +81,7 @@ Rebuilds a pinned target from a local Dockerfile under the deterministic tag
   container; a pinned but uncovered image WARNs.
 - An image the resolver cannot resolve is deferred (#847, go-to-k/cdkd#8418),
   never thrown; `assertEcsTaskImagesResolvable` refuses an uncovered one before
-  any network exists. `--image-context` sets the build context.
+  the task network exists. `--image-context` sets the build context.
 
 ### `start-alb`
 

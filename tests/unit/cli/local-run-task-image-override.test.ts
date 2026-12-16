@@ -262,16 +262,16 @@ describe('resolveRunTaskImageOverride (issue #388)', () => {
 // Issue #847 — `cdkl run-task` refuses a same-stack ECR image no override
 // covered, after the override pass and before the task runs.
 describe('run-task same-stack ECR refusal wiring (issue #847)', () => {
-  it('asserts image resolvability against the override map before runEcsTask', async () => {
+  it('asserts image resolvability against runOpts.imageOverrideByContainer before runEcsTask', async () => {
     const { readFileSync } = await import('node:fs');
     const { fileURLToPath } = await import('node:url');
     const source = readFileSync(
       fileURLToPath(new URL('../../../src/cli/commands/local-run-task.ts', import.meta.url)),
       'utf-8'
     );
-    const overrideIdx = source.indexOf('await resolveRunTaskImageOverride({');
+    const overrideIdx = source.indexOf('await buildRunTaskImageOverride(');
     const assertIdx = source.indexOf(
-      'assertEcsTaskImagesResolvable(task, imageOverrideResult.imageOverrideByContainer)'
+      'assertEcsTaskImagesResolvable(task, runOpts.imageOverrideByContainer)'
     );
     const runIdx = source.indexOf('await runEcsTask(');
     expect(overrideIdx).toBeGreaterThan(-1);
