@@ -463,3 +463,41 @@ describe('nested stack parameters: a {{resolve:}} built from a sensitive parent 
   });
 });
 
+describe('nested stack parameters: an unselected Fn::Select element does not decide', () => {
+  it('keeps the selected sensitive value when another element spells a reference', async () => {
+    const ARN = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:db-AbCdEf';
+    const provider = {
+      ...cfnProvider(),
+      resolveTemplateSsmParameters: vi.fn(async () => ({
+        values: { PwArn: ARN },
+        secureStringLogicalIds: ['PwArn'],
+      })),
+    };
+    const parent = {
+      stackName: 'Parent',
+      region: 'us-east-1',
+      template: { Parameters: { PwArn: { Type: 'String' } }, Resources: {} },
+    } as unknown as StackInfo;
+    const child = {
+      stackName: 'ParentChild',
+      region: 'us-east-1',
+      template: { Resources: {} },
+      nestedStack: {
+        logicalId: 'Child',
+        parentStackName: 'Parent',
+        parameters: {
+          Picked: {
+            'Fn::Select': [
+              0,
+              [{ Ref: 'PwArn' }, { 'Fn::Sub': '{{resolve:secretsmanager:${PwArn}:SecretString:pw}}' }],
+            ],
+          },
+        },
+      },
+    } as unknown as StackInfo;
+    const out = await resolveNestedStackParameters(child, parent, provider);
+    expect(out.values).toEqual({ Picked: ARN });
+    expect(out.secureStringLogicalIds).toEqual(['Picked']);
+  });
+});
+

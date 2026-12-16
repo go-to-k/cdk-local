@@ -362,3 +362,38 @@ describe('sensitive-parameter Ref sinks (#1063 round 2)', () => {
   });
 });
 
+describe('the assembled reference, not the template text, decides (#1063 round 3)', () => {
+  const ARN = 'arn:aws:secretsmanager:us-east-1:1:secret:db-AbCdEf';
+  const context = (params: Record<string, string>) => ({
+    resources: {},
+    parameters: params,
+    sensitiveParameters: new Set(Object.keys(params)),
+  });
+
+  it('refuses a reference split across Fn::Join elements around a sensitive Ref', async () => {
+    const value = {
+      'Fn::Join': ['', ['{{res', 'olve:secretsmanager:', { Ref: 'PwArn' }, ':SecretString:pw}}']],
+    };
+    const ctx = context({ PwArn: ARN });
+    expect(substituteEnvVarsFromState({ K: value }, ctx).env['K']).toBeUndefined();
+    expect((await substituteEnvVarsFromStateAsync({ K: value }, ctx)).env['K']).toBeUndefined();
+  });
+
+  it('refuses a reference straddling template text and a sensitive value', () => {
+    const value = { 'Fn::Join': ['', ['{{res', { Ref: 'Tail' }]] };
+    const ctx = context({ Tail: 'olve:secretsmanager:x:SecretString:pw}}' });
+    expect(substituteEnvVarsFromState({ K: value }, ctx).audit.unresolved[0]!.reason).toMatch(
+      /dynamic reference/
+    );
+  });
+
+  it("serves a SecureString's own plaintext holding token text, Ref'd whole or inside literal text", () => {
+    const plaintext = 'p-{{resolve:secretsmanager:x:SecretString:pw}}';
+    const ctx = context({ Pw: plaintext });
+    expect(substituteEnvVarsFromState({ K: { Ref: 'Pw' } }, ctx).env['K']).toBe(plaintext);
+    expect(
+      substituteEnvVarsFromState({ K: { 'Fn::Join': ['', ['x=', { Ref: 'Pw' }]] } }, ctx).env['K']
+    ).toBe(`x=${plaintext}`);
+  });
+});
+

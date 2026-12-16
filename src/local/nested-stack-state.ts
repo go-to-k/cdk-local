@@ -8,7 +8,7 @@ import { isSecretCapableGetAtt } from './secret-attributes.js';
 import type { ResolvedSsmParameters } from './ssm-parameter-resolver.js';
 import {
   substituteAgainstStateAsync,
-  templateSpellsDynamicReference,
+  sensitiveBuildsReferenceAsync,
   type SubstitutionContext,
 } from './state-resolver.js';
 import { deployedFillMayBeSecret } from './dynamic-reference-resolver.js';
@@ -150,7 +150,12 @@ export async function resolveNestedStackParameters(
     // as its token (the child skips a sensitive value's dynamic-reference
     // pass): dropped like an unresolved one, as `resolveWithSensitivity` does
     // for a value substituted directly (go-to-k/cdk-local#1063).
-    if (sensitive && templateSpellsDynamicReference(value)) {
+    if (
+      sensitive &&
+      typeof result.value === 'string' &&
+      result.value.includes('{{resolve:') &&
+      (await sensitiveBuildsReferenceAsync(value, context))
+    ) {
       unresolved.push(name);
       continue;
     }
