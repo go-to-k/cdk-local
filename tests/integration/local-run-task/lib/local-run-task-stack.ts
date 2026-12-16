@@ -60,5 +60,29 @@ export class LocalRunTaskStack extends cdk.Stack {
       command: ['configure', 'list'],
       memoryReservationMiB: 64,
     });
+
+    // go-to-k/cdkd#8418: an Image cdk-local cannot resolve at all (a
+    // condition-picked image, `Fn::If`). `--image-override` replaces the
+    // container, so its original image never has to resolve; uncovered, the
+    // run refuses with the resolver's message.
+    const pick = new cdk.CfnCondition(this, 'Cond8418', {
+      expression: cdk.Fn.conditionEquals(cdk.Aws.REGION, 'us-east-1'),
+    });
+    const unresolvableTask = new ecs.TaskDefinition(this, 'UnresolvableImageTask', {
+      compatibility: ecs.Compatibility.EC2,
+      networkMode: ecs.NetworkMode.BRIDGE,
+    });
+    unresolvableTask.addContainer('web', {
+      image: ecs.ContainerImage.fromRegistry(
+        cdk.Fn.conditionIf(
+          pick.logicalId,
+          'public.ecr.aws/nginx/nginx:alpine',
+          'public.ecr.aws/nginx/nginx:latest'
+        ).toString()
+      ),
+      essential: true,
+      portMappings: [{ containerPort: 80, hostPort: 18082, protocol: ecs.Protocol.TCP }],
+      memoryReservationMiB: 64,
+    });
   }
 }
