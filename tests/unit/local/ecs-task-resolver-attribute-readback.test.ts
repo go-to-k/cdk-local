@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vite-plus/test';
 import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
 import {
+  ecsTargetTaskDefinitions,
   prefetchEcsStateAttributes,
   resolveEcsTaskTarget,
 } from '../../../src/local/ecs-task-resolver.js';
@@ -28,6 +29,8 @@ function cfnRecords(): Record<string, ResourceState> {
     Key: record('AKIAEXAMPLE', 'AWS::IAM::AccessKey'),
     Repo: record('my-repo', 'AWS::ECR::Repository'),
     TaskDef: record('arn:td', 'AWS::ECS::TaskDefinition'),
+    OtherTask: record('arn:td2', 'AWS::ECS::TaskDefinition'),
+    Inner: record('arn:aws:cloudformation:us-east-1:123456789012:stack/Inner/x', 'AWS::CloudFormation::Stack'),
   };
 }
 
@@ -41,6 +44,19 @@ function stack(): StackInfo {
         Secret: { Type: 'AWS::SecretsManager::Secret' },
         Key: { Type: 'AWS::IAM::AccessKey' },
         Repo: { Type: 'AWS::ECR::Repository' },
+        Inner: { Type: 'AWS::CloudFormation::Stack' },
+        OtherTask: {
+          Type: 'AWS::ECS::TaskDefinition',
+          Properties: {
+            ContainerDefinitions: [
+              {
+                Name: 'other',
+                Image: 'x',
+                Environment: [{ Name: 'T', Value: { 'Fn::GetAtt': ['Secret', 'Name'] } }],
+              },
+            ],
+          },
+        },
         TaskDef: {
           Type: 'AWS::ECS::TaskDefinition',
           Properties: {
@@ -53,13 +69,23 @@ function stack(): StackInfo {
                   { Name: 'QUEUE_NAME', Value: { 'Fn::Sub': 'name=${Queue.QueueName}' } },
                   { Name: 'AWS_SECRET', Value: { 'Fn::GetAtt': ['Key', 'SecretAccessKey'] } },
                   { Name: 'PLAIN', Value: 'x' },
+                  { Name: 'INNER', Value: { 'Fn::GetAtt': ['Inner', 'Outputs.Token'] } },
                 ],
-                Secrets: [{ Name: 'DB', ValueFrom: { 'Fn::GetAtt': ['Secret', 'Id'] } }],
+                Secrets: [
+                  { Name: 'DB', ValueFrom: { 'Fn::GetAtt': ['Secret', 'Id'] } },
+                  // A nested output holding a secret ARN (kept) and one holding
+                  // anything else (refused, never echoed).
+                  { Name: 'NESTED_ARN', ValueFrom: { 'Fn::GetAtt': ['Inner', 'Outputs.SecretArn'] } },
+                  { Name: 'NESTED_RAW', ValueFrom: { 'Fn::GetAtt': ['Inner', 'Outputs.Token'] } },
+                ],
+                // One distinct attribute per argv field: each is read for itself.
                 Command: [
                   'run',
-                  { 'Fn::GetAtt': ['Queue', 'Arn'] },
+                  { 'Fn::GetAtt': ['Queue', 'QueueUrl'] },
                   { 'Fn::GetAtt': ['Key', 'SecretAccessKey'] },
                 ],
+                EntryPoint: [{ 'Fn::GetAtt': ['Repo', 'RepositoryUri'] }],
+                HealthCheck: { Command: ['CMD', { 'Fn::GetAtt': ['Secret', 'Name'] }] },
               },
               {
                 Name: 'sidecar',
@@ -81,6 +107,11 @@ function provider() {
     'Secret.Id': SECRET_ARN,
     'Key.SecretAccessKey': 'wJalrXUtnFEMI/K7MDENG',
     'Repo.Arn': 'arn:aws:ecr:us-east-1:123456789012:repository/my-repo',
+    'Repo.RepositoryUri': '123456789012.dkr.ecr.us-east-1.amazonaws.com/my-repo',
+    'Queue.QueueUrl': QUEUE_URL,
+    'Secret.Name': 's',
+    'Inner.Outputs.Token': 'nested-secret-token',
+    'Inner.Outputs.SecretArn': SECRET_ARN,
   };
   const resolveAttribute = vi.fn(
     async (logicalId: string, _t: string, _p: string, attribute: string): Promise<AttributeReadback> =>
@@ -102,19 +133,31 @@ describe('prefetchEcsStateAttributes + resolveEcsTaskTarget (#1063)', () => {
     expect(app.environment['QUEUE_ARN']).toBe(QUEUE_ARN);
     expect(app.environment['QUEUE_NAME']).toBe('name=q');
     expect(app.environment['PLAIN']).toBe('x');
-    // A credential attribute is served through the value-less `-e KEY` channel.
+    // A credential attribute and a nested stack output are served through the
+    // value-less `-e KEY` channel.
     expect(app.environment['AWS_SECRET']).toBe('wJalrXUtnFEMI/K7MDENG');
-    expect(app.sensitiveEnvKeys).toEqual(['AWS_SECRET']);
-    expect(app.secrets).toEqual([{ name: 'DB', valueFrom: SECRET_ARN }]);
-    expect(app.warnings).toEqual([]);
-    // The argv element reading a credential is refused, the other resolved.
-    expect(app.command).toEqual(['run', QUEUE_ARN, '']);
+    expect(app.environment['INNER']).toBe('nested-secret-token');
+    expect(app.sensitiveEnvKeys).toEqual(['AWS_SECRET', 'INNER']);
+    // A nested-output ValueFrom is kept only as a secret pointer ARN.
+    expect(app.secrets).toEqual([
+      { name: 'DB', valueFrom: SECRET_ARN },
+      { name: 'NESTED_ARN', valueFrom: SECRET_ARN },
+    ]);
+    expect(app.droppedSecretNames).toEqual(['NESTED_RAW']);
+    expect(app.warnings).toEqual([
+      expect.stringMatching(/^Secret NESTED_RAW dropped: .*is or may be a secret/),
+    ]);
+    expect(JSON.stringify(app.warnings)).not.toContain('nested-secret-token');
+    // The argv element reading a credential is refused, the others resolved.
+    expect(app.command).toEqual(['run', QUEUE_URL, '']);
+    expect(app.entryPoint).toEqual(['123456789012.dkr.ecr.us-east-1.amazonaws.com/my-repo']);
+    expect(app.healthCheck?.command).toEqual(['CMD', 's']);
     expect(app.unresolvedCommandElements).toEqual([
       expect.objectContaining({ field: 'Command', index: 2, reason: expect.stringMatching(/secret/) }),
     ]);
   });
 
-  it('reads each resource attribute once, never for a secret-capable argv-only read', async () => {
+  it('reads each attribute once, each argv field for itself, never a secret-capable argv-only read', async () => {
     const p = provider();
     const s = stack();
     // Drop the env read of the credential: only the argv one remains.
@@ -124,14 +167,61 @@ describe('prefetchEcsStateAttributes + resolveEcsTaskTarget (#1063)', () => {
     def['Environment'] = (def['Environment'] as Array<{ Name: string }>).filter(
       (e) => e.Name !== 'AWS_SECRET'
     );
-    await prefetchEcsStateAttributes(p, cfnRecords(), s);
+    await prefetchEcsStateAttributes(p, cfnRecords(), s, {
+      taskDefinitions: new Set(['TaskDef']),
+    });
     const asked = p.resolveAttribute.mock.calls.map((c) => `${c[0]}.${c[3]}`).sort();
-    expect(asked).toEqual(['Queue.Arn', 'Queue.QueueName', 'Repo.Arn', 'Secret.Id']);
+    expect(asked).toEqual([
+      'Inner.Outputs.SecretArn',
+      'Inner.Outputs.Token',
+      'Queue.Arn',
+      'Queue.QueueName',
+      'Queue.QueueUrl',
+      'Repo.Arn',
+      'Repo.RepositoryUri',
+      'Secret.Id',
+      'Secret.Name',
+    ]);
+  });
+
+  it('reads only the target task definition (run-task / a service target)', async () => {
+    expect(ecsTargetTaskDefinitions('S:TaskDef', stack())).toEqual(new Set(['TaskDef']));
+    expect(ecsTargetTaskDefinitions('S:Missing', stack())).toBeUndefined();
+    expect(ecsTargetTaskDefinitions(undefined, stack())).toBeUndefined();
+    const withService = stack();
+    withService.template.Resources!['Svc'] = {
+      Type: 'AWS::ECS::Service',
+      Properties: { TaskDefinition: { Ref: 'OtherTask' } },
+    };
+    expect(ecsTargetTaskDefinitions('S:Svc', withService)).toEqual(new Set(['OtherTask']));
+    const p = provider();
+    await prefetchEcsStateAttributes(p, cfnRecords(), withService, {
+      taskDefinitions: new Set(['OtherTask']),
+    });
+    expect(p.resolveAttribute.mock.calls.map((c) => `${c[0]}.${c[3]}`)).toEqual(['Secret.Name']);
+  });
+
+  it('refuses a Host.SourcePath reading a secret-capable attribute, quoting no value', async () => {
+    const p = provider();
+    const s = stack();
+    const td = s.template.Resources!['TaskDef']!.Properties!;
+    td['Volumes'] = [{ Name: 'v', Host: { SourcePath: { 'Fn::GetAtt': ['Inner', 'Outputs.Token'] } } }];
+    const stateResources = await prefetchEcsStateAttributes(p, cfnRecords(), s);
+    let message = '';
+    try {
+      resolveEcsTaskTarget('S:TaskDef', [s], { stateResources });
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toMatch(/Host\.SourcePath reads an attribute that is or may be a secret/);
+    expect(message).not.toContain('nested-secret-token');
   });
 
   it('narrows to the named containers (mixed-mode per-container state)', async () => {
     const p = provider();
-    await prefetchEcsStateAttributes(p, cfnRecords(), stack(), new Set(['sidecar']));
+    await prefetchEcsStateAttributes(p, cfnRecords(), stack(), {
+      container: (name) => name === 'sidecar',
+    });
     expect(p.resolveAttribute.mock.calls.map((c) => `${c[0]}.${c[3]}`)).toEqual(['Repo.Arn']);
   });
 

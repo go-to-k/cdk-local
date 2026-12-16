@@ -229,7 +229,10 @@ export function createEmulatorStateDetector(
     async resolveAttribute(logicalId, resourceType, physicalId, attribute) {
       const source = await active();
       if (!source?.resolveAttribute) {
-        return { reason: 'the AWS Emulator state source cannot read attributes back' };
+        return {
+          reason: 'the AWS Emulator state source cannot read attributes back',
+          notAttempted: true,
+        };
       }
       return source.resolveAttribute(logicalId, resourceType, physicalId, attribute);
     },

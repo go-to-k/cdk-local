@@ -196,14 +196,15 @@ export class CfnLocalStateProvider implements LocalStateProvider {
   // `Fn::GetAtt`s all resolve (or that has none) opens no client.
   private cloudControlClient: CloudControlClient | undefined;
   // `resolveAttribute` caches (go-to-k/cdk-local#1063), single-flight: one
-  // `DescribeType` per type, one `GetResource` per resource, one
-  // `DescribeStacks` per nested stack, for the run. Keyed with the physical
-  // ID, so a resource a reload finds replaced is read again.
-  private readonly typeIdentities = new Map<string, Promise<TypeIdentity | { reason: string }>>();
-  private readonly resourceModels = new Map<string, Promise<ResourceModel | { reason: string }>>();
+  // `DescribeType` per type for the run, one `GetResource` per resource and
+  // one `DescribeStacks` per nested stack per `load()` (a reload re-reads, so
+  // a changed attribute or nested output is not served stale). A failed AWS
+  // call is not cached: the next ask retries it.
+  private readonly typeIdentities = new Map<string, Promise<TypeIdentity | ReadFailure>>();
+  private readonly resourceModels = new Map<string, Promise<ResourceModel | ReadFailure>>();
   private readonly nestedStackOutputs = new Map<
     string,
-    Promise<{ outputs: Record<string, string> } | { reason: string }>
+    Promise<{ outputs: Record<string, string> } | ReadFailure>
   >();
   private readonly clientOptions: { region: string; profile?: string };
   private readonly endpointOverride: AwsEndpointOverride | undefined;
@@ -379,10 +380,10 @@ export class CfnLocalStateProvider implements LocalStateProvider {
     let pending = this.resourceModels.get(key);
     if (!pending) {
       pending = this.readResourceModel(resourceType, physicalId);
-      this.resourceModels.set(key, pending);
+      this.cacheUnlessFailed(this.resourceModels, key, pending);
     }
     const read = await pending;
-    if ('reason' in read) return read;
+    if ('reason' in read) return { reason: read.reason };
     const value = attributeFromModel(read.model, attribute);
     if (value === undefined) {
       return {
@@ -392,10 +393,35 @@ export class CfnLocalStateProvider implements LocalStateProvider {
     return { value };
   }
 
+  /**
+   * Cache `pending` under `key`, and drop it again when it settles as a failed
+   * AWS call (`{ reason, transient: true }`): a throttle or a network blip must
+   * not stick for the run. A deterministic skip (a composite identifier, an
+   * attribute the model lacks) stays cached.
+   */
+  private cacheUnlessFailed<T>(
+    cache: Map<string, Promise<T | { reason: string; transient?: boolean }>>,
+    key: string,
+    pending: Promise<T | { reason: string; transient?: boolean }>
+  ): void {
+    cache.set(key, pending);
+    void pending.then((result) => {
+      if (
+        typeof result === 'object' &&
+        result !== null &&
+        'transient' in result &&
+        result.transient === true &&
+        cache.get(key) === pending
+      ) {
+        cache.delete(key);
+      }
+    });
+  }
+
   private async readResourceModel(
     resourceType: string,
     physicalId: string
-  ): Promise<ResourceModel | { reason: string }> {
+  ): Promise<ResourceModel | ReadFailure> {
     const identity = await this.typeIdentity(resourceType);
     if ('reason' in identity) return identity;
     const decided = cloudControlIdentifierFor(resourceType, physicalId, identity);
@@ -419,15 +445,16 @@ export class CfnLocalStateProvider implements LocalStateProvider {
       }
       return {
         reason: `Cloud Control GetResource failed: ${formatAwsErrorForWarn(err, 'Cloud Control GetResource')}`,
+        transient: true,
       };
     }
   }
 
   /** The type's provisioning type and schema `primaryIdentifier`, once per type. */
-  private typeIdentity(resourceType: string): Promise<TypeIdentity | { reason: string }> {
+  private typeIdentity(resourceType: string): Promise<TypeIdentity | ReadFailure> {
     let pending = this.typeIdentities.get(resourceType);
     if (!pending) {
-      pending = (async (): Promise<TypeIdentity | { reason: string }> => {
+      pending = (async (): Promise<TypeIdentity | ReadFailure> => {
         try {
           const resp = await this.getClient().send(
             new DescribeTypeCommand({ Type: 'RESOURCE', TypeName: resourceType })
@@ -448,10 +475,11 @@ export class CfnLocalStateProvider implements LocalStateProvider {
           }
           return {
             reason: `CloudFormation DescribeType failed: ${formatAwsErrorForWarn(err, 'CloudFormation DescribeType')}`,
+            transient: true,
           };
         }
       })();
-      this.typeIdentities.set(resourceType, pending);
+      this.cacheUnlessFailed(this.typeIdentities, resourceType, pending);
     }
     return pending;
   }
@@ -469,13 +497,14 @@ export class CfnLocalStateProvider implements LocalStateProvider {
         } catch (err) {
           return {
             reason: `CloudFormation DescribeStacks failed: ${formatAwsErrorForWarn(err, 'CloudFormation DescribeStacks (nested stack outputs)')}`,
+            transient: true,
           };
         }
       })();
-      this.nestedStackOutputs.set(stackArn, pending);
+      this.cacheUnlessFailed(this.nestedStackOutputs, stackArn, pending);
     }
     const read = await pending;
-    if ('reason' in read) return read;
+    if ('reason' in read) return { reason: read.reason };
     if (!Object.hasOwn(read.outputs, name)) {
       return { reason: `the nested stack has no output ${displayIdent(name)}` };
     }
@@ -691,6 +720,9 @@ export class CfnLocalStateProvider implements LocalStateProvider {
     // Clear any stale failure detail from a previous call so
     // `getLastLoadError()` only reflects this invocation's outcome.
     this.lastLoadError = undefined;
+    // A new load is a new snapshot of the stack: attributes are read afresh.
+    this.resourceModels.clear();
+    this.nestedStackOutputs.clear();
 
     let stackName: string;
     try {
@@ -901,6 +933,12 @@ export class CfnLocalStateProvider implements LocalStateProvider {
 interface TypeIdentity {
   provisioningType?: string | undefined;
   primaryIdentifier: string[];
+}
+
+/** Why a read failed; `transient` for a failed AWS call, retried on the next ask. */
+interface ReadFailure {
+  reason: string;
+  transient?: boolean;
 }
 
 /** A Cloud Control resource model (`GetResource`'s `Properties`, parsed). */

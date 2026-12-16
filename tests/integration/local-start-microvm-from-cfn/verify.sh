@@ -172,7 +172,14 @@ cdk deploy "${PRODUCER_STACK}" "${CONSUMER_STACK}" \
 REF_PHYSICAL="$(aws cloudformation list-stack-resources --stack-name "${CONSUMER_STACK}" --region "${REGION}" \
   --query "StackResourceSummaries[?ResourceType=='AWS::SSM::Parameter'].PhysicalResourceId | [0]" --output text)"
 [ -n "${REF_PHYSICAL}" ] && [ "${REF_PHYSICAL}" != "None" ] || fail "no deployed SSM parameter physical id"
-echo "[verify]   parameter=${REF_PHYSICAL}"
+# GETATT_VALUE reads the build role's Arn, read back under --from-cfn-stack (#1063).
+BUILD_ROLE_NAME="$(aws cloudformation list-stack-resources --stack-name "${CONSUMER_STACK}" --region "${REGION}" \
+  --query "StackResourceSummaries[?ResourceType=='AWS::IAM::Role' && starts_with(LogicalResourceId, 'BuildRole')].PhysicalResourceId | [0]" \
+  --output text)"
+[ -n "${BUILD_ROLE_NAME}" ] && [ "${BUILD_ROLE_NAME}" != "None" ] || fail "no deployed build role name"
+ROLE_ARN="$(aws iam get-role --role-name "${BUILD_ROLE_NAME}" --query 'Role.Arn' --output text)"
+[ -n "${ROLE_ARN}" ] && [ "${ROLE_ARN}" != "None" ] || fail "no deployed build role ARN"
+echo "[verify]   parameter=${REF_PHYSICAL} role=${ROLE_ARN}"
 TARGET="${CONSUMER_STACK}/Image"
 
 echo "[verify] step 4: baseline (no --from-cfn-stack) — intrinsic env vars are dropped"
@@ -188,21 +195,15 @@ for key in REF_VALUE IMPORTED_VALUE GETATT_VALUE; do
 done
 terminate_run
 
-echo "[verify] step 5: --from-cfn-stack — Ref and Fn::ImportValue resolve, Fn::GetAtt is warned and dropped"
+echo "[verify] step 5: --from-cfn-stack — Ref, Fn::ImportValue and Fn::GetAtt (read back, #1063) resolve"
 boot_run "${TARGET}" --from-cfn-stack --port "$((PORT + 1))"
 BODY="$(curl -s --max-time 10 "http://127.0.0.1:$((PORT + 1))/")"
 echo "${BODY}" | grep -q "\"refValue\":\"${REF_PHYSICAL}\"" || fail "Ref not resolved to ${REF_PHYSICAL}: ${BODY}"
 echo "${BODY}" | grep -q "\"importedValue\":\"${SHARED_VALUE}\"" || fail "ImportValue not resolved: ${BODY}"
-echo "${BODY}" | grep -q '"getattValue":null' || fail "GetAtt unexpectedly resolved: ${BODY}"
+echo "${BODY}" | grep -qF "\"getattValue\":\"${ROLE_ARN}\"" || fail "GetAtt not read back to ${ROLE_ARN}: ${BODY}"
 echo "${BODY}" | grep -q '"staticValue":"always-the-same"' || fail "literal env regressed: ${BODY}"
-# One line carries the whole warning. A line naming GETATT_VALUE and
-# "could not substitute" without the full phrase means the wording drifted.
-GETATT_RE='could not substitute env var GETATT_VALUE \(.*\)\. Override it via --env-vars or it will be dropped'
-if ! grep -Eq "${GETATT_RE}" "${OUT_FILE}"; then
-  DRIFTED="$(grep 'GETATT_VALUE' "${OUT_FILE}" | grep 'could not substitute' | head -1 || true)"
-  [ -z "${DRIFTED}" ] || fail "the GetAtt warning wording drifted: ${DRIFTED}"
-  fail "no GetAtt substitution warning"
-fi
+grep -q 'could not substitute env var GETATT_VALUE' "${OUT_FILE}" \
+  && fail "GETATT_VALUE was dropped although the role's Arn reads back"
 echo "[verify]   ${BODY}"
 terminate_run
 

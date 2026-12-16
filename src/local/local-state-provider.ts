@@ -94,7 +94,16 @@ export interface LocalStateRecord {
  * The outcome of {@link LocalStateProvider.resolveAttribute}: the attribute's
  * value, or why it could not be read (one line, no value in it).
  */
-export type AttributeReadback = { value: unknown } | { reason: string };
+export type AttributeReadback =
+  | { value: unknown }
+  | {
+      reason: string;
+      /**
+       * Nothing was asked of AWS (a wrapped source with no read-back): the
+       * caller drops the value with its usual warning, adding no cause.
+       */
+      notAttempted?: boolean;
+    };
 
 /**
  * Source for substitution inputs. Implementations encapsulate both the

@@ -200,6 +200,48 @@ describe('CfnLocalStateProvider.resolveAttribute', () => {
     p.dispose();
   });
 
+  it('re-reads after load() (a reload), and retries a failed call instead of caching it', async () => {
+    cfnSend.mockImplementation(async (cmd: { name: string }) => {
+      if (cmd.name === 'DescribeType') return describeType(['/properties/QueueUrl']);
+      if (cmd.name === 'ListStackResources') return { StackResourceSummaries: [] };
+      if (cmd.name === 'DescribeStacks') return { Stacks: [{ Outputs: [] }] };
+      return {};
+    });
+    ccSend
+      .mockRejectedValueOnce(Object.assign(new Error('slow down'), { name: 'ThrottlingException' }))
+      .mockResolvedValueOnce(model({ Arn: 'first' }))
+      .mockResolvedValueOnce(model({ Arn: 'second' }));
+    const p = provider();
+    expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
+      reason: expect.stringMatching(/ThrottlingException/),
+    });
+    // Not cached: the next ask retries.
+    expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
+      value: 'first',
+    });
+    expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
+      value: 'first',
+    });
+    expect(ccSend).toHaveBeenCalledTimes(2);
+    await p.load('S', 'us-east-1');
+    expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
+      value: 'second',
+    });
+    expect(ccSend).toHaveBeenCalledTimes(3);
+    // The type's schema is read once for the run.
+    expect(cfnSend.mock.calls.filter((c) => (c[0] as { name: string }).name === 'DescribeType')).toHaveLength(1);
+    p.dispose();
+  });
+
+  it('caches a deterministic skip (no retry of a composite identifier)', async () => {
+    cfnSend.mockResolvedValue(describeType(['/properties/A', '/properties/B']));
+    const p = provider();
+    await p.resolveAttribute('X', 'AWS::X::Y', 'x', 'Arn');
+    await p.resolveAttribute('X', 'AWS::X::Y', 'x', 'Arn');
+    expect(cfnSend).toHaveBeenCalledTimes(1);
+    p.dispose();
+  });
+
   it('throws on use after dispose()', async () => {
     const p = provider();
     p.dispose();

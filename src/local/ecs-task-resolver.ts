@@ -490,33 +490,42 @@ function containerArgvElements(c: Record<string, unknown>): unknown[] {
   return lists.flatMap((l) => (Array.isArray(l) ? (l as unknown[]) : []));
 }
 
+/** Which containers {@link prefetchEcsStateAttributes} reads for. */
+export interface EcsPrefetchScope {
+  /** Only these task definitions (logical IDs); every one when absent. */
+  taskDefinitions?: ReadonlySet<string> | undefined;
+  /** Only the containers this accepts (by name); every one when absent. */
+  container?: ((name: string) => boolean) | undefined;
+}
+
 /**
  * `resources` with the `Fn::GetAtt` attributes `stack`'s ECS containers
  * substitute read back through `provider` (go-to-k/cdk-local#1063): every
  * `Environment[].Value`, `Secrets[].ValueFrom` and argv element
- * (`Command` / `EntryPoint` / `HealthCheck.Command`) of every task
- * definition, or of the containers `containerNames` names. An argv element
- * that reads a secret-capable attribute is left out: it is refused before
- * substitution (`secretAttributeRead`), so its value is never needed. The
- * image, task role and volume paths are not read back: each resolves from
- * the record's physical ID. Returns `resources` itself when nothing is read.
+ * (`Command` / `EntryPoint` / `HealthCheck.Command`) of the containers `scope`
+ * selects. An argv element that reads a secret-capable attribute is left out:
+ * it is refused before substitution (`secretAttributeRead`), so its value is
+ * never needed. The image, task role and volume paths are not read back: each
+ * resolves from the record's physical ID. Returns `resources` itself when
+ * nothing is read.
  */
 export async function prefetchEcsStateAttributes(
   provider: LocalStateProvider | undefined,
   resources: Record<string, ResourceState>,
   stack: StackInfo,
-  containerNames?: ReadonlySet<string>
+  scope: EcsPrefetchScope = {}
 ): Promise<Record<string, ResourceState>> {
   if (!provider?.resolveAttribute) return resources;
   const values: unknown[] = [];
-  for (const resource of Object.values(stack.template.Resources ?? {})) {
+  for (const [logicalId, resource] of Object.entries(stack.template.Resources ?? {})) {
     if (resource?.Type !== 'AWS::ECS::TaskDefinition') continue;
+    if (scope.taskDefinitions && !scope.taskDefinitions.has(logicalId)) continue;
     const defs = resource.Properties?.['ContainerDefinitions'];
     if (!Array.isArray(defs)) continue;
     for (const def of defs as unknown[]) {
       if (!def || typeof def !== 'object') continue;
       const c = def as Record<string, unknown>;
-      if (containerNames && !(typeof c['Name'] === 'string' && containerNames.has(c['Name']))) {
+      if (scope.container && !(typeof c['Name'] === 'string' && scope.container(c['Name']))) {
         continue;
       }
       for (const key of ['Environment', 'Secrets'] as const) {
@@ -535,6 +544,44 @@ export async function prefetchEcsStateAttributes(
     }
   }
   return prefetchStateAttributes(provider, resources, values);
+}
+
+/**
+ * The task definition(s) an ECS command `target` names in `stack`: the task
+ * definition itself (`run-task`), or the one a service references
+ * (`start-service` / `start-alb`). `undefined` when the target does not
+ * resolve here; the caller then reads for every task definition (the resolver
+ * reports the miss itself). Never throws.
+ */
+export function ecsTargetTaskDefinitions(
+  target: string | undefined,
+  stack: StackInfo
+): ReadonlySet<string> | undefined {
+  if (target === undefined) return undefined;
+  try {
+    const parsed = parseEcsTarget(target);
+    const resources = stack.template.Resources ?? {};
+    const ids = parsed.isPath
+      ? resolveCdkPathToLogicalIds(parsed.pathOrId, buildCdkPathIndex(stack.template)).map(
+          (r) => r.logicalId
+        )
+      : [parsed.pathOrId];
+    const out = new Set<string>();
+    for (const id of ids) {
+      const resource = Object.hasOwn(resources, id) ? resources[id] : undefined;
+      if (resource?.Type === 'AWS::ECS::TaskDefinition') out.add(id);
+      if (resource?.Type === 'AWS::ECS::Service') {
+        const ref = (resource.Properties?.['TaskDefinition'] as { Ref?: unknown } | undefined)?.Ref;
+        if (typeof ref === 'string') out.add(ref);
+        else if (typeof resource.Properties?.['TaskDefinition'] === 'string') {
+          out.add(resource.Properties['TaskDefinition'] as string);
+        }
+      }
+    }
+    return out.size > 0 ? out : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1085,6 +1132,15 @@ function parseContainerDefinition(
       if (subContext) {
         const sub = substituteAgainstState(valueFromRaw, subContext);
         if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
+          const refused = secretCapableValueFromReason(
+            valueFromRaw,
+            subContext.resources,
+            sub.value
+          );
+          if (refused !== undefined) {
+            droppedSecretKeys.push({ key: sName, reason: refused });
+            continue;
+          }
           secrets.push({ name: sName, valueFrom: sub.value });
           continue;
         }
@@ -1367,6 +1423,26 @@ const SECRET_POINTER_ARN =
 
 function isSecretPointerArn(value: string): boolean {
   return SECRET_POINTER_ARN.test(value);
+}
+
+/**
+ * Why a `Secrets` `ValueFrom` that resolved to `value` is refused, or
+ * `undefined` to keep it (go-to-k/cdk-local#1063). A `ValueFrom` read from a
+ * secret-capable attribute (a nested stack output, a custom resource's) is
+ * kept only when it is a Secrets Manager / SSM ARN, a pointer: anything else
+ * may be the secret itself, which the secrets resolver would echo in its
+ * error. The reason never quotes the value.
+ */
+function secretCapableValueFromReason(
+  raw: unknown,
+  resources: SubstitutionContext['resources'],
+  value: string
+): string | undefined {
+  if (!readsSecretCapableAttribute(raw, resources) || isSecretPointerArn(value)) return undefined;
+  return (
+    'its ValueFrom reads an attribute that is or may be a secret and did not resolve to a ' +
+    'Secrets Manager or SSM parameter ARN, so it is not used (the value is not shown)'
+  );
 }
 
 /**
@@ -1889,6 +1965,15 @@ function resolveVolumeSourcePath(
     throw new EcsTaskResolutionError(
       `Task ${displayIdent(taskLogicalId)} Volumes[${idx}] ${displayIdent(volumeName)} Host.SourcePath is a CFn intrinsic (Ref/Fn::Sub/Fn::Join/Fn::GetAtt). ` +
         `Pass --from-state to substitute it against the deployed state + AWS pseudo parameters.`
+    );
+  }
+  // A host path lands on the `docker run -v` argv and in this module's
+  // messages: one read from a secret-capable attribute is refused, as an argv
+  // element's is (go-to-k/cdk-local#1063).
+  if (readsSecretCapableAttribute(raw, subContext.resources)) {
+    throw new EcsTaskResolutionError(
+      `Task ${displayIdent(taskLogicalId)} Volumes[${idx}] ${displayIdent(volumeName)} Host.SourcePath reads an ` +
+        'attribute that is or may be a secret, which would put it on the docker run command line; use a literal path.'
     );
   }
   const sub = substituteAgainstState(raw, subContext);
@@ -2422,6 +2507,15 @@ export async function applyCrossStackResolverToTask(
           continue;
         }
         if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
+          const refused = secretCapableValueFromReason(
+            valueFromRaw,
+            watched.context.resources,
+            sub.value
+          );
+          if (refused !== undefined) {
+            redropSecret(task, container, containerName, sName, refused);
+            continue;
+          }
           container.secrets.push({ name: sName, valueFrom: sub.value });
           resolvedSecretNames.add(sName);
         }

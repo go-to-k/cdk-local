@@ -32,8 +32,8 @@ class InnerStack extends cdk.NestedStack {
  * go-to-k/cdk-local#1063: values `ListStackResources` cannot answer.
  *
  *   - `Fn::GetAtt Queue.Arn` / `Queue.QueueName` (two attributes, ONE Cloud
- *     Control read) in a Lambda's env, an ECS container's env, and an ECS
- *     `Command` element.
+ *     Control read) in a Lambda's env and an ECS container's env.
+ *   - `Fn::GetAtt CommandQueue.Arn` in an ECS `Command` element only.
  *   - `Fn::GetAtt Inner.Outputs.<...>`: the nested stack's queue ARN, read
  *     with `DescribeStacks`. A nested stack output is secret-capable, so it
  *     must reach the container value-less (`-e INNER_QUEUE_ARN`).
@@ -44,6 +44,9 @@ export class GetAttStack extends cdk.Stack {
     super(scope, id, props);
 
     const queue = new sqs.Queue(this, 'Queue');
+    // Read ONLY by the task's Command: proves the argv element is read back on
+    // its own, not filled by an env read of the same attribute.
+    const commandQueue = new sqs.Queue(this, 'CommandQueue');
     const inner = new InnerStack(this, 'Inner');
 
     new lambda.Function(this, 'Fn', {
@@ -67,18 +70,19 @@ export class GetAttStack extends cdk.Stack {
         QUEUE_NAME: queue.queueName,
         INNER_QUEUE_ARN: inner.queue.queueArn,
       },
-      // `$0` is the GetAtt argv element.
+      // `$0` is the GetAtt argv element (a queue no env var reads).
       command: [
         'sh',
         '-c',
         'echo "[probe] queue_arn=$QUEUE_ARN"; echo "[probe] queue_name=$QUEUE_NAME"; ' +
           'echo "[probe] inner_queue_arn=$INNER_QUEUE_ARN"; echo "[probe] arg=$0"',
-        queue.queueArn,
+        commandQueue.queueArn,
       ],
     });
 
     new cdk.CfnOutput(this, 'QueueArn', { value: queue.queueArn });
     new cdk.CfnOutput(this, 'QueueName', { value: queue.queueName });
+    new cdk.CfnOutput(this, 'CommandQueueArn', { value: commandQueue.queueArn });
     new cdk.CfnOutput(this, 'InnerQueueArn', { value: inner.queue.queueArn });
   }
 }

@@ -673,7 +673,7 @@ export function createMixedModeStateProvider(
       if (!fromReal) {
         return emulator.resolveAttribute
           ? emulator.resolveAttribute(logicalId, resourceType, physicalId, attribute)
-          : { reason: 'the AWS Emulator side cannot read attributes back' };
+          : { reason: 'the AWS Emulator side cannot read attributes back', notAttempted: true };
       }
       const realRecord = Object.hasOwn(lastReal?.resources ?? {}, logicalId)
         ? lastReal?.resources[logicalId]

@@ -80,7 +80,7 @@ import {
 } from '../../local/embed-config.js';
 import type { StackInfo } from '../../synthesis/assembly-reader.js';
 import type { TemplateResource } from '../../types/resource.js';
-import type { StackState } from '../../types/state.js';
+import type { ResourceState, StackState } from '../../types/state.js';
 import { prefetchStateAttributes } from '../../local/state-attribute-readback.js';
 import {
   applyDeployedEnvFallback,
@@ -2618,7 +2618,9 @@ export async function buildContainerSpec(args: {
   const plaintextKeys = new Set<string>();
   const deployedSecretKeys: string[] = [];
   if (stateBundle) {
-    const context: SubstitutionContext = { resources: stateBundle.state.resources };
+    const context: SubstitutionContext = {
+      resources: stateBundle.envResources ?? stateBundle.state.resources,
+    };
     if (stateBundle.pseudoParameters) {
       context.pseudoParameters = stateBundle.pseudoParameters;
     }
@@ -3938,6 +3940,13 @@ export function functionStateBundle(
 
 export interface StackStateBundle {
   state: StackState;
+  /**
+   * `state.resources` with the reachable functions' uncaptured `Fn::GetAtt`s
+   * read back (go-to-k/cdk-local#1063). Read ONLY by the env substitution:
+   * the authorizer settings resolve against `state.resources`, so a value
+   * read back for an env var never resolves (and is printed) there.
+   */
+  envResources?: Record<string, ResourceState>;
   /** The record's real-AWS side could not be read (`LocalStateRecord.realSideUnread`). */
   realSideUnread?: boolean;
   /** The record's provenance (`LocalStateRecord.realSideLogicalIds`). */
@@ -4221,7 +4230,7 @@ async function loadStackStateBundle(
       const env = getTemplateEnv(stack.template.Resources?.[logicalId] ?? {});
       if (env) readValues.push(...Object.values(env));
     }
-    const resources = await prefetchStateAttributes(provider, loaded.resources, readValues);
+    const envResources = await prefetchStateAttributes(provider, loaded.resources, readValues);
 
     // Synthesize a `StackState` shape from the provider's
     // `LocalStateRecord` so the downstream `buildContainerSpec` path
@@ -4234,12 +4243,13 @@ async function loadStackStateBundle(
     const syntheticState: StackState = {
       version: 1,
       stackName: stack.stackName,
-      resources,
+      resources: loaded.resources,
       outputs: loaded.outputs,
       lastModified: 0,
     };
     const bundle: StackStateBundle = {
       state: syntheticState,
+      ...(envResources !== loaded.resources && { envResources }),
       region: loaded.region,
       ...(loaded.realSideUnread === true && { realSideUnread: true }),
       ...(loaded.realSideLogicalIds !== undefined && {

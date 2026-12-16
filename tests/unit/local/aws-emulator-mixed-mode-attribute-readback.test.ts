@@ -161,3 +161,16 @@ describe('mixed mode Fn::GetAtt read-back', () => {
     expect(real.load).not.toHaveBeenCalled();
   });
 });
+
+describe('mixed mode read-back with an emulator side that cannot read back', () => {
+  it('reports nothing attempted, so the usual drop warning carries no cause', async () => {
+    const real = side(realRecord, 'real');
+    const { resolveAttribute: _none, ...emulator } = side(emuRecord, 'emu');
+    const p = createMixedModeStateProvider({ emulator, real, realServices: ['SECRETS_MANAGER'] });
+    await p.load('S', 'us-east-1');
+    expect(await p.resolveAttribute!('Table', 'AWS::DynamoDB::Table', 'emu-table', 'Arn')).toEqual({
+      reason: expect.any(String),
+      notAttempted: true,
+    });
+  });
+});

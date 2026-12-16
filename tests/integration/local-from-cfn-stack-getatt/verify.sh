@@ -15,11 +15,11 @@
 #   3. cdk deploy
 #   4. read the expected values from the stack outputs
 #   5. cdkl invoke --from-cfn-stack --verbose: the Lambda got both GetAtt
-#      values, read through Cloud Control (the debug line), with no
-#      "could not substitute" warning
+#      values, read through Cloud Control and substituted (debug lines), not
+#      filled by the deployed-function env fallback
 #   6. cdkl run-task --from-cfn-stack through a CDK_DOCKER shim recording each
 #      `docker run` argv: the container got all three GetAtt values and the
-#      Command element; the nested stack output (secret-capable) is passed
+#      Command element (a queue no env var reads); the nested stack output (secret-capable) is passed
 #      value-less (`-e INNER_QUEUE_ARN`), never inline
 #   7. cdk destroy, then a gone-probe
 #
@@ -47,12 +47,29 @@ echo "[verify] region=${REGION} stack=${STACK}"
 OUT_FILE=""
 ARGV_LOG=""
 WE_CREATED_STACK=0
+# The cdkl-* containers / networks present before this run's first cdkl
+# command: cleanup removes only ones created after it, never another
+# session's (empty until then, so a pre-flight abort removes nothing).
+PRE_CONTAINERS=""
+PRE_NETWORKS=""
+CDKL_STARTED=0
+snapshot_docker() {
+  PRE_CONTAINERS=$(docker ps -aq --filter "name=cdkl-" | sort)
+  PRE_NETWORKS=$(docker network ls -q --filter "name=cdkl-task-" | sort)
+  CDKL_STARTED=1
+}
+remove_new_docker() {
+  [ "${CDKL_STARTED}" -eq 1 ] || return 0
+  comm -13 <(printf '%s\n' "${PRE_CONTAINERS}") <(docker ps -aq --filter "name=cdkl-" | sort) \
+    | xargs -r docker rm -f >/dev/null 2>&1 || true
+  comm -13 <(printf '%s\n' "${PRE_NETWORKS}") <(docker network ls -q --filter "name=cdkl-task-" | sort) \
+    | xargs -r docker network rm >/dev/null 2>&1 || true
+}
 cleanup() {
   rc=$?
   # Once: an INT / TERM cleanup's own exit must not re-run it on EXIT.
   trap - EXIT INT TERM
-  docker ps -a --filter "name=cdkl-" --format '{{.ID}}' | xargs -r docker rm -f >/dev/null 2>&1 || true
-  docker network ls --filter "name=cdkl-task-" --format '{{.ID}}' | xargs -r docker network rm >/dev/null 2>&1 || true
+  remove_new_docker
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then
     echo "[verify] cleanup: cdk destroy (exit ${rc})"
     (cd "${TEST_DIR}" && cdk destroy "${STACK}" --force --region "${REGION}" \
@@ -117,8 +134,9 @@ cdk deploy "${STACK}" --require-approval never --no-version-reporting \
 echo "[verify] step 4: expected values from the stack outputs"
 QUEUE_ARN=$(output_of QueueArn)
 QUEUE_NAME=$(output_of QueueName)
+COMMAND_QUEUE_ARN=$(output_of CommandQueueArn)
 INNER_QUEUE_ARN=$(output_of InnerQueueArn)
-for v in "${QUEUE_ARN}" "${QUEUE_NAME}" "${INNER_QUEUE_ARN}"; do
+for v in "${QUEUE_ARN}" "${QUEUE_NAME}" "${COMMAND_QUEUE_ARN}" "${INNER_QUEUE_ARN}"; do
   if [ -z "${v}" ] || [ "${v}" = "None" ]; then fail "a stack output is missing"; fi
 done
 echo "[verify]   queue=${QUEUE_NAME}"
@@ -127,6 +145,7 @@ OUT_FILE=$(mktemp)
 ARGV_LOG=$(mktemp)
 
 echo "[verify] step 5: cdkl invoke — the Lambda env GetAtts are read back"
+snapshot_docker
 rc=0
 ${CLI} invoke "${STACK}/Fn" --from-cfn-stack --no-pull --verbose >"${OUT_FILE}" 2>&1 || rc=$?
 [ "${rc}" -eq 0 ] || fail "invoke exited ${rc}"
@@ -135,11 +154,18 @@ grep -qF "\"queueName\":\"${QUEUE_NAME}\"" "${OUT_FILE}" || fail "QUEUE_NAME is 
 grep -q '"queueUrlRef":"https://' "${OUT_FILE}" || fail "QUEUE_URL_REF (Ref) did not resolve"
 grep -q 'AWS::SQS::Queue .* through Cloud Control' "${OUT_FILE}" \
   || fail "the queue was not read through Cloud Control (no debug line)"
+# Substituted from the read-back, NOT filled by the deployed-function env
+# fallback (lambda:GetFunctionConfiguration), which logs a different line.
+for key in QUEUE_ARN QUEUE_NAME; do
+  grep -q "substituted env var ${key}" "${OUT_FILE}" || fail "${key} was not substituted from the read-back"
+  grep -q "filled env var ${key} from deployed function config" "${OUT_FILE}" \
+    && fail "${key} came from the deployed-function env fallback, not the read-back"
+done
 grep -q 'could not substitute env var' "${OUT_FILE}" && fail "an env var was dropped"
 echo "[verify]   ok"
 
 echo "[verify] step 6: cdkl run-task — container env / Command GetAtts, nested output value-less"
-export CDKL_ARGV_LOG="${ARGV_LOG}"
+export INTEG_ARGV_LOG="${ARGV_LOG}"
 rc=0
 CDK_DOCKER="${TEST_DIR}/docker-argv-log.sh" ${CLI} run-task "${STACK}/Task" \
   --from-cfn-stack --no-pull --container-host 127.0.0.1 >"${OUT_FILE}" 2>&1 || rc=$?
@@ -149,7 +175,7 @@ grep -qF "[probe] queue_arn=${QUEUE_ARN}" "${OUT_FILE}" || fail "the container d
 grep -qF "[probe] queue_name=${QUEUE_NAME}" "${OUT_FILE}" || fail "the container did not get QUEUE_NAME"
 grep -qF "[probe] inner_queue_arn=${INNER_QUEUE_ARN}" "${OUT_FILE}" \
   || fail "the container did not get INNER_QUEUE_ARN (nested stack output)"
-grep -qF "[probe] arg=${QUEUE_ARN}" "${OUT_FILE}" || fail "the Command element did not resolve"
+grep -qF "[probe] arg=${COMMAND_QUEUE_ARN}" "${OUT_FILE}" || fail "the Command element did not resolve"
 grep -qx -- "QUEUE_ARN=${QUEUE_ARN}" "${ARGV_LOG}" || fail "QUEUE_ARN is not passed inline"
 grep -qx -- 'INNER_QUEUE_ARN' "${ARGV_LOG}" \
   || fail "INNER_QUEUE_ARN (secret-capable) is not passed value-less (-e INNER_QUEUE_ARN)"

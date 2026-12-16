@@ -63,7 +63,9 @@ import {
   parseEcsTarget,
   type EcsImageResolutionContext,
   type ResolvedEcsTask,
+  ecsTargetTaskDefinitions,
   prefetchEcsStateAttributes,
+  type EcsPrefetchScope,
 } from '../../local/ecs-task-resolver.js';
 import { resolveEcsServiceTarget } from '../../local/ecs-service-resolver.js';
 import {
@@ -2929,11 +2931,11 @@ function ecsContainerNamesOf(stack: StackInfo): string[] {
 export async function loadMixedModeContainerStates(
   ctx: EcsImageResolutionContext,
   stack: StackInfo,
-  stateProviderFor: StateProviderForWorkload
+  stateProviderFor: StateProviderForWorkload,
+  /** The target's task definitions: only their attributes are read back (#1063). */
+  taskDefinitions?: ReadonlySet<string>
 ): Promise<void> {
-  const groups = groupWorkloadsRoutedApart(ecsContainerNamesOf(stack), (containerName) => ({
-    containerName,
-  }));
+  const groups = mixedModeContainerGroups(stack);
   if (groups.length === 0) return;
   const containerStates: Record<string, ContainerStateContext> = {};
   for (const group of groups) {
@@ -2943,12 +2945,11 @@ export async function loadMixedModeContainerStates(
       const state: ContainerStateContext = {};
       const loaded = await provider.load(stack.stackName, stack.region);
       if (loaded) {
-        state.stateResources = await prefetchEcsStateAttributes(
-          provider,
-          loaded.resources,
-          stack,
-          new Set(group.items)
-        );
+        const own = new Set(group.items);
+        state.stateResources = await prefetchEcsStateAttributes(provider, loaded.resources, stack, {
+          taskDefinitions,
+          container: (name) => own.has(name),
+        });
       } else {
         const loadError = provider.getLastLoadError?.();
         if (loadError) state.stateLoadFailureMessage = loadError;
@@ -2966,6 +2967,35 @@ export async function loadMixedModeContainerStates(
     }
   }
   ctx.containerStates = containerStates;
+}
+
+/**
+ * AWS Emulator mixed mode: the groups of `stack`'s containers whose own
+ * `--env-vars` sections route services apart (#905). Empty outside mixed mode.
+ */
+function mixedModeContainerGroups(stack: StackInfo): Array<{
+  workload: AwsEmulatorWorkload;
+  items: string[];
+}> {
+  return groupWorkloadsRoutedApart(ecsContainerNamesOf(stack), (containerName) => ({
+    containerName,
+  }));
+}
+
+/**
+ * The scope of the SHARED state's `Fn::GetAtt` read-back (#1063): the target's
+ * task definitions, minus the containers a mixed-mode group reads for itself,
+ * so a container routed apart never costs a read on the shared side.
+ */
+export function sharedEcsPrefetchScope(
+  stack: StackInfo,
+  target: string | undefined
+): EcsPrefetchScope {
+  const grouped = new Set(mixedModeContainerGroups(stack).flatMap((g) => g.items));
+  return {
+    taskDefinitions: ecsTargetTaskDefinitions(target, stack),
+    ...(grouped.size > 0 && { container: (name: string) => !grouped.has(name) }),
+  };
 }
 
 /** Set `map[key]` as an own data property, even for `__proto__` (#769). */
@@ -3073,7 +3103,12 @@ export async function buildEcsImageResolutionContext(
       // `Fn::GetAtt`s the record did not capture, read back for the values the
       // containers substitute (go-to-k/cdk-local#1063).
       ctx.stateResources = needs.needsEnvOrSecretSubstitution
-        ? await prefetchEcsStateAttributes(stateProvider, loaded.resources, candidate)
+        ? await prefetchEcsStateAttributes(
+            stateProvider,
+            loaded.resources,
+            candidate,
+            sharedEcsPrefetchScope(candidate, target)
+          )
         : loaded.resources;
       ctx.stateRegion = loaded.region;
       if (loaded.realSideLogicalIds !== undefined) {
@@ -3101,7 +3136,12 @@ export async function buildEcsImageResolutionContext(
       }
     }
     if (needs.needsEnvOrSecretSubstitution && opts.stateProviderFor) {
-      await loadMixedModeContainerStates(ctx, candidate, opts.stateProviderFor);
+      await loadMixedModeContainerStates(
+        ctx,
+        candidate,
+        opts.stateProviderFor,
+        ecsTargetTaskDefinitions(target, candidate)
+      );
     }
   } else if (!stateProvider && needs.needsStateResources) {
     // `suppressStateWarning` is set by the pre-boot pin-classification peek

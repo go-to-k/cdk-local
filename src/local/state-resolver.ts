@@ -913,8 +913,53 @@ function resolveAny(
     }
   }
 
+  // `Fn::GetAtt` of a list-valued attribute (an interface endpoint's
+  // `DnsEntries`, a subnet's `Ipv6CidrBlocks`): a list, for `Fn::Select` /
+  // `Fn::Join` (go-to-k/cdk-local#1063). The top-level dispatcher would
+  // JSON-encode it, which only suits an env var holding the whole list.
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    Object.keys(value as Record<string, unknown>).length === 1 &&
+    Object.prototype.hasOwnProperty.call(value, 'Fn::GetAtt')
+  ) {
+    const list = getAttList((value as Record<string, unknown>)['Fn::GetAtt'], context);
+    if (list !== undefined) return { kind: 'literal', value: list };
+  }
+
   // Anything else: fall back to the scalar top-level dispatcher.
   return substituteAgainstState(value, context);
+}
+
+/** A `Fn::GetAtt`'s recorded value when it is a list of scalars, else `undefined`. */
+function getAttList(arg: unknown, context: SubstitutionContext): string[] | undefined {
+  let logicalId: string | undefined;
+  let attr: string | undefined;
+  if (
+    Array.isArray(arg) &&
+    arg.length === 2 &&
+    typeof arg[0] === 'string' &&
+    typeof arg[1] === 'string'
+  ) {
+    [logicalId, attr] = [arg[0], arg[1]];
+  } else if (typeof arg === 'string') {
+    const dot = arg.indexOf('.');
+    if (dot > 0 && dot < arg.length - 1)
+      [logicalId, attr] = [arg.slice(0, dot), arg.slice(dot + 1)];
+  }
+  if (logicalId === undefined || attr === undefined) return undefined;
+  const resource = Object.hasOwn(context.resources, logicalId)
+    ? context.resources[logicalId]
+    : undefined;
+  const recorded = resource?.attributes;
+  const value = recorded && Object.hasOwn(recorded, attr) ? recorded[attr] : undefined;
+  if (!Array.isArray(value)) return undefined;
+  if (
+    !value.every((v) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')
+  ) {
+    return undefined;
+  }
+  return value.map(String);
 }
 
 /**
@@ -1386,7 +1431,10 @@ export function resolveWithSensitivity(
   // stream key, ...) is as sensitive as a SecureString (go-to-k/cdk-local#1058).
   const readsSecret = readsSecretCapableAttribute(value, context.resources);
   if (!context.sensitiveParameters || context.sensitiveParameters.size === 0) {
-    return { result: substituteAgainstState(value, context), consumedSensitive: readsSecret };
+    return {
+      result: withoutSecretBuiltReference(substituteAgainstState(value, context), readsSecret),
+      consumedSensitive: readsSecret,
+    };
   }
   let consumedSensitive = readsSecret;
   const keyContext: SubstitutionContext = {
@@ -1395,7 +1443,41 @@ export function resolveWithSensitivity(
       consumedSensitive = true;
     },
   };
-  return { result: substituteAgainstState(value, keyContext), consumedSensitive };
+  return {
+    result: withoutSecretBuiltReference(substituteAgainstState(value, keyContext), readsSecret),
+    consumedSensitive,
+  };
+}
+
+/**
+ * A value built from a secret-capable attribute (a nested stack output, ...)
+ * that came out as a CloudFormation dynamic reference
+ * (`{{resolve:secretsmanager:<nested output ARN>:...}}`) is reported
+ * unresolved rather than served (go-to-k/cdk-local#1063): it is sensitive, so
+ * the dynamic-reference pass skips it and the container would get the token.
+ * It is not resolved here either, since a failed resolution's error quotes the
+ * reference, whose parts may be the secret. A Lambda's env then falls back to
+ * the deployed function's resolved value; elsewhere it is dropped with this
+ * reason.
+ */
+function withoutSecretBuiltReference(
+  result: StateSubstitutionResult,
+  readsSecret: boolean
+): StateSubstitutionResult {
+  if (
+    readsSecret &&
+    result.kind === 'literal' &&
+    typeof result.value === 'string' &&
+    result.value.includes('{{resolve:')
+  ) {
+    return {
+      kind: 'unresolved',
+      reason:
+        'it builds a CloudFormation dynamic reference ({{resolve:...}}) from an attribute that is or may be a ' +
+        'secret, which is not resolved locally; override it via --env-vars',
+    };
+  }
+  return result;
 }
 
 /**
@@ -1414,7 +1496,10 @@ export async function resolveWithSensitivityAsync(
     !context.resolveDynamicReferences
   ) {
     return {
-      result: await substituteAgainstStateAsync(value, context),
+      result: withoutSecretBuiltReference(
+        await substituteAgainstStateAsync(value, context),
+        readsSecret
+      ),
       consumedSensitive: readsSecret,
     };
   }
@@ -1428,7 +1513,13 @@ export async function resolveWithSensitivityAsync(
       consumedSensitive = true;
     },
   };
-  return { result: await substituteAgainstStateAsync(value, keyContext), consumedSensitive };
+  return {
+    result: withoutSecretBuiltReference(
+      await substituteAgainstStateAsync(value, keyContext),
+      readsSecret
+    ),
+    consumedSensitive,
+  };
 }
 
 /**

@@ -618,6 +618,28 @@ describe('CfnLocalStateProvider endpointOverride (the emulator side of mixed mod
     expect(client.config['profile']).toBeUndefined();
     p.dispose();
   });
+
+  it('builds the Fn::GetAtt read-back Cloud Control client against the override too (#1063)', async () => {
+    const { CfnLocalStateProvider } = await import('../../../src/local/cfn-local-state-provider.js');
+    const p = new CfnLocalStateProvider({
+      cfnStackName: 'S',
+      region: 'us-east-1',
+      profile: 'real-profile',
+      endpointOverride: {
+        endpoint: 'https://127.0.0.1:9361',
+        credentials: { accessKeyId: 'EMUKEY', secretAccessKey: 'emusecret' },
+      },
+    });
+    const client = (
+      p as unknown as { getCloudControlClient(): { config: Record<string, unknown> } }
+    ).getCloudControlClient();
+    const ep = await (client.config['endpoint'] as () => Promise<{ hostname: string; port: number }>)();
+    expect(ep).toMatchObject({ hostname: '127.0.0.1', port: 9361 });
+    const creds = await (client.config['credentials'] as () => Promise<{ accessKeyId: string }>)();
+    expect(creds.accessKeyId).toBe('EMUKEY');
+    expect(client.config['profile']).toBeUndefined();
+    p.dispose();
+  });
 });
 
 /**

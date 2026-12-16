@@ -832,7 +832,11 @@ at deploy time), which also covers `Fn::Sub` / `Fn::ImportValue` /
 cross-stack `Ref`. What neither answers warns and drops, naming the cause —
 override via `--env-vars`. A credential attribute (`SecretAccessKey`, a
 nested stack output, ...) reaches the container off the `docker run` argv,
-as a decrypted `SecureString` does. Under `--aws-emulator` with
+as a decrypted `SecureString` does; a `{{resolve:...}}` reference built from
+one is not resolved locally (a Lambda's env falls back to the deployed
+function's value, elsewhere it is dropped with that reason). Attributes are
+read once per state load, so a `--watch` reload sees changed values. Under
+`--aws-emulator` with
 `"real-aws"` exceptions, an attribute is read from the copy of the stack
 its record came from, never from real AWS by an AWS Emulator physical ID.
 
@@ -886,9 +890,11 @@ only affect `Fn::ImportValue` resolution; same-stack `Ref`
 substitutions still succeed because they only need the
 `ListStackResources` result.
 
-**Out of scope** (deferred): the substitution engine does not resolve
-`Fn::Select` / `Fn::Split` / `Fn::If` etc. against the resource map — for
-a Lambda's own env the deployed-env fallback above recovers them from the
+**Out of scope** (deferred): the substitution engine resolves `Ref`,
+`Fn::GetAtt`, `Fn::Sub`, `Fn::Join`, `Fn::Select` and `Fn::Split` (inside
+`Fn::Select` / `Fn::Join`, a list-valued `Fn::GetAtt` too), but not
+`Fn::If` / `Fn::FindInMap` / other condition or mapping intrinsics — for a
+Lambda's own env the deployed-env fallback above recovers them from the
 deployed function config. Intrinsics with no deployed-env counterpart are
 treated as unresolved (warn + drop).
 
@@ -1213,7 +1219,7 @@ instances locally, and each local container serves one request at a time
 | --- | --- |
 | Cross-account / cross-region / pre-existing-ARN Lambda Layers | Future PR (same-stack `AWS::Lambda::LayerVersion` refs are supported in v1; literal ARNs hard-error — see "Lambda Layers" section above) |
 | `Fn::GetAtt` in `--from-cfn-stack` Lambda env | Read from the deployed resource through Cloud Control `GetResource`, else recovered from the deployed function's `Environment.Variables` (`lambda:GetFunctionConfiguration`) |
-| `Fn::Select` / `Fn::Split` / `Fn::If` etc. in `--from-cfn-stack` (substitution engine) | Future PR (warn + drop today, unless present in the deployed function's env) |
+| `Fn::If` / `Fn::FindInMap` etc. in `--from-cfn-stack` (substitution engine; `Fn::Select` / `Fn::Split` are supported) | Future PR (warn + drop today, unless present in the deployed function's env) |
 | SQS / S3 event source emulation | Future PR |
 | VPC simulation | Never (local can't replicate VPC) |
 | Custom Resources (`Custom::*`) | Never — these are invoked by the deploy framework, not by users. cdk-local surfaces a clear error pointing at the underlying ServiceToken Lambda. |
@@ -2165,9 +2171,11 @@ parameters:
 or `Command` / `EntryPoint` / `HealthCheck.Command` element is read from the
 deployed resource through Cloud Control `GetResource` (see "CloudFormation-driven
 env recovery" above for the identifier rule and the IAM permissions). A
-credential attribute is served off the `docker run` argv in `Environment`, and
-refused in a command element. One that cannot be read is dropped with the
-cause in its warning.
+credential attribute (or a nested stack output) is served off the `docker run`
+argv in `Environment`, and refused in a command element and in a volume's
+`Host.SourcePath`; as a `Secrets[].ValueFrom` it is used only when it is a
+Secrets Manager or SSM parameter ARN. One that cannot be read is dropped with
+the cause in its warning.
 
 Per-key best-effort: when a substitution can't be produced (CFn
 resource missing, attribute not exposed via CFn, unsupported

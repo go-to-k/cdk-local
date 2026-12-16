@@ -51,9 +51,9 @@ export interface MicrovmConsumerStackProps extends cdk.StackProps {
  *   deployed physical id.
  * - `IMPORTED_VALUE` — `Fn::ImportValue` of the producer's export: resolved
  *   through `ListExports`.
- * - `GETATT_VALUE` — `Fn::GetAtt` of the build role's `Arn`: NOT resolved
- *   (ListStackResources returns physical ids only), so it is warned and
- *   dropped.
+ * - `GETATT_VALUE` — `Fn::GetAtt` of the build role's `Arn`: not in
+ *   ListStackResources, read back from the role through Cloud Control
+ *   (go-to-k/cdk-local#1063).
  *
  * The image really builds in the cloud (CloudFormation waits for it): the
  * build role reads the code asset from the bootstrap bucket and writes logs.

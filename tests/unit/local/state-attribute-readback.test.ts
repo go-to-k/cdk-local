@@ -11,6 +11,7 @@ import {
   resolveWithSensitivity,
   substituteAgainstState,
   substituteEnvVarsFromState,
+  substituteEnvVarsFromStateAsync,
 } from '../../../src/local/state-resolver.js';
 import type { ResourceState } from '../../../src/types/state.js';
 
@@ -252,3 +253,87 @@ describe('attributeFromModel', () => {
     expect(attributeFromModel(model, 'constructor')).toBeUndefined();
   });
 });
+
+describe('read-back edges (#1063 review)', () => {
+  it('records no cause for a source that attempted nothing (notAttempted)', async () => {
+    const provider = providerOf(() => ({ reason: 'no read-back here', notAttempted: true }));
+    const out = await prefetchStateAttributes(provider, resources(), [
+      { 'Fn::GetAtt': ['Queue', 'Arn'] },
+    ]);
+    expect(attributeReadbackFailure(out['Queue']!, 'Arn')).toBeUndefined();
+    const { audit } = substituteEnvVarsFromState(
+      { Q: { 'Fn::GetAtt': ['Queue', 'Arn'] } },
+      { resources: out }
+    );
+    expect(audit.unresolved[0]!.reason).not.toContain('reading it from the deployed resource');
+  });
+
+  it('runs at most 5 reads at once', async () => {
+    const many: Record<string, ResourceState> = {};
+    const values: unknown[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      many[`Q${i}`] = record(`q${i}`, 'AWS::SQS::Queue');
+      values.push({ 'Fn::GetAtt': [`Q${i}`, 'Arn'] });
+    }
+    let inFlight = 0;
+    let peak = 0;
+    const provider = providerOf(async (id) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 2));
+      inFlight -= 1;
+      return { value: id };
+    });
+    const out = await prefetchStateAttributes(provider, many, values);
+    expect(peak).toBe(5);
+    expect(out['Q11']!.attributes).toEqual({ Arn: 'Q11' });
+  });
+
+  it('keeps a list-valued attribute a list for Fn::Select / Fn::Join', async () => {
+    const provider = providerOf(() => ({ value: ['Z1:a.example', 'Z2:b.example'] }));
+    const res = { Endpoint: record('vpce-1', 'AWS::EC2::VPCEndpoint') };
+    const out = await prefetchStateAttributes(provider, res, [
+      { 'Fn::GetAtt': ['Endpoint', 'DnsEntries'] },
+    ]);
+    expect(
+      substituteAgainstState(
+        { 'Fn::Select': [0, { 'Fn::GetAtt': ['Endpoint', 'DnsEntries'] }] },
+        { resources: out }
+      )
+    ).toEqual({ kind: 'literal', value: 'Z1:a.example' });
+    expect(
+      substituteAgainstState(
+        { 'Fn::Join': [',', { 'Fn::GetAtt': 'Endpoint.DnsEntries' }] },
+        { resources: out }
+      )
+    ).toEqual({ kind: 'literal', value: 'Z1:a.example,Z2:b.example' });
+    // As a whole env value it stays JSON, as a recorded list attribute does.
+    expect(
+      substituteAgainstState({ 'Fn::GetAtt': ['Endpoint', 'DnsEntries'] }, { resources: out })
+    ).toEqual({ kind: 'literal', value: JSON.stringify(['Z1:a.example', 'Z2:b.example']) });
+  });
+
+  it('reports a dynamic reference built from a secret-capable attribute unresolved, not as its token', async () => {
+    const res = {
+      Inner: record('arn:aws:cloudformation:us-east-1:1:stack/I/x', 'AWS::CloudFormation::Stack'),
+    };
+    const provider = providerOf(() => ({
+      value: 'arn:aws:secretsmanager:us-east-1:1:secret:db-AbCdEf',
+    }));
+    const value = {
+      'Fn::Join': [
+        '',
+        ['{{resolve:secretsmanager:', { 'Fn::GetAtt': ['Inner', 'Outputs.SecretArn'] }, ':SecretString:password}}'],
+      ],
+    };
+    const out = await prefetchStateAttributes(provider, res, [value]);
+    const { env, audit } = substituteEnvVarsFromState({ PASSWORD: value }, { resources: out });
+    expect(env['PASSWORD']).toBeUndefined();
+    expect(audit.unresolved).toEqual([
+      { key: 'PASSWORD', reason: expect.stringMatching(/dynamic reference .* not resolved locally/) },
+    ]);
+    const asyncResult = await substituteEnvVarsFromStateAsync({ PASSWORD: value }, { resources: out });
+    expect(asyncResult.env['PASSWORD']).toBeUndefined();
+  });
+});
+

@@ -140,6 +140,43 @@ describe('Lambda env (cdkl invoke and every resolveLambdaContainerEnv consumer)'
     expect(provider.resolveDeployedFunctionEnv).toHaveBeenCalledWith('fn');
   });
 
+  it('a dynamic reference built from a nested output is filled from the deployed env, never served as its token', async () => {
+    const provider = cfnProvider({
+      resolveDeployedFunctionEnv: vi.fn(async () => ({ PASSWORD: 'deployed-plain' })),
+    });
+    provider.load.mockResolvedValue({
+      resources: {
+        Inner: {
+          physicalId: 'arn:aws:cloudformation:us-east-1:123456789012:stack/I/x',
+          resourceType: 'AWS::CloudFormation::Stack',
+          properties: {},
+          attributes: {},
+        },
+        Handler: { physicalId: 'fn', resourceType: 'AWS::Lambda::Function', properties: {} },
+      },
+      outputs: {},
+      region: 'us-east-1',
+    } as never);
+    provider.resolveAttribute.mockResolvedValue({
+      value: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:db-AbCdEf',
+    });
+    const result = await resolveLambdaContainerEnv(
+      lambda({
+        PASSWORD: {
+          'Fn::Join': [
+            '',
+            ['{{resolve:secretsmanager:', { 'Fn::GetAtt': ['Inner', 'Outputs.SecretArn'] }, ':SecretString:password}}'],
+          ],
+        },
+      }),
+      { fromTest: true },
+      undefined,
+      { fromTest: (() => provider) as never }
+    );
+    expect(result.env['PASSWORD']).toBe('deployed-plain');
+    expect(result.sensitiveEnvKeys).toContain('PASSWORD');
+  });
+
   it('makes no read-back call for an env with no GetAtt', async () => {
     const provider = cfnProvider();
     await resolveLambdaContainerEnv(
@@ -240,4 +277,68 @@ describe('nested stack parameters', () => {
     expect(out.values).toEqual({ referencetoQueueArn: QUEUE_ARN });
     expect(out.secureStringLogicalIds).toEqual([]);
   });
+
+  it("names the parent's read-back failure in the nested-parameter warning", async () => {
+    const { getLogger } = await import('../../../src/utils/logger.js');
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    try {
+      const provider = cfnProvider();
+      provider.resolveAttribute.mockResolvedValue({
+        reason: 'Cloud Control GetResource failed: AccessDeniedException (HTTP 403)',
+      });
+      const parent = {
+        stackName: 'Parent',
+        region: 'us-east-1',
+        template: { Resources: { Queue: { Type: 'AWS::SQS::Queue' } } },
+      } as unknown as StackInfo;
+      const child = {
+        stackName: 'ParentChild',
+        region: 'us-east-1',
+        template: { Resources: {} },
+        nestedStack: {
+          logicalId: 'Child',
+          parentStackName: 'Parent',
+          parameters: { referencetoQueueArn: { 'Fn::GetAtt': ['Queue', 'Arn'] } },
+        },
+      } as unknown as StackInfo;
+      const out = await resolveNestedStackParameters(child, parent, provider);
+      expect(out.values).toEqual({});
+      expect(String(warn.mock.calls[0]?.[0])).toMatch(
+        /Reading the parent's attributes failed \(referencetoQueueArn: Cloud Control GetResource failed: AccessDeniedException/
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
+
+describe('mixed mode: the shared ECS state skips containers routed apart (#1063)', () => {
+  it('reads nothing on the shared side for a container its own group reads', async () => {
+    const { setAwsEmulatorServiceRouting } = await import('../../../src/utils/aws-proxy.js');
+    setAwsEmulatorServiceRouting({
+      realServices: ['SQS'],
+      override: { endpoint: 'https://127.0.0.1:9397', credentials: { accessKeyId: 'E', secretAccessKey: 'e' } },
+      envOverrides: {
+        Parameters: { AWS_ENDPOINT_URL_SQS: 'real-aws' },
+        app: { AWS_ENDPOINT_URL_SQS: null },
+      },
+    });
+    try {
+      const scope = service.sharedEcsPrefetchScope(ecsStack(), 'Stack:TaskDef');
+      expect(scope.taskDefinitions).toEqual(new Set(['TaskDef']));
+      expect(scope.container?.('app')).toBe(false);
+      const shared = cfnProvider();
+      await runTask.buildEcsImageResolutionContext(
+        ecsStack(),
+        shared,
+        {} as never,
+        () => cfnProvider(),
+        'Stack:TaskDef'
+      );
+      expect(shared.resolveAttribute).not.toHaveBeenCalled();
+    } finally {
+      setAwsEmulatorServiceRouting(undefined);
+    }
+  });
+});
+

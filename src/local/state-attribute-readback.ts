@@ -80,8 +80,9 @@ export function uncapturedGetAttReads(
  *
  * - Returns `resources` itself (no AWS call) when the provider has no
  *   read-back or no such attribute is read.
- * - Attributes of distinct resources are read concurrently; the provider
- *   caches per resource, so several attributes of one resource cost one read.
+ * - Attributes are read concurrently (at most {@link READBACK_CONCURRENCY}
+ *   at once); the provider caches per resource, so several attributes of one
+ *   resource cost one read.
  * - Touched records are copied, never mutated: the provider's own record map
  *   (and any other caller holding it) is left as it was.
  */
@@ -96,8 +97,10 @@ export async function prefetchStateAttributes(
   const reads = uncapturedGetAttReads(resources, values, skip);
   if (reads.length === 0) return resources;
 
-  const results = await Promise.all(
-    reads.map(async ([logicalId, attribute]) => {
+  const results = await mapWithConcurrency(
+    reads,
+    READBACK_CONCURRENCY,
+    async ([logicalId, attribute]) => {
       const record = resources[logicalId]!;
       try {
         return {
@@ -115,7 +118,7 @@ export async function prefetchStateAttributes(
           result: { reason: `the read-back failed (${err instanceof Error ? err.name : 'error'})` },
         };
       }
-    })
+    }
   );
 
   const out: Record<string, ResourceState> = { ...resources };
@@ -131,7 +134,7 @@ export async function prefetchStateAttributes(
         writable: true,
         configurable: true,
       });
-    } else {
+    } else if (result.notAttempted !== true) {
       let reasons = failed.get(logicalId);
       if (!reasons) failed.set(logicalId, (reasons = new Map()));
       reasons.set(attribute, result.reason);
@@ -152,6 +155,32 @@ export async function prefetchStateAttributes(
       configurable: true,
     });
   }
+  return out;
+}
+
+/**
+ * How many attribute reads run at once: enough to overlap the round trips of a
+ * typical handful of resources, few enough that `DescribeType` /
+ * `GetResource` (low per-account rate limits) are unlikely to throttle.
+ */
+const READBACK_CONCURRENCY = 5;
+
+/** `items.map(fn)`, at most `limit` calls in flight, results in input order. */
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const i = next;
+      next += 1;
+      out[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return out;
 }
 

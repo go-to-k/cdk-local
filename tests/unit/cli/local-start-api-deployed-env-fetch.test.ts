@@ -246,8 +246,17 @@ describe('loadStateForRoutedStacks deployed-env fetch (site binding)', () => {
     expect(provider.resolveAttribute.mock.invocationCallOrder[0]).toBeLessThan(
       provider.dispose.mock.invocationCallOrder[0]!
     );
-    expect(result.get('MyStack')?.state.resources['SiblingFn']?.attributes).toEqual({
+    // The read-back feeds the env substitution only; the record the JWT
+    // authorizer settings resolve against is left as loaded, so a value read
+    // back for an env var is never resolved (and printed) there.
+    expect(result.get('MyStack')?.envResources?.['SiblingFn']?.attributes).toEqual({
       Arn: 'arn:aws:lambda:us-east-1:111111111111:function:Sib',
     });
+    expect(result.get('MyStack')?.state.resources['SiblingFn']?.attributes).toEqual({});
+    const { jwtAuthorizerSubstitutionContext } = await import(
+      '../../../src/cli/commands/local-start-api.js'
+    );
+    const authContext = jwtAuthorizerSubstitutionContext(result.get('MyStack'));
+    expect(authContext?.resources['SiblingFn']?.attributes).toEqual({});
   });
 });

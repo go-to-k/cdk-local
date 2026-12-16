@@ -251,6 +251,8 @@ ROLE_NAME="$(aws cloudformation list-stack-resources --stack-name "${CONSUMER_ST
   --query "StackResourceSummaries[?ResourceType=='AWS::IAM::Role'].PhysicalResourceId | [0]" --output text)"
 [ -n "${REF_PHYSICAL}" ] && [ "${REF_PHYSICAL}" != "None" ] || fail "no deployed SSM parameter physical id"
 [ -n "${ROLE_NAME}" ] && [ "${ROLE_NAME}" != "None" ] || fail "no deployed execution role name"
+ROLE_ARN="$(aws iam get-role --role-name "${ROLE_NAME}" --query 'Role.Arn' --output text)"
+[ -n "${ROLE_ARN}" ] && [ "${ROLE_ARN}" != "None" ] || fail "no deployed execution role ARN"
 echo "[verify]   parameter=${REF_PHYSICAL} role=${ROLE_NAME}"
 TARGET="${CONSUMER_STACK}/WebFn"
 
@@ -269,23 +271,15 @@ BASE_PID="${CDKL_PID}"
 stop_server
 assert_no_orphans "${BASE_PID}"
 
-echo "[verify] step 5: --from-cfn-stack — Ref and Fn::ImportValue resolve, Fn::GetAtt is warned and dropped"
+echo "[verify] step 5: --from-cfn-stack — Ref, Fn::ImportValue and Fn::GetAtt (read back, #1063) resolve"
 boot_serve "${TARGET}" --from-cfn-stack --port "$((PORT + 1))"
 BODY="$(curl -s --max-time 10 "http://127.0.0.1:$((PORT + 1))/")"
 echo "${BODY}" | grep -q "\"refValue\":\"${REF_PHYSICAL}\"" || fail "Ref not resolved to ${REF_PHYSICAL}: ${BODY}"
 echo "${BODY}" | grep -q "\"importedValue\":\"${SHARED_VALUE}\"" || fail "ImportValue not resolved: ${BODY}"
-echo "${BODY}" | grep -q '"getattValue":null' || fail "GetAtt unexpectedly resolved: ${BODY}"
+echo "${BODY}" | grep -qF "\"getattValue\":\"${ROLE_ARN}\"" || fail "GetAtt not read back to ${ROLE_ARN}: ${BODY}"
 echo "${BODY}" | grep -q '"staticValue":"always-the-same"' || fail "literal env regressed: ${BODY}"
-# One line carries the whole warning. A line naming GETATT_VALUE and
-# "could not substitute" without the full phrase means the wording drifted.
-GETATT_RE='could not substitute env var GETATT_VALUE \(.*\)\. Override it via --env-vars or it will be dropped'
-if ! grep -Eq "${GETATT_RE}" "${OUT_FILE}"; then
-  DRIFTED="$(grep 'GETATT_VALUE' "${OUT_FILE}" | grep 'could not substitute' | head -1 || true)"
-  [ -z "${DRIFTED}" ] || fail "the GetAtt warning wording drifted: ${DRIFTED}"
-  fail "no GetAtt substitution warning"
-fi
-WHO="$(curl -s --max-time 20 "http://127.0.0.1:$((PORT + 1))/whoami")"
-echo "${WHO}" | grep -q "assumed-role/${ROLE_NAME}/" && fail "the execution role was assumed without --assume-role: ${WHO}"
+grep -q 'could not substitute env var GETATT_VALUE' "${OUT_FILE}" \
+  && fail "GETATT_VALUE was dropped although the role's Arn reads back"
 echo "[verify]   ${BODY}"
 CFN_PID="${CDKL_PID}"
 stop_server
