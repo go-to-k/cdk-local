@@ -1207,6 +1207,7 @@ async function prepareOneImage(
   const platform = resolveEcsTaskPlatform(task, options.platformOverride);
   switch (image.kind) {
     case 'same-stack-ecr':
+    case 'unresolved':
       // Issue #847 — no URI to pull. The CLI paths refuse this before any
       // resource exists (`assertEcsTaskImagesResolvable`); this covers a host
       // that calls the runner directly.

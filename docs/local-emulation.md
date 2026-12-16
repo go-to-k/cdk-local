@@ -2118,10 +2118,14 @@ resolution tiers fire **before** the URI is fed to tier 2:
   deployed physical repo name. Pass `--from-cfn-stack` (the stack must
   have been deployed via `cdk deploy`); cdk-local calls
   `ListStackResources`, substitutes the physical name, then routes
-  through tier 2. Without `--from-cfn-stack` the image is a pinned
-  target `--image-override` can replace with a local build (issue
-  #847); left uncovered, the run stops before any container starts
-  with an error pointing at both flags.
+  through tier 2. Without `--from-cfn-stack`, or when the deployed
+  stack has no such repository, the image is a pinned target
+  `--image-override` can replace with a local build (issue #847); left
+  uncovered, the run stops before any container starts (with no state
+  source, the error points at both flags). The same holds for any other image cdk-local
+  cannot resolve (an unparseable `Image`, or a pseudo parameter left
+  unresolved because STS failed): a container the override replaces
+  does not need its original image to resolve.
 
 ### Env / Secrets substitution (`--from-cfn-stack`)
 

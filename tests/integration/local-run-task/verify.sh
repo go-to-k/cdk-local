@@ -173,6 +173,46 @@ if ! grep -qF 'references same-stack ECR repository' <<<"${NOOV_OUT}" \
 fi
 echo "    OK: refused, remedy names --image-override"
 
+# go-to-k/cdkd#8418 — UnresolvableImageTask's Image is an `Fn::If`, which
+# cdk-local cannot resolve. --image-override replaces the container, so the
+# original image must not need to resolve; uncovered, the run refuses with the
+# resolver's own message before any container or network exists. Before the
+# fix the covered run refused too ("unparseable Image property").
+echo "==> [5b/6] run-task --image-override on an Image cdk-local cannot resolve"
+UNRES_RC=0
+${CDKL} run-task CdkLocalRunTaskFixture/UnresolvableImageTask \
+  --image-override 'CdkLocalRunTaskFixture/UnresolvableImageTask=context-app/docker/Dockerfile' \
+  --image-context 'CdkLocalRunTaskFixture/UnresolvableImageTask=context-app' \
+  --no-interactive-overrides --detach --no-pull --container-host 127.0.0.1 || UNRES_RC=$?
+if [[ "${UNRES_RC}" -ne 0 ]]; then
+  echo "FAIL: --image-override did not run the task (rc=${UNRES_RC}); the original image was resolved first"
+  exit 1
+fi
+sleep 5
+UNRES_BODY=$(curl -s http://127.0.0.1:18082/ || true)
+teardown_runs
+if ! grep -qF 'run-task-image-context-sentinel-847' <<<"${UNRES_BODY}"; then
+  echo "FAIL: the unresolvable-image task did not serve the override build (sentinel absent)"
+  echo "----- body -----"; echo "${UNRES_BODY}" | head -c 500; echo; echo "----------------"
+  exit 1
+fi
+echo "    OK: the override ran although the original image cannot be resolved"
+
+echo "==> [5c/6] the same task WITHOUT an override is refused with the resolver's message"
+set +e
+UNRES_OUT=$(${CDKL} run-task CdkLocalRunTaskFixture/UnresolvableImageTask \
+  --no-interactive-overrides --detach --no-pull --container-host 127.0.0.1 2>&1)
+UNRES_NOOV_RC=$?
+set -e
+if [[ "${UNRES_NOOV_RC}" -eq 0 ]] || ! grep -qF 'has an unparseable Image property' <<<"${UNRES_OUT}"; then
+  echo "FAIL: the uncovered unresolvable image was not refused with the resolver's message"
+  echo "${UNRES_OUT}"; exit 1
+fi
+if [[ -n "$(docker ps -aq --filter name=cdkl-)" || -n "$(docker network ls -q --filter name=cdkl-task-)" ]]; then
+  echo "FAIL: the refusal left a container or network behind"; exit 1
+fi
+echo "    OK: refused before any container or network exists"
+
 # Issue #883 — with no credential flag, the task gets the host's default
 # chain. A fake env key pair stands in for it (env is the chain's first link),
 # so nothing reaches AWS: `aws configure list` resolves the container's chain
@@ -197,4 +237,4 @@ echo "    OK: the container resolved the default-chain key from its env"
 teardown_runs
 
 echo ""
-echo "==> All local-run-task tests passed (run + image-override rebuild + same-stack ECR + default-chain credentials)"
+echo "==> All local-run-task tests passed (run + image-override rebuild + same-stack ECR + unresolvable image + default-chain credentials)"

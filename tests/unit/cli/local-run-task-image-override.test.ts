@@ -269,7 +269,7 @@ describe('run-task same-stack ECR refusal wiring (issue #847)', () => {
       fileURLToPath(new URL('../../../src/cli/commands/local-run-task.ts', import.meta.url)),
       'utf-8'
     );
-    const overrideIdx = source.indexOf('await resolveRunTaskImageOverride({');
+    const overrideIdx = source.indexOf('await buildRunTaskImageOverride(');
     const assertIdx = source.indexOf(
       'assertEcsTaskImagesResolvable(task, runOpts.imageOverrideByContainer)'
     );

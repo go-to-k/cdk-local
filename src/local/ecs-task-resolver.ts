@@ -209,7 +209,16 @@ export type ResolvedEcsImage =
    * left uncovered fails with `unresolvedReason` before anything starts
    * (`assertEcsTaskImagesResolvable`).
    */
-  | { kind: 'same-stack-ecr'; repoLogicalId: string; unresolvedReason: string };
+  | { kind: 'same-stack-ecr'; repoLogicalId: string; unresolvedReason: string }
+  /**
+   * Any other image the resolver cannot resolve (an `Fn::Join` it cannot walk,
+   * e.g. a state lacking the repository's record; an unparseable `Image`; a
+   * placeholder that survived substitution). Deferred like `same-stack-ecr`, so
+   * `--image-override` can replace it whatever the state source;
+   * `assertEcsTaskImagesResolvable` raises `unresolvedReason` for a container
+   * no override covers (go-to-k/cdkd#8418).
+   */
+  | { kind: 'unresolved'; unresolvedReason: string };
 
 export interface ResolvedEcsVolume {
   name: string;
@@ -238,8 +247,19 @@ export class EcsTaskResolutionError extends Error {
 }
 
 /**
- * Issue #847 — refuse a task whose container image is still a
- * {@link ResolvedEcsImage} `same-stack-ecr` that no `--image-override` covers.
+ * The reason a container's image cannot run as-is, or `undefined` when it can.
+ * Every image kind the resolver defers carries one.
+ */
+export function unresolvedImageReason(image: ResolvedEcsImage): string | undefined {
+  return image.kind === 'same-stack-ecr' || image.kind === 'unresolved'
+    ? image.unresolvedReason
+    : undefined;
+}
+
+/**
+ * Issue #847 — refuse a task whose container image is still unresolved
+ * ({@link ResolvedEcsImage} `same-stack-ecr` or `unresolved`, go-to-k/cdkd#8418)
+ * and that no `--image-override` covers.
  * `coveredContainers` names the containers whose image an override replaces.
  * Throws {@link EcsTaskResolutionError} carrying each uncovered container's
  * reason (the "needs deployed state" message the resolver used to throw
@@ -254,8 +274,9 @@ export function assertEcsTaskImagesResolvable(
 ): void {
   const reasons: string[] = [];
   for (const c of task.containers) {
-    if (c.image.kind !== 'same-stack-ecr' || coveredContainers.has(c.name)) continue;
-    reasons.push(c.image.unresolvedReason);
+    const reason = unresolvedImageReason(c.image);
+    if (reason === undefined || coveredContainers.has(c.name)) continue;
+    reasons.push(reason);
   }
   if (reasons.length > 0) throw new EcsTaskResolutionError(reasons.join('\n'));
 }
@@ -1471,6 +1492,11 @@ function buildSubstitutionContextFromImageContext(
  * the URI's region directly. Pass `--ecr-role-arn <arn>` when the caller
  * does not already have cross-account `ecr:GetAuthorizationToken` /
  * `ecr:BatchGetImage` access on the target repository.
+ *
+ * Never throws on an image it cannot resolve: it returns `same-stack-ecr` or
+ * `unresolved` carrying the error, so `--image-override` can replace it on
+ * every state source, and {@link assertEcsTaskImagesResolvable} raises it only
+ * for a container no override covers (go-to-k/cdkd#8418).
  */
 function parseContainerImage(
   raw: unknown,
@@ -1514,7 +1540,7 @@ function parseContainerImage(
     );
   }
   if (joinResolved.kind === 'unsupported-join') {
-    throw new EcsTaskResolutionError(
+    return unresolvedImage(
       `Container ${displayIdent(containerName)} in task ${displayIdent(taskLogicalId)} has an unsupported Fn::Join Image shape: ${joinResolved.reason}. ` +
         `${getEmbedConfig().cliName} recognizes the canonical CDK 2.x ContainerImage.fromEcrRepository Fn::Join shape ` +
         '(delimiter "" with nested Fn::Select/Fn::Split over an ECR Repository Arn GetAtt + Ref to the repo).'
@@ -1523,7 +1549,7 @@ function parseContainerImage(
 
   const flat = extractImageString(raw);
   if (!flat) {
-    throw new EcsTaskResolutionError(
+    return unresolvedImage(
       `Container ${displayIdent(containerName)} in task ${displayIdent(taskLogicalId)} has an unparseable Image property. ` +
         `${getEmbedConfig().cliName} supports flat string images, single-key Fn::Sub bodies, and CDK-asset Image references.`
     );
@@ -1555,7 +1581,7 @@ function parseContainerImage(
       return sameStackEcrImage(containerName, taskLogicalId, unresolvedRepoRef, context);
     }
     if (substituted.includes('AWS::')) {
-      throw new EcsTaskResolutionError(
+      return unresolvedImage(
         `Container ${displayIdent(containerName)} in task ${displayIdent(taskLogicalId)} has an Image that references AWS pseudo parameters (${displayUntrustedValue(substituted)}). ` +
           `${getEmbedConfig().productName} could not resolve them: confirm AWS credentials are configured so STS GetCallerIdentity succeeds, ` +
           'and that --region / AWS_REGION names the target region. ' +
@@ -1565,7 +1591,7 @@ function parseContainerImage(
     // Some other placeholder survived (e.g. a Parameter ref). Surface as
     // a generic resolver failure rather than letting it slip through as
     // a "public" image.
-    throw new EcsTaskResolutionError(
+    return unresolvedImage(
       `Container ${displayIdent(containerName)} in task ${displayIdent(taskLogicalId)} has an Image with unresolved \${...} placeholders (${displayUntrustedValue(substituted)}). ` +
         `${getEmbedConfig().cliName} only resolves AWS pseudo parameters and same-stack AWS::ECR::Repository refs.`
     );
@@ -1579,6 +1605,18 @@ function parseContainerImage(
   }
 
   return { kind: 'public', uri: substituted };
+}
+
+/**
+ * Any other image the resolver cannot turn into something to pull or build.
+ * Returned rather than thrown for the same reason as {@link sameStackEcrImage}:
+ * whether the original image resolves is decided by whether an override
+ * replaces the container, never by which state source was passed — a state
+ * that lacks the repository's record left the `Fn::Join` unresolvable and
+ * threw before the override applied (go-to-k/cdkd#8418).
+ */
+function unresolvedImage(unresolvedReason: string): ResolvedEcsImage {
+  return { kind: 'unresolved', unresolvedReason };
 }
 
 /**

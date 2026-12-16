@@ -81,6 +81,8 @@ export function describePinnedImageUri(service: ResolvedEcsService): string | un
   if (image.kind === 'cdk-asset') return undefined;
   // Issue #847 — no URI without deployed state; name the repository instead.
   if (image.kind === 'same-stack-ecr') return `same-stack ECR repository ${image.repoLogicalId}`;
+  // go-to-k/cdkd#8418 — an image the resolver could not resolve has no URI either.
+  if (image.kind === 'unresolved') return 'an image that could not be resolved';
   return image.uri;
 }
 
