@@ -2176,16 +2176,24 @@ function resolveRoleArn(
   // as the existing Ref-to-missing-resource path.
   if ('Fn::Join' in obj || 'Fn::Sub' in obj) {
     if (!subContext) return {};
-    // A role ARN is printed (the assume line, its errors). One built from a
-    // sensitive value (a sensitive parameter, a secret-capable attribute — every
-    // custom resource attribute counts) is used only when it IS a well-formed
-    // IAM role ARN: a pointer, never a credential, and the normal shape of a
-    // custom resource that creates or looks up a role. Anything else is not
-    // used, and never printed (go-to-k/cdk-local#1063).
-    const { result: sub, sensitive } = substituteWithSensitivity(value, subContext);
+    // A role ARN is printed (the assume line, its errors), so a secret must
+    // not build one (go-to-k/cdk-local#1063):
+    //   - a certain secret (a sensitive parameter, a credential attribute) is
+    //     refused whatever the shape: a role NAME can embed it;
+    //   - a value only SUSPECTED (any custom-resource attribute, a nested
+    //     stack output) is used when the result is a well-formed IAM role
+    //     ARN — the normal shape of a custom resource that creates or looks
+    //     up a role — and refused otherwise.
+    // A refused value is not used, and never printed.
+    const {
+      result: sub,
+      sensitive,
+      certainlySecret,
+    } = substituteWithSensitivity(value, subContext);
     if (sub.kind !== 'literal' || typeof sub.value !== 'string' || sub.value.length === 0) {
       return {};
     }
+    if (certainlySecret) return {};
     if (sensitive && !isIamRoleArn(sub.value)) return {};
     return { arn: sub.value };
   }

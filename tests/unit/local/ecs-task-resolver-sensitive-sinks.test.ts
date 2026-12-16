@@ -117,17 +117,47 @@ describe('ECS sinks and a sensitive parameter Ref', () => {
     expect(message).not.toContain(SECRET_TEXT);
   });
 
-  it('TaskRoleArn Fn::Join: a sensitive value is used only as a well-formed role ARN', () => {
+  it('TaskRoleArn Fn::Join: a sensitive parameter is refused even when it forms a role ARN', () => {
     const roleOf = (piece: unknown) =>
       resolveEcsTaskTarget(
         'S:TaskDef',
         [stack({}, { TaskRoleArn: { 'Fn::Join': ['', ['arn:aws:iam::123456789012:role/', piece]] } })],
-        { ...context, stateParameters: { ...context.stateParameters, Raw: 'not a role name!' }, stateSensitiveParameters: ['Pw', 'PwArn', 'Raw'] }
+        context
       ).taskRoleArn;
-    // Not an IAM role ARN once assembled: not used (and so never printed).
-    expect(roleOf({ Ref: 'Raw' })).toBeUndefined();
-    // A role ARN is a pointer, not a credential: used.
-    expect(roleOf({ Ref: 'Pw' })).toBe(`arn:aws:iam::123456789012:role/${SECRET_TEXT}`);
+    // `p@ss-not-an-arn` is a valid role name: the ARN would put the secret
+    // in AssumeRole's logs and errors.
+    expect(roleOf({ Ref: 'Pw' })).toBeUndefined();
+  });
+
+  it('TaskRoleArn Fn::Join: a custom-resource / credential attribute', () => {
+    const records = {
+      Custom: {
+        physicalId: 'c',
+        resourceType: 'Custom::RoleMaker',
+        properties: {},
+        attributes: { RoleName: 'made-role', Junk: 'not a role name!' },
+      },
+      Key: {
+        physicalId: 'AKIAEXAMPLE',
+        resourceType: 'AWS::IAM::AccessKey',
+        properties: {},
+        attributes: { SecretAccessKey: 'wJalrXUtnFEMI' },
+      },
+    } as never;
+    const roleOf = (piece: unknown) =>
+      resolveEcsTaskTarget(
+        'S:TaskDef',
+        [stack({}, { TaskRoleArn: { 'Fn::Join': ['', ['arn:aws:iam::123456789012:role/', piece]] } })],
+        { stateResources: records }
+      ).taskRoleArn;
+    // Only suspected (any custom-resource attribute): used as a role ARN...
+    expect(roleOf({ 'Fn::GetAtt': ['Custom', 'RoleName'] })).toBe(
+      'arn:aws:iam::123456789012:role/made-role'
+    );
+    // ...and refused when it does not form one.
+    expect(roleOf({ 'Fn::GetAtt': ['Custom', 'Junk'] })).toBeUndefined();
+    // A credential attribute is a certain secret: refused whatever the shape.
+    expect(roleOf({ 'Fn::GetAtt': ['Key', 'SecretAccessKey'] })).toBeUndefined();
   });
 
   it('Environment {{resolve:}} built from the parameter: dropped, not served as its token', () => {

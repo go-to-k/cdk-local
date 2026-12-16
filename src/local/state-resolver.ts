@@ -110,7 +110,7 @@ import { defineOwnKey } from '../utils/own-keys.js';
 import { containsDynamicReference } from './dynamic-reference-resolver.js';
 import type { AwsEmulatorWorkload } from '../utils/aws-proxy.js';
 import { crossStackSecretCheckOf, watchResolved } from './cross-stack-secret-check.js';
-import { readsSecretCapableAttribute } from './secret-attributes.js';
+import { readsCredentialAttribute, readsSecretCapableAttribute } from './secret-attributes.js';
 import { attributeReadbackFailure } from './state-attribute-readback.js';
 
 /**
@@ -1426,10 +1426,13 @@ export function substituteEnvVarsFromState(
 export function resolveWithSensitivity(
   value: unknown,
   context: SubstitutionContext
-): { result: StateSubstitutionResult; consumedSensitive: boolean } {
+): { result: StateSubstitutionResult; consumedSensitive: boolean; parameterConsumed: boolean } {
   // A credential attribute read from state (an IAM SecretAccessKey, an IVS
   // stream key, ...) is as sensitive as a SecureString (go-to-k/cdk-local#1058).
   let consumedSensitive = readsSecretCapableAttribute(value, context.resources);
+  // A sensitive PARAMETER (a decrypted SecureString, a nested-stack parameter
+  // a secret was passed through) is a secret for certain, not by a heuristic.
+  let parameterConsumed = false;
   const keyContext: SubstitutionContext =
     !context.sensitiveParameters || context.sensitiveParameters.size === 0
       ? context
@@ -1437,6 +1440,7 @@ export function resolveWithSensitivity(
           ...context,
           onSensitiveParameterConsumed: () => {
             consumedSensitive = true;
+            parameterConsumed = true;
           },
         };
   const sub = substituteAgainstState(value, keyContext);
@@ -1445,6 +1449,7 @@ export function resolveWithSensitivity(
       ? SENSITIVE_BUILT_REFERENCE
       : sub,
     consumedSensitive,
+    parameterConsumed,
   };
 }
 
@@ -1459,9 +1464,23 @@ export function resolveWithSensitivity(
 export function substituteWithSensitivity(
   value: unknown,
   context: SubstitutionContext
-): { result: StateSubstitutionResult; sensitive: boolean } {
-  const { result, consumedSensitive } = resolveWithSensitivity(value, context);
-  return { result, sensitive: consumedSensitive };
+): {
+  result: StateSubstitutionResult;
+  sensitive: boolean;
+  /**
+   * The certain part of `sensitive`: a sensitive parameter, or an attribute
+   * that IS a credential ({@link readsCredentialAttribute}), contributed. The
+   * rest of `sensitive` is the may-be-a-secret heuristic (any custom-resource
+   * attribute, a nested stack output).
+   */
+  certainlySecret: boolean;
+} {
+  const { result, consumedSensitive, parameterConsumed } = resolveWithSensitivity(value, context);
+  return {
+    result,
+    sensitive: consumedSensitive,
+    certainlySecret: parameterConsumed || readsCredentialAttribute(value, context.resources),
+  };
 }
 
 /**
