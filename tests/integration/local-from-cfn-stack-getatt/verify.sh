@@ -148,7 +148,18 @@ for attempt in 1 2 3; do
   CDK_DOCKER="${TEST_DIR}/docker-argv-log.sh" ${CLI} invoke "${STACK}/Fn" --from-cfn-stack --no-pull --verbose \
     >"${OUT_FILE}" 2>&1 || rc=$?
   [ "${rc}" -ne 0 ] && [ "${attempt}" -lt 3 ] && grep -q 'TypeError: fetch failed' "${OUT_FILE}" || break
-  echo "[verify]   invoke attempt ${attempt}: RIE not ready (fetch failed); retrying"
+  # Retry only a failure AFTER a clean read-back: this attempt must already
+  # show the Cloud Control read and both substitutions, and no deployed-env
+  # fallback, or a retry could overwrite evidence of a read-back failure.
+  grep -q 'AWS::SQS::Queue .* through Cloud Control' "${OUT_FILE}" \
+    || fail "invoke attempt ${attempt} failed before the queue was read through Cloud Control"
+  for key in QUEUE_ARN QUEUE_NAME; do
+    grep -q "substituted env var ${key}" "${OUT_FILE}" \
+      || fail "invoke attempt ${attempt} failed before ${key} was substituted from the read-back"
+    grep -q "filled env var ${key} from deployed function config" "${OUT_FILE}" \
+      && fail "invoke attempt ${attempt}: ${key} came from the deployed-function env fallback"
+  done
+  echo "[verify]   invoke attempt ${attempt}: RIE not ready (fetch failed) after a clean read-back; retrying"
   sleep 2
 done
 [ "${rc}" -eq 0 ] || fail "invoke exited ${rc}"
