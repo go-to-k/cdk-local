@@ -214,6 +214,7 @@ export async function resolveSsmParameters(
     const names = uniqueNames.slice(i, i + CHUNK);
     let resolved: Array<{
       Name?: string | undefined;
+      ARN?: string | undefined;
       Value?: string | undefined;
       Type?: string | undefined;
     }>;
@@ -254,8 +255,17 @@ export async function resolveSsmParameters(
 
     for (const p of resolved) {
       if (typeof p.Name !== 'string' || typeof p.Value !== 'string') continue;
-      const requesters = byName.get(p.Name);
-      if (!requesters) continue;
+      // A parameter shared from another account is requested by its full ARN
+      // (CloudFormation accepts that as an SSM-typed parameter's Default), and
+      // the response may name it by `Name` or by `ARN`: match either, so the
+      // value lands whichever form comes back (go-to-k/cdkd#8411).
+      const requesters = [
+        ...new Set([
+          ...(byName.get(p.Name) ?? []),
+          ...(typeof p.ARN === 'string' ? (byName.get(p.ARN) ?? []) : []),
+        ]),
+      ];
+      if (requesters.length === 0) continue;
       const isSecure = p.Type === 'SecureString';
       for (const ref of requesters) {
         // A `Ref` to a list-typed SSM parameter yields a LIST in

@@ -187,6 +187,46 @@ describe('resolveSsmParameters', () => {
     expect(out.secureStringLogicalIds).toEqual([]);
   });
 
+  // go-to-k/cdkd#8411: a parameter shared from another account is requested by
+  // its full ARN. Whichever form the response names it by, the value lands.
+  const SHARED_ARN = 'arn:aws:ssm:us-east-1:111111111111:parameter/shared/db-host';
+  it.each([
+    ['its ARN as Name', { Name: SHARED_ARN, ARN: SHARED_ARN }],
+    ['its plain name as Name, the ARN as ARN', { Name: '/shared/db-host', ARN: SHARED_ARN }],
+  ])('resolves a shared parameter requested by ARN when the response carries %s', async (_, shape) => {
+    sendMock.mockResolvedValueOnce({
+      Parameters: [{ ...shape, Value: 'db.shared', Type: 'SecureString' }],
+      InvalidParameters: [],
+    });
+    const client = new SSMClient({ region: 'us-east-1' });
+    const out = await resolveSsmParameters(
+      client,
+      [{ logicalId: 'SharedHost', ssmName: SHARED_ARN, isList: false }],
+      '--from-state'
+    );
+    expect(out.values).toEqual({ SharedHost: 'db.shared' });
+    expect(out.secureStringLogicalIds).toEqual(['SharedHost']);
+  });
+
+  it('serves one parameter to a by-name and a by-ARN request alike, once each', async () => {
+    const ownArn = 'arn:aws:ssm:us-east-1:222222222222:parameter/app/db-host';
+    sendMock.mockResolvedValueOnce({
+      Parameters: [{ Name: '/app/db-host', ARN: ownArn, Value: 'db.internal', Type: 'SecureString' }],
+      InvalidParameters: [],
+    });
+    const client = new SSMClient({ region: 'us-east-1' });
+    const out = await resolveSsmParameters(
+      client,
+      [
+        { logicalId: 'ByName', ssmName: '/app/db-host', isList: false },
+        { logicalId: 'ByArn', ssmName: ownArn, isList: false },
+      ],
+      '--from-state'
+    );
+    expect(out.values).toEqual({ ByName: 'db.internal', ByArn: 'db.internal' });
+    expect(out.secureStringLogicalIds.sort()).toEqual(['ByArn', 'ByName']);
+  });
+
   it('maps multiple logical IDs that share one SSM name', async () => {
     sendMock.mockResolvedValueOnce({
       Parameters: [{ Name: '/shared', Value: 'one' }],
