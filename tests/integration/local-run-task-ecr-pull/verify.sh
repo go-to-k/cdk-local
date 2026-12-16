@@ -81,6 +81,10 @@ cleanup() {
   rm -rf "${BASE_DOCKER_CONFIG}" "${ARM_DOCKER_CONFIG}"
   rm -f "${OUT_FILE}"
   integ_image_cleanup_run
+  # Step 5's own cluster names its task network outside `cdkl-task-`.
+  if [ -n "${UNDEPLOYED_CLUSTER:-}" ]; then
+    docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}" | xargs -r docker network rm >/dev/null 2>&1
+  fi
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then
     echo "[verify] teardown: cdk destroy ${STACK}"
     (cd "${TEST_DIR}" && cdk destroy "${STACK}" --force --region "${REGION}" \
@@ -268,6 +272,7 @@ cat "${OUT_FILE}"
 sleep 5
 body="$(curl -s "http://127.0.0.1:18763/" || true)"
 teardown_task
+docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}" | xargs -r docker network rm >/dev/null 2>&1 || true
 grep -qF 'ecr-pull-undeployed-repo-sentinel-8418' <<<"${body}" \
   || fail "5b: the task did not serve the override build (body: ${body:0:200})"
 echo "[verify]   5b: OK"
