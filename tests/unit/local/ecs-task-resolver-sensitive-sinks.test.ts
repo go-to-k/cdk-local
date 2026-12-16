@@ -117,18 +117,17 @@ describe('ECS sinks and a sensitive parameter Ref', () => {
     expect(message).not.toContain(SECRET_TEXT);
   });
 
-  it('TaskRoleArn Fn::Join: not used', () => {
-    const task = resolveEcsTaskTarget(
-      'S:TaskDef',
-      [
-        stack(
-          {},
-          { TaskRoleArn: { 'Fn::Join': ['', ['arn:aws:iam::123456789012:role/', { Ref: 'Pw' }]] } }
-        ),
-      ],
-      context
-    );
-    expect(task.taskRoleArn).toBeUndefined();
+  it('TaskRoleArn Fn::Join: a sensitive value is used only as a well-formed role ARN', () => {
+    const roleOf = (piece: unknown) =>
+      resolveEcsTaskTarget(
+        'S:TaskDef',
+        [stack({}, { TaskRoleArn: { 'Fn::Join': ['', ['arn:aws:iam::123456789012:role/', piece]] } })],
+        { ...context, stateParameters: { ...context.stateParameters, Raw: 'not a role name!' }, stateSensitiveParameters: ['Pw', 'PwArn', 'Raw'] }
+      ).taskRoleArn;
+    // Not an IAM role ARN once assembled: not used (and so never printed).
+    expect(roleOf({ Ref: 'Raw' })).toBeUndefined();
+    // A role ARN is a pointer, not a credential: used.
+    expect(roleOf({ Ref: 'Pw' })).toBe(`arn:aws:iam::123456789012:role/${SECRET_TEXT}`);
   });
 
   it('Environment {{resolve:}} built from the parameter: dropped, not served as its token', () => {

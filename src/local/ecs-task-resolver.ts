@@ -51,6 +51,7 @@ import { parseEcrRegistryHost } from './ecr-uri.js';
 import { defineOwnKey } from '../utils/own-keys.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { displayIdent } from '../utils/ident-display.js';
+import { isIamRoleArn } from '../utils/role-arn.js';
 
 /**
  * Result of resolving a `cdkl run-task <target>` argument back to a
@@ -2175,14 +2176,18 @@ function resolveRoleArn(
   // as the existing Ref-to-missing-resource path.
   if ('Fn::Join' in obj || 'Fn::Sub' in obj) {
     if (!subContext) return {};
-    // A role ARN is printed (the assume line, its errors): one built from a
-    // sensitive value is not used (go-to-k/cdk-local#1063).
+    // A role ARN is printed (the assume line, its errors). One built from a
+    // sensitive value (a sensitive parameter, a secret-capable attribute — every
+    // custom resource attribute counts) is used only when it IS a well-formed
+    // IAM role ARN: a pointer, never a credential, and the normal shape of a
+    // custom resource that creates or looks up a role. Anything else is not
+    // used, and never printed (go-to-k/cdk-local#1063).
     const { result: sub, sensitive } = substituteWithSensitivity(value, subContext);
-    if (sensitive) return {};
-    if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
-      return { arn: sub.value };
+    if (sub.kind !== 'literal' || typeof sub.value !== 'string' || sub.value.length === 0) {
+      return {};
     }
-    return {};
+    if (sensitive && !isIamRoleArn(sub.value)) return {};
+    return { arn: sub.value };
   }
 
   return {};
