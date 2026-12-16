@@ -552,6 +552,10 @@ async function localRunTaskCommand(
     detachedTaskStarted = options.detach;
 
     if (options.detach) {
+      // The containers mount the wiring's CA bundle / trust store / sidecar
+      // config, which the exit hook would otherwise remove under them. Taken
+      // first: nothing between here and the exit may leave them to the hook.
+      const keptDirs = getActiveWorkloadAwsWiring()?.keepTempFiles?.() ?? [];
       logger.info(
         `Task containers started in detached mode; ${getEmbedConfig().binaryName} is exiting.`
       );
@@ -580,6 +584,12 @@ async function localRunTaskCommand(
             `remove that directory after removing them.`
         );
       }
+      if (keptDirs.length > 0) {
+        logger.info(
+          `The task containers mount files from ${keptDirs.join(', ')}; ` +
+            `remove ${keptDirs.length === 1 ? 'that directory' : 'those directories'} after removing them.`
+        );
+      }
       // Detach mode skips cleanup — the caller manages container lifecycle
       // (the `finally` below removes the signal handlers).
       return;
@@ -598,12 +608,11 @@ async function localRunTaskCommand(
     // #882: keep the signal handlers installed until the cleanup has finished,
     // so a ^C during a non-signal exit's cleanup joins it (single-flight)
     // instead of killing the process with the default handler mid-teardown.
-    if (!options.detach) {
+    // A `--detach` run that failed while starting tears down what it started
+    // too: no caller manages those containers, and the exit hook removes the
+    // files they mount.
+    if (!options.detach || !detachedTaskStarted) {
       await cleanup();
-    } else if (!detachedTaskStarted && profileCredsFile) {
-      // A `--detach` run that failed before its containers started leaves no
-      // reader of the `--profile` credentials file.
-      await profileCredsFile.dispose().catch(() => undefined);
     }
     if (sigintHandler) process.off('SIGINT', sigintHandler);
     if (sigtermHandler) process.off('SIGTERM', sigtermHandler);

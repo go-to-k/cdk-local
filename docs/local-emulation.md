@@ -479,7 +479,9 @@ The rules:
   The sidecar's key and the emulator's keys sit in a `0600` file in a private
   temp directory, mounted read-only into the sidecar and removed when the
   command ends (a later run removes one that a killed run left behind, after
-  three hours). The sidecar listens on the workload's loopback only. A JVM
+  three hours). Under `run-task --detach` the directory stays for the
+  containers and no later run removes it: remove it after them (the command
+  prints its path). The sidecar listens on the workload's loopback only. A JVM
   reads none of these variables, and the emulator's `truststore.p12` does not
   hold the run's CA, so a Java handler needs its own trust store that trusts
   both. Mixed mode sets no `JAVA_TOOL_OPTIONS`, because that trust store would
@@ -2284,6 +2286,10 @@ exits immediately (130 for SIGINT, 143 for SIGTERM), skipping container cleanup 
 `--detach` skips steps 1, 2, and 4. The sidecar and user containers
 stay running for the caller to manage. cdk-local prints the network
 name on exit so you can `docker ps --filter network=<name>` to inspect.
+The files the containers mount from temp directories (`--profile`
+credentials, the `--aws-emulator` / `--ca-bundle` CA bundle, the Java
+trust store, the sidecar config) stay too: cdk-local prints each
+directory, to remove after the containers.
 
 `--keep-running` skips step 2 only. The network + sidecar are still
 torn down. Use to `docker exec` into a stopped container post-mortem.

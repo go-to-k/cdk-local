@@ -65,6 +65,7 @@ import { assumedRoleRecorded } from '../utils/workload-identity.js';
 import type { CallerCredentials } from '../utils/workload-identity.js';
 import type { AwsCredentialIdentityProvider } from '@smithy/types';
 import { getEmbedConfig } from './embed-config.js';
+import { KEPT_TEMP_DIR_MARKER } from './workload-temp-dirs.js';
 import type { AwsEndpointOverride } from '../utils/aws-proxy.js';
 import {
   MIXED_MODE_RESIGN_PORT,
@@ -470,6 +471,16 @@ export interface WorkloadAwsWiring {
   emulatorCredentials?: CallerCredentials;
   /** Remove temp files. Idempotent. */
   dispose: () => void;
+  /**
+   * Hand the temp directories (CA bundle, Java trust store, sidecar config)
+   * to the caller: `dispose` and the exit hook no longer remove them, and a
+   * later run's stale-dir sweep skips them. For containers that outlive the
+   * process (`run-task --detach`); the caller removes each returned absolute
+   * path with `removeKeptWorkloadTempDir` once nothing mounts it. A second
+   * call returns `[]`. Always set by {@link resolveWorkloadAwsWiring}; absent
+   * only on a hand-built wiring, which owns no temp dir.
+   */
+  keepTempFiles?: () => string[];
 }
 
 /** Inputs to {@link resolveWorkloadAwsWiring}. */
@@ -556,12 +567,18 @@ export function mergeJavaToolOptions(existing: string | undefined, wiring: strin
  * binary PKCS12): AWS Emulator's `truststore.p12` holds the run's CA
  * certificate only, no private key.
  */
-function copyTruststoreFile(source: string): { hostPath: string; dispose: () => void } {
+function copyTruststoreFile(source: string): TempDirFile {
   const bytes = readFileSync(source);
   const dir = mkdtempSync(path.join(tmpdir(), `${getEmbedConfig().productName}-truststore-`));
   const hostPath = path.join(dir, 'truststore.p12');
   writeFileSync(hostPath, bytes, { mode: 0o644 });
-  return { hostPath, dispose: () => rmSync(dir, { recursive: true, force: true }) };
+  return { hostPath, dir };
+}
+
+/** A file alone in its own temp dir; removing the dir disposes it. */
+interface TempDirFile {
+  hostPath: string;
+  dir: string;
 }
 
 /** Path of the CA bundle inside workload containers. */
@@ -585,7 +602,7 @@ function expandHome(p: string, homeDir: string): string {
 export function writeCaBundleFile(
   source: string | undefined,
   extraCertsPem: readonly string[] = []
-): { hostPath: string; dispose: () => void } {
+): { hostPath: string; dir: string; dispose: () => void } {
   const certs: string[] = [];
   if (source !== undefined) {
     let pem: string;
@@ -610,7 +627,7 @@ export function writeCaBundleFile(
   writeFileSync(hostPath, `${certs.join('\n')}\n${rootCertificates.join('\n')}\n`, {
     mode: 0o644,
   });
-  return { hostPath, dispose: () => rmSync(dir, { recursive: true, force: true }) };
+  return { hostPath, dir, dispose: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 function pemCertificates(pem: string): string[] {
@@ -779,6 +796,8 @@ export function sweepStaleResignDirs(now: number = Date.now(), dir: string = tmp
       const st = lstatSync(full);
       if (!st.isDirectory() || (uid !== undefined && st.uid !== uid)) continue;
       if (now - st.mtimeMs < STALE_RESIGN_DIR_AGE_MS) continue;
+      // Handed over to a detached task (keepTempFiles): its owner removes it.
+      if (existsSync(path.join(full, KEPT_TEMP_DIR_MARKER))) continue;
       const pid = Number(readFileSync(path.join(full, 'owner.pid'), 'utf8').trim());
       if (!Number.isInteger(pid) || pid <= 0 || processAlive(pid)) continue;
       rmSync(full, { recursive: true, force: true });
@@ -805,10 +824,10 @@ function processAlive(pid: number): boolean {
  * `dispose`. Returns the file's path. A SIGKILLed run cannot dispose: this
  * first cleans up what such runs left behind.
  */
-function writeSidecarConfig(config: ResignSidecarConfig, disposers: (() => void)[]): string {
+function writeSidecarConfig(config: ResignSidecarConfig, tempDirs: string[]): string {
   sweepStaleResignDirs();
   const dir = mkdtempSync(path.join(tmpdir(), `${getEmbedConfig().productName}-resign-`));
-  disposers.push(() => rmSync(dir, { recursive: true, force: true }));
+  tempDirs.push(dir);
   writeFileSync(path.join(dir, 'owner.pid'), String(process.pid), { mode: 0o600 });
   const configPath = path.join(dir, 'resign.json');
   writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
@@ -835,14 +854,11 @@ function readPemCertificates(sources: readonly string[]): string[] {
  * Write a Java trust store (PKCS#12, no password, mode 0644: certificates
  * only) holding `pems` into a fresh temp dir.
  */
-function writeJavaTrustStoreFile(pems: readonly string[]): {
-  hostPath: string;
-  dispose: () => void;
-} {
+function writeJavaTrustStoreFile(pems: readonly string[]): TempDirFile {
   const dir = mkdtempSync(path.join(tmpdir(), `${getEmbedConfig().productName}-truststore-`));
   const hostPath = path.join(dir, 'truststore.p12');
   writeFileSync(hostPath, buildJavaTrustStore(pems), { mode: 0o644 });
-  return { hostPath, dispose: () => rmSync(dir, { recursive: true, force: true }) };
+  return { hostPath, dir };
 }
 
 /**
@@ -860,13 +876,14 @@ function resolveMixedModeWiring(args: {
   credentials: CallerCredentials;
   /** Every CA the emulator's certificate may chain to: the run's `ca.pem`, `--ca-bundle`, `AWS_CA_BUNDLE`. */
   caSources: string[];
-  disposers: (() => void)[];
+  tempDirs: string[];
   dispose: () => void;
+  keepTempFiles: () => string[];
   skipPull: boolean | undefined;
   /** The host's region, for a SigV4a request that names none (`*`). */
   region: string | undefined;
 }): WorkloadAwsWiring {
-  const { ep, services, credentials, caSources, disposers } = args;
+  const { ep, services, credentials, caSources, tempDirs } = args;
   const resignEndpoint = `https://127.0.0.1:${MIXED_MODE_RESIGN_PORT}`;
   // Kept together, never one instead of another: a `--ca-bundle` for a
   // corporate proxy must not drop the trust in the emulator's own CA.
@@ -875,7 +892,7 @@ function resolveMixedModeWiring(args: {
   // The CA's private key never leaves createMixedModeTlsMaterials.
   const tls = createMixedModeTlsMaterials();
   const bundle = writeCaBundleFile(undefined, [...caPems, tls.caCertPem]);
-  disposers.push(bundle.dispose);
+  tempDirs.push(bundle.dir);
   const config: ResignSidecarConfig & { credentials: CallerCredentials } = {
     port: MIXED_MODE_RESIGN_PORT,
     upstream: ep.url,
@@ -890,7 +907,7 @@ function resolveMixedModeWiring(args: {
     capBytes: MIXED_MODE_RESIGN_BODY_CAP_BYTES,
     ...(args.region ? { region: args.region } : {}),
   };
-  const resignConfigHostPath = writeSidecarConfig(config, disposers);
+  const resignConfigHostPath = writeSidecarConfig(config, tempDirs);
   const containerPath = getContainerCaBundlePath();
   const trust: Record<string, string> = {};
   for (const k of CA_TRUST_ENV_KEYS) trust[k] = containerPath;
@@ -932,6 +949,7 @@ function resolveMixedModeWiring(args: {
     caHostPath: bundle.hostPath,
     ...(args.skipPull ? { skipPull: true } : {}),
     dispose: args.dispose,
+    keepTempFiles: args.keepTempFiles,
   };
 }
 
@@ -948,15 +966,36 @@ export async function resolveWorkloadAwsWiring(
 ): Promise<WorkloadAwsWiring> {
   const env = opts.env ?? process.env;
   const homeDir = opts.homeDir ?? homedir();
-  const disposers: (() => void)[] = [];
+  // Every temp file lives alone in its own dir: removing the dir disposes it.
+  const tempDirs: string[] = [];
   const dispose = (): void => {
-    for (const d of disposers.splice(0)) {
+    for (const dir of tempDirs.splice(0)) {
       try {
-        d();
+        rmSync(dir, { recursive: true, force: true });
       } catch {
         /* best effort */
       }
     }
+  };
+  const keepTempFiles = (): string[] => {
+    // Either step alone keeps sweepStaleResignDirs off the dir: it skips one
+    // with the marker, and one without an owner.pid. A dir is handed over even
+    // if both fail, never removed under a container; removing it is then the
+    // user's (the caller prints the path).
+    for (const dir of tempDirs) {
+      for (const [what, step] of [
+        // The marker removeKeptWorkloadTempDir requires.
+        ['mark', () => writeFileSync(path.join(dir, KEPT_TEMP_DIR_MARKER), '', { mode: 0o600 })],
+        ['release the owner pid of', () => rmSync(path.join(dir, 'owner.pid'), { force: true })],
+      ] as const) {
+        try {
+          step();
+        } catch (err) {
+          getLogger().debug(`Could not ${what} ${dir} as kept: ${(err as Error).message}`);
+        }
+      }
+    }
+    return tempDirs.splice(0);
   };
   const caMount = (
     source: string,
@@ -964,7 +1003,7 @@ export async function resolveWorkloadAwsWiring(
     extraCertsPem: readonly string[] = []
   ): { hostPath: string; mounts: WorkloadMount[]; env: Record<string, string> } => {
     const file = writeCaBundleFile(expandHome(source, homeDir), extraCertsPem);
-    disposers.push(file.dispose);
+    tempDirs.push(file.dir);
     const containerPath = getContainerCaBundlePath();
     const caEnv: Record<string, string> = {};
     for (const k of keys) caEnv[k] = containerPath;
@@ -1029,8 +1068,9 @@ export async function resolveWorkloadAwsWiring(
                 .map((c) => expandHome(c, homeDir))
             ),
           ],
-          disposers,
+          tempDirs,
           dispose,
+          keepTempFiles,
           skipPull: opts.skipPull,
           region: env['AWS_REGION'] || env['AWS_DEFAULT_REGION'] || undefined,
         });
@@ -1092,7 +1132,7 @@ export async function resolveWorkloadAwsWiring(
               capBytes: MIXED_MODE_RESIGN_BODY_CAP_BYTES,
               passthrough: true,
             },
-            disposers
+            tempDirs
           ),
         };
       }
@@ -1105,7 +1145,7 @@ export async function resolveWorkloadAwsWiring(
       let java: { mount: WorkloadMount; env: Record<string, string> } | undefined;
       if (run.truststorePath && https) {
         // Optional: an unreadable trust store skips only the Java wiring.
-        let file: { hostPath: string; dispose: () => void } | undefined;
+        let file: TempDirFile | undefined;
         const source = sidecarTls && run.caPath ? run.caPath : run.truststorePath;
         try {
           file =
@@ -1119,7 +1159,7 @@ export async function resolveWorkloadAwsWiring(
           );
         }
         if (file) {
-          disposers.push(file.dispose);
+          tempDirs.push(file.dir);
           const containerPath = getContainerJavaTruststorePath();
           java = {
             mount: { hostPath: file.hostPath, containerPath },
@@ -1150,6 +1190,7 @@ export async function resolveWorkloadAwsWiring(
         emulatorCredentials: credentials,
         ...(opts.skipPull ? { skipPull: true } : {}),
         dispose,
+        keepTempFiles,
       };
     }
 
@@ -1187,6 +1228,7 @@ export async function resolveWorkloadAwsWiring(
       ...(ca ? { caHostPath: ca.hostPath } : {}),
       ...(opts.skipPull ? { skipPull: true } : {}),
       dispose,
+      keepTempFiles,
     };
   } catch (err) {
     dispose();
