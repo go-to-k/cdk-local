@@ -982,8 +982,10 @@ export async function resolveWorkloadAwsWiring(
         // sweepStaleResignDirs leaves the dir to its new owner.
         writeFileSync(path.join(dir, KEPT_TEMP_DIR_MARKER), '', { mode: 0o600 });
         rmSync(path.join(dir, 'owner.pid'), { force: true });
-      } catch {
-        /* best effort: the dir is still handed over, never removed under a container */
+      } catch (err) {
+        // Still handed over, never removed under a container; removing it
+        // later is then the user's (the caller prints the path).
+        getLogger().debug(`Could not mark ${dir} as kept: ${(err as Error).message}`);
       }
     }
     return tempDirs.splice(0);

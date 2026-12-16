@@ -197,6 +197,11 @@ describe('removeKeptWorkloadTempDir', () => {
     writeFileSync(path.join(dir, 'unexpected'), 'x');
     expect(() => removeKeptWorkloadTempDir(dir)).toThrow();
     expect(existsSync(path.join(dir, 'unexpected'))).toBe(true);
+    // Refused before anything is unlinked: a retry after removing it still works.
+    expect(existsSync(path.join(dir, 'ca-bundle.pem'))).toBe(true);
+    expect(existsSync(path.join(dir, KEPT_TEMP_DIR_MARKER))).toBe(true);
+    rmSync(path.join(dir, 'unexpected'));
+    expect(removeKeptWorkloadTempDir(dir)).toBe(true);
   });
 
   it('refuses a path the wiring never creates, and leaves it in place', () => {

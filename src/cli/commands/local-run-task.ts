@@ -552,6 +552,10 @@ async function localRunTaskCommand(
     detachedTaskStarted = options.detach;
 
     if (options.detach) {
+      // The containers mount the wiring's CA bundle / trust store / sidecar
+      // config, which the exit hook would otherwise remove under them. Taken
+      // first: nothing between here and the exit may leave them to the hook.
+      const keptDirs = getActiveWorkloadAwsWiring()?.keepTempFiles?.() ?? [];
       logger.info(
         `Task containers started in detached mode; ${getEmbedConfig().binaryName} is exiting.`
       );
@@ -580,9 +584,6 @@ async function localRunTaskCommand(
             `remove that directory after removing them.`
         );
       }
-      // The containers mount the wiring's CA bundle / trust store / sidecar
-      // config, which the exit hook would otherwise remove under them.
-      const keptDirs = getActiveWorkloadAwsWiring()?.keepTempFiles?.() ?? [];
       if (keptDirs.length > 0) {
         logger.info(
           `The task containers mount files from ${keptDirs.join(', ')}; ` +

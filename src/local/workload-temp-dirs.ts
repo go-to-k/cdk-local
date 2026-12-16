@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync, rmdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync, rmdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { getEmbedConfig } from './embed-config.js';
@@ -66,6 +66,15 @@ export function removeKeptWorkloadTempDir(dir: string): boolean {
   }
   if (!existsSync(path.join(dir, KEPT_TEMP_DIR_MARKER))) {
     throw new Error(`Refusing to remove ${dir}: it was never handed over by a detached run.`);
+  }
+  const foreign = readdirSync(dir).filter(
+    (f) => !(KEPT_TEMP_DIR_FILES as readonly string[]).includes(f)
+  );
+  if (foreign.length > 0) {
+    throw new Error(
+      `Refusing to remove ${dir}: it holds ${foreign.join(', ')}, which ${product} never wrote. ` +
+        'Remove those, then retry.'
+    );
   }
   for (const file of KEPT_TEMP_DIR_FILES) rmSync(path.join(dir, file), { force: true });
   rmdirSync(dir);
