@@ -978,16 +978,21 @@ export async function resolveWorkloadAwsWiring(
     }
   };
   const keepTempFiles = (): string[] => {
+    // Either step alone keeps sweepStaleResignDirs off the dir: it skips one
+    // with the marker, and one without an owner.pid. A dir is handed over even
+    // if both fail, never removed under a container; removing it is then the
+    // user's (the caller prints the path).
     for (const dir of tempDirs) {
-      try {
-        // The marker removeKeptWorkloadTempDir requires; without owner.pid,
-        // sweepStaleResignDirs leaves the dir to its new owner.
-        writeFileSync(path.join(dir, KEPT_TEMP_DIR_MARKER), '', { mode: 0o600 });
-        rmSync(path.join(dir, 'owner.pid'), { force: true });
-      } catch (err) {
-        // Still handed over, never removed under a container; removing it
-        // later is then the user's (the caller prints the path).
-        getLogger().debug(`Could not mark ${dir} as kept: ${(err as Error).message}`);
+      for (const [what, step] of [
+        // The marker removeKeptWorkloadTempDir requires.
+        ['mark', () => writeFileSync(path.join(dir, KEPT_TEMP_DIR_MARKER), '', { mode: 0o600 })],
+        ['release the owner pid of', () => rmSync(path.join(dir, 'owner.pid'), { force: true })],
+      ] as const) {
+        try {
+          step();
+        } catch (err) {
+          getLogger().debug(`Could not ${what} ${dir} as kept: ${(err as Error).message}`);
+        }
       }
     }
     return tempDirs.splice(0);

@@ -16,6 +16,7 @@ const { KEPT_TEMP_DIR_MARKER, removeKeptWorkloadTempDir } = await import(
 const { findRealAwsExceptions } = await import('../../../src/local/aws-emulator-mixed-mode.js');
 const { createMixedModeTlsMaterials } = await import('../../../src/local/mixed-mode-tls.js');
 const { setEmbedConfig } = await import('../../../src/local/embed-config.js');
+const { displayUntrustedValue } = await import('../../../src/utils/assembly-path.js');
 
 type Wiring = Awaited<ReturnType<typeof resolveWorkloadAwsWiring>>;
 
@@ -190,16 +191,16 @@ describe('removeKeptWorkloadTempDir', () => {
   });
 
   it('accepts a TMPDIR spelled with a doubled or trailing slash', async () => {
-    process.env['TMPDIR'] = `${tmp.replace(/\/([^/]+)$/, '//$1')}/`;
+    process.env['TEMP'] = process.env['TMPDIR'] = `${tmp.replace(/\/([^/]+)$/, '//$1')}/`;
     const dir = await keptCaDir();
     expect(removeKeptWorkloadTempDir(dir)).toBe(true);
   });
 
   it('names the TMPDIR to retry with when this process has another one', async () => {
     const dir = await keptCaDir();
-    process.env['TMPDIR'] = home;
+    process.env['TEMP'] = process.env['TMPDIR'] = home;
     expect(() => removeKeptWorkloadTempDir(dir)).toThrow(
-      `Retry with the TMPDIR the task was started with (${tmp})`
+      `Retry with the TMPDIR the task was started with (${displayUntrustedValue(tmp)})`
     );
     expect(existsSync(dir)).toBe(true);
   });
