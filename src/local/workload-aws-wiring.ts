@@ -796,6 +796,8 @@ export function sweepStaleResignDirs(now: number = Date.now(), dir: string = tmp
       const st = lstatSync(full);
       if (!st.isDirectory() || (uid !== undefined && st.uid !== uid)) continue;
       if (now - st.mtimeMs < STALE_RESIGN_DIR_AGE_MS) continue;
+      // Handed over to a detached task (keepTempFiles): its owner removes it.
+      if (existsSync(path.join(full, KEPT_TEMP_DIR_MARKER))) continue;
       const pid = Number(readFileSync(path.join(full, 'owner.pid'), 'utf8').trim());
       if (!Number.isInteger(pid) || pid <= 0 || processAlive(pid)) continue;
       rmSync(full, { recursive: true, force: true });

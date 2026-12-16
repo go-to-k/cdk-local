@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, rmdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
+import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { getEmbedConfig } from './embed-config.js';
 
 /** The temp-dir kinds `resolveWorkloadAwsWiring` creates (`<tmpdir>/<product>-<kind>-*`). */
@@ -38,19 +39,20 @@ function realPath(p: string): string | undefined {
  */
 export function removeKeptWorkloadTempDir(dir: string): boolean {
   const name = path.basename(dir);
+  const shown = displayUntrustedValue(dir);
   const product = getEmbedConfig().productName;
   if (
     !path.isAbsolute(dir) ||
     path.resolve(dir) !== dir ||
     !KEPT_TEMP_DIR_KINDS.some((kind) => name.startsWith(`${product}-${kind}-`))
   ) {
-    throw new Error(`Refusing to remove ${dir}: not a ${product} workload temp directory.`);
+    throw new Error(`Refusing to remove ${shown}: not a ${product} workload temp directory.`);
   }
   const parent = realPath(path.dirname(dir));
   if (parent !== undefined && parent !== realPath(tmpdir())) {
     throw new Error(
-      `Refusing to remove ${dir}: it is not under this process's temporary directory ` +
-        `(${tmpdir()}). Retry with the TMPDIR the task was started with (${path.dirname(dir)}).`
+      `Refusing to remove ${shown}: it is not under this process's temporary directory ` +
+        `(${tmpdir()}). Retry with the TMPDIR the task was started with (${displayUntrustedValue(path.dirname(dir))}).`
     );
   }
   let st;
@@ -62,17 +64,17 @@ export function removeKeptWorkloadTempDir(dir: string): boolean {
   }
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
   if (!st.isDirectory() || (uid !== undefined && st.uid !== uid)) {
-    throw new Error(`Refusing to remove ${dir}: not a directory owned by this user.`);
+    throw new Error(`Refusing to remove ${shown}: not a directory owned by this user.`);
   }
   if (!existsSync(path.join(dir, KEPT_TEMP_DIR_MARKER))) {
-    throw new Error(`Refusing to remove ${dir}: it was never handed over by a detached run.`);
+    throw new Error(`Refusing to remove ${shown}: it was never handed over by a detached run.`);
   }
   const foreign = readdirSync(dir).filter(
     (f) => !(KEPT_TEMP_DIR_FILES as readonly string[]).includes(f)
   );
   if (foreign.length > 0) {
     throw new Error(
-      `Refusing to remove ${dir}: it holds ${foreign.join(', ')}, which ${product} never wrote. ` +
+      `Refusing to remove ${shown}: it holds ${foreign.map((f) => displayUntrustedValue(f)).join(', ')}, which ${product} never wrote. ` +
         'Remove those, then retry.'
     );
   }

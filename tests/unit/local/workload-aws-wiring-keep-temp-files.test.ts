@@ -26,6 +26,7 @@ const noQueueUrls = async (): Promise<undefined> => undefined;
 
 const realTmpdir = tmpdir();
 const savedTmpdir = process.env['TMPDIR'];
+const savedTemp = process.env['TEMP'];
 let home: string;
 /** This test's own TMPDIR: the wiring writes there, and the sweep reads only there. */
 let tmp: string;
@@ -90,7 +91,9 @@ function hostPathsOf(w: Wiring): string[] {
 beforeEach(() => {
   home = mkdtempSync(path.join(realTmpdir, 'wiring-keep-home-'));
   tmp = mkdtempSync(path.join(realTmpdir, 'wiring-keep-tmp-'));
+  // TEMP: what os.tmpdir() reads on Windows.
   process.env['TMPDIR'] = tmp;
+  process.env['TEMP'] = tmp;
   resetWorkloadAwsWiringForTest();
 });
 
@@ -99,6 +102,8 @@ afterEach(() => {
   setEmbedConfig(undefined);
   if (savedTmpdir === undefined) delete process.env['TMPDIR'];
   else process.env['TMPDIR'] = savedTmpdir;
+  if (savedTemp === undefined) delete process.env['TEMP'];
+  else process.env['TEMP'] = savedTemp;
   rmSync(home, { recursive: true, force: true });
   rmSync(tmp, { recursive: true, force: true });
 });
@@ -155,6 +160,17 @@ describe('WorkloadAwsWiring.keepTempFiles (a detached task outlives the process,
     w.keepTempFiles!();
     expect(existsSync(path.join(resignDir, 'owner.pid'))).toBe(false);
     // Long after this process is gone; `tmp` holds only this test's dirs.
+    sweepStaleResignDirs(Date.now() + STALE_RESIGN_DIR_AGE_MS * 10, tmp);
+    expect(existsSync(w.mixed!.resignConfigHostPath)).toBe(true);
+  });
+
+  it('the kept marker alone protects a resign dir whose owner.pid could not be removed', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const w = await SHAPES['mixed mode (CA bundle, re-signing config)']!();
+    const resignDir = path.dirname(w.mixed!.resignConfigHostPath);
+    w.keepTempFiles!();
+    // A pid that existed and is now gone, as if the owner.pid removal had failed.
+    writeFileSync(path.join(resignDir, 'owner.pid'), String(spawnSync(process.execPath, ['-e', '0']).pid));
     sweepStaleResignDirs(Date.now() + STALE_RESIGN_DIR_AGE_MS * 10, tmp);
     expect(existsSync(w.mixed!.resignConfigHostPath)).toBe(true);
   });
