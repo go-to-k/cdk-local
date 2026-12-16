@@ -49,11 +49,13 @@ export interface LocalStateRecord {
    * Per-logical-id resource records. Covers `Ref: <logicalId>` lookups
    * via `physicalId`. The CFn provider leaves `attributes` empty —
    * `ListStackResources` does not return per-attribute values, so
-   * `Fn::GetAtt` does not resolve statically against this map. For a
-   * consumer Lambda's own env vars that gap is closed at runtime by
-   * {@link LocalStateProvider.resolveDeployedFunctionEnv} (reads the
-   * deployed function's already-resolved env); other `Fn::GetAtt` sites
-   * still warn-and-drop.
+   * `Fn::GetAtt` does not resolve statically against this map. A command
+   * closes that gap for the values it substitutes with
+   * `prefetchStateAttributes` (`state-attribute-readback.ts`), which reads
+   * each uncaptured attribute back through
+   * {@link LocalStateProvider.resolveAttribute} (go-to-k/cdk-local#1063);
+   * a consumer Lambda's own env vars then fall back to
+   * {@link LocalStateProvider.resolveDeployedFunctionEnv}.
    */
   resources: Record<string, ResourceState>;
   /**
@@ -87,6 +89,12 @@ export interface LocalStateRecord {
    */
   realSideLogicalIds?: readonly string[];
 }
+
+/**
+ * The outcome of {@link LocalStateProvider.resolveAttribute}: the attribute's
+ * value, or why it could not be read (one line, no value in it).
+ */
+export type AttributeReadback = { value: unknown } | { reason: string };
 
 /**
  * Source for substitution inputs. Implementations encapsulate both the
@@ -248,6 +256,31 @@ export interface LocalStateProvider {
    * substitution). Callers must never log the values.
    */
   resolveTemplateSsmParameters?(template: CloudFormationTemplate): Promise<ResolvedSsmParameters>;
+  /**
+   * Optional: read one `Fn::GetAtt` attribute of a deployed resource whose
+   * record (from {@link load}) did not capture it (go-to-k/cdk-local#1063).
+   * `physicalId` and `resourceType` are the record's; `attribute` is spelled
+   * as `Fn::GetAtt` spells it (`Arn`, `Endpoint.Address`).
+   *
+   * Returns `{ value }` (the attribute as the resource reports it: a string,
+   * or a number / boolean / list / object the substituter formats as it does
+   * a recorded one) or `{ reason }`, a single-line cause the caller appends
+   * to its warn-and-drop line. Never throws. A provider reads each resource
+   * at most once per run however many of its attributes are asked for.
+   *
+   * Implemented by the CFn provider (`--from-cfn-stack`) through Cloud
+   * Control `GetResource`; a provider whose state records attributes (a
+   * host's `--from-state`) has no need for it. Called only by
+   * `prefetchStateAttributes`, and only for an attribute the record lacks,
+   * so a run whose `Fn::GetAtt`s all resolve makes no call. The value lands
+   * in a container env; callers never log it.
+   */
+  resolveAttribute?(
+    logicalId: string,
+    resourceType: string,
+    physicalId: string,
+    attribute: string
+  ): Promise<AttributeReadback>;
   /**
    * Optional: return a single-line description of the most recent
    * `load()` failure (if any), suitable for embedding verbatim in a

@@ -197,6 +197,9 @@ importers:
       '@aws-sdk/client-bedrock-agentcore-control':
         specifier: ^3.1057.0
         version: 3.1167.0
+      '@aws-sdk/client-cloudcontrol':
+        specifier: ^3.1167.0
+        version: 3.1167.0
       '@aws-sdk/client-cloudformation':
         specifier: ^3.1017.0
         version: 3.1167.0

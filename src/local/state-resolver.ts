@@ -111,6 +111,7 @@ import { containsDynamicReference } from './dynamic-reference-resolver.js';
 import type { AwsEmulatorWorkload } from '../utils/aws-proxy.js';
 import { crossStackSecretCheckOf, watchResolved } from './cross-stack-secret-check.js';
 import { readsSecretCapableAttribute } from './secret-attributes.js';
+import { attributeReadbackFailure } from './state-attribute-readback.js';
 
 /**
  * Result of substituting a single env-var value against state.
@@ -534,9 +535,16 @@ function resolveGetAtt(arg: unknown, context: SubstitutionContext): StateSubstit
   }
   const cached = resource.attributes?.[attr];
   if (cached === undefined) {
+    // A read-back that was tried and failed (go-to-k/cdk-local#1063) names its
+    // cause, so the warn-and-drop line says why.
+    const readback = attributeReadbackFailure(resource, attr);
     return {
       kind: 'unresolved',
-      reason: `Fn::GetAtt ${displayIdent(`${logicalId}.${attr}`)}: attribute not captured in the state source at deploy time`,
+      reason:
+        `Fn::GetAtt ${displayIdent(`${logicalId}.${attr}`)}: attribute not captured in the state source at deploy time` +
+        (readback === undefined
+          ? ''
+          : `, and reading it from the deployed resource failed: ${readback}`),
     };
   }
   if (typeof cached === 'string' || typeof cached === 'number' || typeof cached === 'boolean') {

@@ -8,6 +8,7 @@ import { isSecretCapableGetAtt } from './secret-attributes.js';
 import type { ResolvedSsmParameters } from './ssm-parameter-resolver.js';
 import { substituteAgainstStateAsync, type SubstitutionContext } from './state-resolver.js';
 import { deployedFillMayBeSecret } from './dynamic-reference-resolver.js';
+import { prefetchStateAttributes } from './state-attribute-readback.js';
 
 /** How a state record spells a value it withheld (a NoEcho attribute). */
 const STATE_SECRET_MASK = '***';
@@ -93,7 +94,13 @@ export async function resolveNestedStackParameters(
   const loaded = await parentProvider.load(parent.stackName, parent.region);
   if (!loaded) return out;
   const context: SubstitutionContext = {
-    resources: loaded.resources,
+    // A parent `Fn::GetAtt` handed down (`queue.queueArn`) the parent's record
+    // did not capture, read back (go-to-k/cdk-local#1063).
+    resources: await prefetchStateAttributes(
+      parentProvider,
+      loaded.resources,
+      Object.values(origin.parameters)
+    ),
     consumerRegion: loaded.region,
   };
   let sensitiveParent = new Set<string>();

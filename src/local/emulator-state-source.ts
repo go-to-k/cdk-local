@@ -226,6 +226,13 @@ export function createEmulatorStateDetector(
     async resolveAgentCoreRuntimeRoleArn(id): Promise<string | undefined> {
       return (await active())?.resolveAgentCoreRuntimeRoleArn?.(id);
     },
+    async resolveAttribute(logicalId, resourceType, physicalId, attribute) {
+      const source = await active();
+      if (!source?.resolveAttribute) {
+        return { reason: 'the AWS Emulator state source cannot read attributes back' };
+      }
+      return source.resolveAttribute(logicalId, resourceType, physicalId, attribute);
+    },
     async resolveTemplateSsmParameters(template): Promise<ResolvedSsmParameters> {
       const own = await (await active())?.resolveTemplateSsmParameters?.(template);
       return own ?? { values: {}, secureStringLogicalIds: [] };

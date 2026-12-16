@@ -34,7 +34,14 @@ import {
   crossStackSecretValueFromReason,
   watchResolved,
 } from './cross-stack-secret-check.js';
-import { getAttReads, isSecretCapableGetAtt } from './secret-attributes.js';
+import {
+  getAttReads,
+  isSecretCapableGetAtt,
+  readsSecretCapableAttribute,
+} from './secret-attributes.js';
+import { prefetchStateAttributes } from './state-attribute-readback.js';
+import type { LocalStateProvider } from './local-state-provider.js';
+import type { ResourceState } from '../types/state.js';
 import {
   DynamicReferenceResolver,
   containsDynamicReference,
@@ -481,6 +488,53 @@ function containerArgvElements(c: Record<string, unknown>): unknown[] {
       : undefined,
   ];
   return lists.flatMap((l) => (Array.isArray(l) ? (l as unknown[]) : []));
+}
+
+/**
+ * `resources` with the `Fn::GetAtt` attributes `stack`'s ECS containers
+ * substitute read back through `provider` (go-to-k/cdk-local#1063): every
+ * `Environment[].Value`, `Secrets[].ValueFrom` and argv element
+ * (`Command` / `EntryPoint` / `HealthCheck.Command`) of every task
+ * definition, or of the containers `containerNames` names. An argv element
+ * that reads a secret-capable attribute is left out: it is refused before
+ * substitution (`secretAttributeRead`), so its value is never needed. The
+ * image, task role and volume paths are not read back: each resolves from
+ * the record's physical ID. Returns `resources` itself when nothing is read.
+ */
+export async function prefetchEcsStateAttributes(
+  provider: LocalStateProvider | undefined,
+  resources: Record<string, ResourceState>,
+  stack: StackInfo,
+  containerNames?: ReadonlySet<string>
+): Promise<Record<string, ResourceState>> {
+  if (!provider?.resolveAttribute) return resources;
+  const values: unknown[] = [];
+  for (const resource of Object.values(stack.template.Resources ?? {})) {
+    if (resource?.Type !== 'AWS::ECS::TaskDefinition') continue;
+    const defs = resource.Properties?.['ContainerDefinitions'];
+    if (!Array.isArray(defs)) continue;
+    for (const def of defs as unknown[]) {
+      if (!def || typeof def !== 'object') continue;
+      const c = def as Record<string, unknown>;
+      if (containerNames && !(typeof c['Name'] === 'string' && containerNames.has(c['Name']))) {
+        continue;
+      }
+      for (const key of ['Environment', 'Secrets'] as const) {
+        const entries = c[key];
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries as unknown[]) {
+          if (!entry || typeof entry !== 'object') continue;
+          values.push(
+            (entry as Record<string, unknown>)[key === 'Environment' ? 'Value' : 'ValueFrom']
+          );
+        }
+      }
+      for (const element of containerArgvElements(c)) {
+        if (!readsSecretCapableAttribute(element, resources)) values.push(element);
+      }
+    }
+  }
+  return prefetchStateAttributes(provider, resources, values);
 }
 
 /**

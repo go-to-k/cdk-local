@@ -197,4 +197,57 @@ describe('loadStateForRoutedStacks deployed-env fetch (site binding)', () => {
     expect(result.get('MyStack')?.deployedEnvByLambda).toBeUndefined();
     expect(provider.dispose).toHaveBeenCalledTimes(1);
   });
+
+  it('reads an uncaptured Fn::GetAtt of a reachable function env back into the bundle, before dispose() (#1063)', async () => {
+    const provider = {
+      label: '--from-cfn-stack',
+      load: vi.fn().mockResolvedValue({
+        resources: {
+          EchoFn: {
+            physicalId: 'echo-physical-name',
+            resourceType: 'AWS::Lambda::Function',
+            properties: {},
+            attributes: {},
+            dependencies: [],
+          },
+          SiblingFn: {
+            physicalId: 'sib-physical-name',
+            resourceType: 'AWS::Lambda::Function',
+            properties: {},
+            attributes: {},
+            dependencies: [],
+          },
+        },
+        outputs: {},
+        region: 'us-east-1',
+      }),
+      buildCrossStackResolver: vi.fn().mockResolvedValue(undefined),
+      resolveAttribute: vi
+        .fn()
+        .mockResolvedValue({ value: 'arn:aws:lambda:us-east-1:111111111111:function:Sib' }),
+      dispose: vi.fn(),
+    };
+    createProviderMock.mockReturnValue(provider);
+
+    const result = await loadStateForRoutedStacks(
+      [lambdaStack()],
+      [routeTo('EchoFn')],
+      [],
+      {} as never,
+      undefined
+    );
+
+    expect(provider.resolveAttribute).toHaveBeenCalledExactlyOnceWith(
+      'SiblingFn',
+      'AWS::Lambda::Function',
+      'sib-physical-name',
+      'Arn'
+    );
+    expect(provider.resolveAttribute.mock.invocationCallOrder[0]).toBeLessThan(
+      provider.dispose.mock.invocationCallOrder[0]!
+    );
+    expect(result.get('MyStack')?.state.resources['SiblingFn']?.attributes).toEqual({
+      Arn: 'arn:aws:lambda:us-east-1:111111111111:function:Sib',
+    });
+  });
 });

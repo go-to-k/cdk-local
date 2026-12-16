@@ -78,6 +78,7 @@ import {
   resolveEnvVars,
   type EnvOverrideFile,
 } from '../../local/env-resolver.js';
+import { prefetchStateAttributes } from '../../local/state-attribute-readback.js';
 import {
   applyDeployedEnvFallback,
   containsCrossStackIntrinsic,
@@ -1251,6 +1252,16 @@ async function resolveLambdaContainerEnvWith(
           const resolver = await stateProvider.buildCrossStackResolver(loaded.region);
           if (resolver) subContext.crossStackResolver = resolver;
         }
+        // `Fn::GetAtt`s the record did not capture, read back from the
+        // deployed resources (go-to-k/cdk-local#1063) before the deployed-env
+        // fallback below: the template's expression, not the deployed copy.
+        if (templateEnv) {
+          subContext.resources = await prefetchStateAttributes(
+            stateProvider,
+            loaded.resources,
+            Object.values(templateEnv)
+          );
+        }
         const { env, audit } = await substituteEnvVarsFromStateAsync(templateEnv, subContext);
         templateEnv = env;
         const label = stateProvider.label;
@@ -1861,7 +1872,9 @@ export function addInvokeSpecificOptions(cmd: Command): Command {
         'Read a deployed CloudFormation stack via ListStackResources and substitute Ref / Fn::ImportValue ' +
           'in env vars with the deployed physical IDs / exports. Use for CDK apps deployed via the upstream ' +
           'CDK CLI (`cdk deploy`). Bare form uses the resolved stack name; pass an explicit value when CFn stack name differs. ' +
-          'Fn::GetAtt is warn-and-dropped in v1 (CFn ListStackResources does not return per-attribute values).'
+          'Fn::GetAtt is read from the deployed resource through Cloud Control (cloudformation:GetResource + DescribeType, ' +
+          'plus the service read permission), else from the deployed function env (lambda:GetFunctionConfiguration); ' +
+          'one neither answers is warn-and-dropped with the cause.'
       )
     )
     .addOption(

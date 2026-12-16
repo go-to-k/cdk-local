@@ -52,6 +52,7 @@ import {
   resolveEcsTaskTarget,
   type EcsImageResolutionContext,
   type ResolvedEcsTask,
+  prefetchEcsStateAttributes,
 } from '../../local/ecs-task-resolver.js';
 import type { StackInfo } from '../../synthesis/assembly-reader.js';
 import {
@@ -821,7 +822,11 @@ export async function buildEcsImageResolutionContext(
   if (stateProvider && wantsState) {
     const loaded = await stateProvider.load(candidate.stackName, candidate.region);
     if (loaded) {
-      ctx.stateResources = loaded.resources;
+      // `Fn::GetAtt`s the record did not capture, read back for the values the
+      // containers substitute (go-to-k/cdk-local#1063).
+      ctx.stateResources = needs.needsEnvOrSecretSubstitution
+        ? await prefetchEcsStateAttributes(stateProvider, loaded.resources, candidate)
+        : loaded.resources;
       ctx.stateRegion = loaded.region;
       if (loaded.realSideLogicalIds !== undefined) {
         ctx.stateRealSideLogicalIds = loaded.realSideLogicalIds;
@@ -1293,9 +1298,8 @@ export function addRunTaskSpecificOptions(cmd: Command): Command {
           'in container env vars / secrets / image URIs with the deployed physical IDs / exports. ' +
           'Use for CDK apps deployed via the upstream CDK CLI (`cdk deploy`). ' +
           `Bare form uses the ${getEmbedConfig().binaryName} stack name; pass an explicit value when the CFn stack name differs. ` +
-          'Fn::GetAtt in container Environment[].Value is warn-and-dropped: CFn ListStackResources does not return per-attribute values, ' +
-          'and unlike Lambda (where `cdkl invoke --from-cfn-stack` recovers Fn::GetAtt from the deployed function via lambda:GetFunctionConfiguration), ' +
-          'no ECS-side equivalent resolves attributes off a deployed task / service.'
+          'Fn::GetAtt in container env vars / secrets / Command elements is read from the deployed resource through Cloud Control ' +
+          '(cloudformation:GetResource + DescribeType, plus the service read permission); one that cannot be read is warn-and-dropped with the cause.'
       )
     )
     .addOption(

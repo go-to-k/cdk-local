@@ -114,6 +114,7 @@ import {
   resolveEnvVars,
   type EnvOverrideFile,
 } from '../../local/env-resolver.js';
+import { prefetchStateAttributes } from '../../local/state-attribute-readback.js';
 import {
   substituteAgainstStateAsync,
   substituteEnvVarsFromStateAsync,
@@ -1450,7 +1451,13 @@ async function buildContainerEnvWith(
 
   if (stateProvider && loaded) {
     const subContext: SubstitutionContext = {
-      resources: imageContext?.stateResources ?? loaded.resources,
+      // `Fn::GetAtt`s the record did not capture, read back
+      // (go-to-k/cdk-local#1063).
+      resources: await prefetchStateAttributes(
+        stateProvider,
+        imageContext?.stateResources ?? loaded.resources,
+        Object.values(templateEnv)
+      ),
       consumerRegion: loaded.region,
       resolveDynamicReferences: (value, producerRegion) =>
         dynamicRefs.resolveString(value, {

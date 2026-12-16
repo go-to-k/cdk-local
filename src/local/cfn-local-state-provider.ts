@@ -18,18 +18,15 @@
  *     map built from `ListStackResources.StackResourceSummaries[]` (one
  *     entry per `(LogicalResourceId, PhysicalResourceId, ResourceType)`
  *     tuple).
- *   - `Fn::GetAtt: [<LogicalId>, <Attr>]` → not resolvable from
- *     `ListStackResources` (which returns physical IDs only, no
- *     per-attribute values). For a Lambda function's OWN env vars this
- *     gap is closed by {@link CfnLocalStateProvider.resolveDeployedFunctionEnv}:
- *     because `--from-cfn-stack` means the consumer function is itself
- *     deployed, CloudFormation already resolved every intrinsic (incl.
- *     `Fn::GetAtt <Sibling>.Arn`) into the function's
- *     `Environment.Variables` at deploy time, so the env-substitution
- *     layer reads the concrete value back via
- *     `lambda:GetFunctionConfiguration`. Intrinsic values that are NOT a
- *     consumer-Lambda env var (e.g. an ECS container env entry) still
- *     warn-and-drop and can be overridden via `--env-vars`.
+ *   - `Fn::GetAtt: [<LogicalId>, <Attr>]` → not in `ListStackResources`
+ *     (physical IDs only). A command reads each uncaptured attribute it
+ *     substitutes back through {@link CfnLocalStateProvider.resolveAttribute}
+ *     (Cloud Control `GetResource`, go-to-k/cdk-local#1063). A Lambda's own
+ *     env var the read-back cannot answer falls back to
+ *     {@link CfnLocalStateProvider.resolveDeployedFunctionEnv}
+ *     (`lambda:GetFunctionConfiguration`): CloudFormation resolved every
+ *     intrinsic into the deployed function's `Environment.Variables`. What
+ *     neither answers warns and drops, overridable via `--env-vars`.
  *   - `Fn::ImportValue: <exportName>` → resolved via `ListExports`
  *     (paginated). Same-region only — CFn exports are region-scoped.
  *   - `Fn::GetStackOutput` → rejected with a clear pointer that the
@@ -66,9 +63,11 @@ import {
   CloudFormationClient,
   DescribeStackResourceCommand,
   DescribeStacksCommand,
+  DescribeTypeCommand,
   ListExportsCommand,
   ListStackResourcesCommand,
 } from '@aws-sdk/client-cloudformation';
+import { CloudControlClient, GetResourceCommand } from '@aws-sdk/client-cloudcontrol';
 import { LambdaClient, GetFunctionConfigurationCommand } from '@aws-sdk/client-lambda';
 import {
   BedrockAgentCoreControlClient,
@@ -88,7 +87,13 @@ import type { ResolvedSsmParameters } from './ssm-parameter-resolver.js';
 import type { CloudFormationTemplate } from '../types/resource.js';
 import type { ResourceState } from '../types/state.js';
 import type { CrossStackResolver, JudgedCrossStackValue } from './state-resolver.js';
-import type { LocalStateProvider, LocalStateRecord } from './local-state-provider.js';
+import type {
+  AttributeReadback,
+  LocalStateProvider,
+  LocalStateRecord,
+} from './local-state-provider.js';
+import { isCustomResourceType } from './secret-attributes.js';
+import { attributeFromModel, cloudControlIdentifierFor } from './state-attribute-readback.js';
 import { CfnProducerSecretJudge, type CfnExportEntry } from './cfn-producer-secrets.js';
 
 export interface CfnLocalStateProviderOptions {
@@ -186,6 +191,20 @@ export class CfnLocalStateProvider implements LocalStateProvider {
   // never need the deployed-role fallback for an AgentCore Runtime
   // don't open a needless client.
   private agentCoreControlClient: BedrockAgentCoreControlClient | undefined;
+  // The Cloud Control client is constructed lazily on the first
+  // `resolveAttribute` call that reaches `GetResource`, so a run whose
+  // `Fn::GetAtt`s all resolve (or that has none) opens no client.
+  private cloudControlClient: CloudControlClient | undefined;
+  // `resolveAttribute` caches (go-to-k/cdk-local#1063), single-flight: one
+  // `DescribeType` per type, one `GetResource` per resource, one
+  // `DescribeStacks` per nested stack, for the run. Keyed with the physical
+  // ID, so a resource a reload finds replaced is read again.
+  private readonly typeIdentities = new Map<string, Promise<TypeIdentity | { reason: string }>>();
+  private readonly resourceModels = new Map<string, Promise<ResourceModel | { reason: string }>>();
+  private readonly nestedStackOutputs = new Map<
+    string,
+    Promise<{ outputs: Record<string, string> } | { reason: string }>
+  >();
   private readonly clientOptions: { region: string; profile?: string };
   private readonly endpointOverride: AwsEndpointOverride | undefined;
   private readonly workload: AwsEmulatorWorkload | undefined;
@@ -306,6 +325,161 @@ export class CfnLocalStateProvider implements LocalStateProvider {
       });
     }
     return this.ssmClient;
+  }
+
+  private getCloudControlClient(): CloudControlClient {
+    if (this.disposed) {
+      throw new Error('CfnLocalStateProvider used after dispose()');
+    }
+    if (!this.cloudControlClient) {
+      // Same side, region and profile as the CloudFormation client: the
+      // resource is read where the stack was (the emulator side of mixed mode
+      // passes its endpoint override, the real side none).
+      this.cloudControlClient = new CloudControlClient({
+        ...workloadClientConfig({ profile: this.clientOptions.profile }),
+        ...this.overrideClientConfig(),
+        region: this.region,
+        ...(this.clientOptions.profile !== undefined && { profile: this.clientOptions.profile }),
+      });
+    }
+    return this.cloudControlClient;
+  }
+
+  /**
+   * Read one `Fn::GetAtt` attribute of a deployed resource the
+   * `ListStackResources` record does not carry (go-to-k/cdk-local#1063). See
+   * {@link LocalStateProvider.resolveAttribute}.
+   *
+   * - A nested stack's `Outputs.<Name>`: `DescribeStacks` on the nested stack.
+   * - A custom resource: not readable (its handler returned the attributes).
+   * - Anything else: Cloud Control `GetResource`, the identifier picked by
+   *   {@link cloudControlIdentifierFor} from the type's schema
+   *   (`DescribeType`), the attribute read from the returned model.
+   *
+   * Every failure is a `{ reason }`; never throws (but after `dispose()`).
+   */
+  public async resolveAttribute(
+    logicalId: string,
+    resourceType: string,
+    physicalId: string,
+    attribute: string
+  ): Promise<AttributeReadback> {
+    if (this.disposed) {
+      throw new Error('CfnLocalStateProvider used after dispose()');
+    }
+    if (isCustomResourceType(resourceType)) {
+      return {
+        reason: "a custom resource's attributes come from its handler and cannot be read back",
+      };
+    }
+    if (resourceType === 'AWS::CloudFormation::Stack' && attribute.startsWith('Outputs.')) {
+      return this.nestedStackOutput(physicalId, attribute.slice('Outputs.'.length));
+    }
+    const key = `${logicalId}\0${resourceType}\0${physicalId}`;
+    let pending = this.resourceModels.get(key);
+    if (!pending) {
+      pending = this.readResourceModel(resourceType, physicalId);
+      this.resourceModels.set(key, pending);
+    }
+    const read = await pending;
+    if ('reason' in read) return read;
+    const value = attributeFromModel(read.model, attribute);
+    if (value === undefined) {
+      return {
+        reason: `the Cloud Control model of ${displayIdent(resourceType)} has no ${displayIdent(attribute)}`,
+      };
+    }
+    return { value };
+  }
+
+  private async readResourceModel(
+    resourceType: string,
+    physicalId: string
+  ): Promise<ResourceModel | { reason: string }> {
+    const identity = await this.typeIdentity(resourceType);
+    if ('reason' in identity) return identity;
+    const decided = cloudControlIdentifierFor(resourceType, physicalId, identity);
+    if ('reason' in decided) return decided;
+    try {
+      const resp = await this.getCloudControlClient().send(
+        new GetResourceCommand({ TypeName: resourceType, Identifier: decided.identifier })
+      );
+      const raw = resp.ResourceDescription?.Properties;
+      const model: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
+      if (model === null || typeof model !== 'object' || Array.isArray(model)) {
+        return { reason: 'Cloud Control GetResource returned no resource model' };
+      }
+      getLogger().debug(
+        `${this.label}: read ${displayIdent(resourceType)} ${flattenToOneLine(physicalId)} through Cloud Control`
+      );
+      return { model: model as Record<string, unknown> };
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        return { reason: 'Cloud Control GetResource returned a model that is not JSON' };
+      }
+      return {
+        reason: `Cloud Control GetResource failed: ${formatAwsErrorForWarn(err, 'Cloud Control GetResource')}`,
+      };
+    }
+  }
+
+  /** The type's provisioning type and schema `primaryIdentifier`, once per type. */
+  private typeIdentity(resourceType: string): Promise<TypeIdentity | { reason: string }> {
+    let pending = this.typeIdentities.get(resourceType);
+    if (!pending) {
+      pending = (async (): Promise<TypeIdentity | { reason: string }> => {
+        try {
+          const resp = await this.getClient().send(
+            new DescribeTypeCommand({ Type: 'RESOURCE', TypeName: resourceType })
+          );
+          let primaryIdentifier: string[] = [];
+          if (typeof resp.Schema === 'string') {
+            const schema = JSON.parse(resp.Schema) as { primaryIdentifier?: unknown };
+            if (Array.isArray(schema.primaryIdentifier)) {
+              primaryIdentifier = schema.primaryIdentifier.filter(
+                (p): p is string => typeof p === 'string'
+              );
+            }
+          }
+          return { provisioningType: resp.ProvisioningType, primaryIdentifier };
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            return { reason: `the ${displayIdent(resourceType)} schema is not JSON` };
+          }
+          return {
+            reason: `CloudFormation DescribeType failed: ${formatAwsErrorForWarn(err, 'CloudFormation DescribeType')}`,
+          };
+        }
+      })();
+      this.typeIdentities.set(resourceType, pending);
+    }
+    return pending;
+  }
+
+  /** `Outputs.<name>` of a nested stack, from `DescribeStacks` on its ARN. */
+  private async nestedStackOutput(stackArn: string, name: string): Promise<AttributeReadback> {
+    let pending = this.nestedStackOutputs.get(stackArn);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const resp = await this.getClient().send(
+            new DescribeStacksCommand({ StackName: stackArn })
+          );
+          return { outputs: buildOutputsMap(resp.Stacks?.[0]?.Outputs ?? []) };
+        } catch (err) {
+          return {
+            reason: `CloudFormation DescribeStacks failed: ${formatAwsErrorForWarn(err, 'CloudFormation DescribeStacks (nested stack outputs)')}`,
+          };
+        }
+      })();
+      this.nestedStackOutputs.set(stackArn, pending);
+    }
+    const read = await pending;
+    if ('reason' in read) return read;
+    if (!Object.hasOwn(read.outputs, name)) {
+      return { reason: `the nested stack has no output ${displayIdent(name)}` };
+    }
+    return { value: read.outputs[name] };
   }
 
   /**
@@ -716,15 +890,31 @@ export class CfnLocalStateProvider implements LocalStateProvider {
       this.agentCoreControlClient.destroy();
       this.agentCoreControlClient = undefined;
     }
+    if (this.cloudControlClient) {
+      this.cloudControlClient.destroy();
+      this.cloudControlClient = undefined;
+    }
   }
+}
+
+/** What `DescribeType` says about a type's Cloud Control identifier. */
+interface TypeIdentity {
+  provisioningType?: string | undefined;
+  primaryIdentifier: string[];
+}
+
+/** A Cloud Control resource model (`GetResource`'s `Properties`, parsed). */
+interface ResourceModel {
+  model: Record<string, unknown>;
 }
 
 /**
  * Build the synthetic per-logical-id resource map from
  * `ListStackResources` output. Each `ResourceState` carries the
  * physical id (covers `Ref`) and the resource type; `attributes` is
- * left empty per issue #606's (a) recommendation — the warn-and-drop
- * policy on unresolvable `Fn::GetAtt` is the v1 contract. The other
+ * left empty: `ListStackResources` returns none, and the attributes a
+ * command substitutes are read back on demand
+ * ({@link CfnLocalStateProvider.resolveAttribute}). The other
  * `ResourceState` fields (`properties`, `dependencies`, etc.) are
  * also left empty since the substituter doesn't read them.
  *

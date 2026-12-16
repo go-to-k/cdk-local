@@ -111,7 +111,11 @@ export type { CdkLocalEmbedConfig, EmbedHostLogger } from './local/embed-config.
  */
 export { getEmbedConfig, resetEmbedConfig, setEmbedConfig } from './local/embed-config.js';
 
-export type { LocalStateProvider, LocalStateRecord } from './local/local-state-provider.js';
+export type {
+  AttributeReadback,
+  LocalStateProvider,
+  LocalStateRecord,
+} from './local/local-state-provider.js';
 export {
   substituteAgainstState,
   substituteAgainstStateAsync,

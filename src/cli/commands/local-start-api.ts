@@ -81,6 +81,7 @@ import {
 import type { StackInfo } from '../../synthesis/assembly-reader.js';
 import type { TemplateResource } from '../../types/resource.js';
 import type { StackState } from '../../types/state.js';
+import { prefetchStateAttributes } from '../../local/state-attribute-readback.js';
 import {
   applyDeployedEnvFallback,
   substituteEnvVarsFromState,
@@ -4212,6 +4213,16 @@ async function loadStackStateBundle(
     const loaded = await provider.load(stack.stackName, stack.region);
     if (!loaded) return undefined;
 
+    // `Fn::GetAtt`s the record did not capture, read back for the reachable
+    // functions' env (go-to-k/cdk-local#1063). Authorizer settings are not
+    // read back: a value resolved there can be printed.
+    const readValues: unknown[] = [];
+    for (const logicalId of args.lambdaIds) {
+      const env = getTemplateEnv(stack.template.Resources?.[logicalId] ?? {});
+      if (env) readValues.push(...Object.values(env));
+    }
+    const resources = await prefetchStateAttributes(provider, loaded.resources, readValues);
+
     // Synthesize a `StackState` shape from the provider's
     // `LocalStateRecord` so the downstream `buildContainerSpec` path
     // (which reads `stateBundle.state.resources`) keeps working
@@ -4223,7 +4234,7 @@ async function loadStackStateBundle(
     const syntheticState: StackState = {
       version: 1,
       stackName: stack.stackName,
-      resources: loaded.resources,
+      resources,
       outputs: loaded.outputs,
       lastModified: 0,
     };
@@ -4586,7 +4597,9 @@ export function addStartApiSpecificOptions(cmd: Command): Command {
             'in Lambda env vars with the deployed physical IDs / exports. ' +
             'Use for CDK apps deployed via the upstream CDK CLI (`cdk deploy`). ' +
             'Bare form uses the resolved stack name per routed stack; pass an explicit value when a single CFn stack should serve every routed stack. ' +
-            'Fn::GetAtt is warn-and-dropped in v1 (CFn ListStackResources does not return per-attribute values).'
+            'Fn::GetAtt is read from the deployed resource through Cloud Control (cloudformation:GetResource + DescribeType, ' +
+            'plus the service read permission), else from the deployed function env (lambda:GetFunctionConfiguration); ' +
+            'one neither answers is warn-and-dropped with the cause.'
         )
       )
       .addOption(

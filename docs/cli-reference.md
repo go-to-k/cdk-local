@@ -546,7 +546,7 @@ valid one.
 | `--assume-role [arn]` | off | STS-assume the deployed function's execution role and forward the resulting temp credentials to the container, so the handler runs under the deployed role's narrow permissions instead of the developer's typically-admin shell credentials. Three forms: (1) `--assume-role <arn>` assumes the explicit ARN (precedence wins); (2) `--assume-role` (bare) auto-resolves the function's `Properties.Role` from the active state source (requires `--from-cfn-stack` or a host-provided extension); (3) `--no-assume-role` explicitly opts out. Off by default — when omitted, `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` are passed through unchanged (SAM-compatible default; the region follows the container `AWS_REGION` order below), and with none in the environment the host's default credential chain fills them. STS failures degrade to a warn + dev-creds fallback. |
 | `--emulate-role-via <arn>` | — | When the `--assume-role` AssumeRole is refused with `AccessDenied`, emulate the role's permissions through this role (see [role permission emulation](#a-refused---assume-role-role-permission-emulation)). Not needed for IAM user credentials. |
 | `--layer-role-arn <arn>` | — | Role to `sts:AssumeRole` before calling `lambda:GetLayerVersion` on every literal-ARN entry in `Properties.Layers`. Use only when the dev credentials cannot read the layer — typically cross-account layers. AWS-published public layers (e.g. Lambda Powertools) are readable from every account and need no role. |
-| `--from-cfn-stack [cfn-stack-name]` | off | Read a deployed CloudFormation stack via `ListStackResources` and substitute `Ref` / `Fn::ImportValue` placeholders in env vars with the deployed physical IDs / exports. Use for CDK apps deployed via the upstream CDK CLI (`cdk deploy`). Bare form uses the resolved stack name; pass an explicit value when the CFn stack name differs. `Fn::GetAtt` (and other intrinsics `ListStackResources` can't resolve) in the Lambda's OWN env is recovered from the deployed function's resolved `Environment.Variables` via `lambda:GetFunctionConfiguration`. See [CloudFormation-driven env recovery](#cloudformation-driven-env-recovery---from-cfn-stack) below. |
+| `--from-cfn-stack [cfn-stack-name]` | off | Read a deployed CloudFormation stack via `ListStackResources` and substitute `Ref` / `Fn::ImportValue` placeholders in env vars with the deployed physical IDs / exports. Use for CDK apps deployed via the upstream CDK CLI (`cdk deploy`). Bare form uses the resolved stack name; pass an explicit value when the CFn stack name differs. `Fn::GetAtt` is read from the deployed resource through Cloud Control; what that cannot answer in the Lambda's OWN env is recovered from the deployed function's resolved `Environment.Variables` via `lambda:GetFunctionConfiguration`. See [CloudFormation-driven env recovery](#cloudformation-driven-env-recovery---from-cfn-stack) below. |
 | `--stack-region <region>` | — | Region of the state record to read. Drives the CFn client region when `--from-cfn-stack` is set. |
 
 Plus the [common flags](#common-flags): `-a/--app`, `--output`,
@@ -691,18 +691,31 @@ exporting stack (see
 **`Fn::GetAtt` recovery**: CFn's `ListStackResources` does NOT return
 per-attribute values — it only exposes `(LogicalResourceId,
 PhysicalResourceId, ResourceType)` triplets — so `Fn::GetAtt` does not
-resolve against the resource map. cdk-local closes this for a Lambda's
-OWN env vars by reading the deployed function's already-resolved
-`Environment.Variables` via `lambda:GetFunctionConfiguration`
-(CloudFormation resolved every intrinsic at deploy time), so e.g.
-`SIBLING_ARN: Fn::GetAtt <OtherFunction>.Arn` is recovered without a
-manual override. The same fallback also covers `Fn::Sub` /
-`Fn::ImportValue` / cross-stack `Ref` in the env block. Keys not present
-in the deployed function's env (e.g. a var you added locally since the
-last deploy) still warn-and-drop — override via `--env-vars`. Recovered
-values enter the local container env in plaintext; Lambda env vars are a
-non-secret property, so this exposes nothing the deployed function
-doesn't already surface to a caller with `lambda:GetFunctionConfiguration`.
+resolve against the resource map. cdk-local reads each attribute a
+substituted value needs back from the deployed resource through Cloud
+Control `GetResource` (one read per resource, concurrent across
+resources, none when no `Fn::GetAtt` is left unresolved), so e.g.
+`QUEUE_ARN: Fn::GetAtt <Queue>.Arn` resolves without a manual override.
+The resource is addressed by its physical ID only when that is the type's
+Cloud Control identifier (from `cloudformation:DescribeType`): a type with
+a composite identifier, or one identified by an ARN whose physical ID is
+a name, is not read. A nested stack's `Outputs.<Name>` is read with
+`DescribeStacks`; a custom resource's attributes are not readable. An
+attribute the read-back cannot answer falls back to the deployed
+function's already-resolved `Environment.Variables` via
+`lambda:GetFunctionConfiguration` (CloudFormation resolved every intrinsic
+at deploy time), which also covers `Fn::Sub` / `Fn::ImportValue` /
+cross-stack `Ref` in the env block. A key neither answers (e.g. a var you
+added locally since the last deploy reading a resource Cloud Control
+cannot read) still warns and drops, naming the cause — override via
+`--env-vars`. A credential attribute (`SecretAccessKey`, a nested stack
+output, ...) is kept off the `docker run` argv, as a decrypted
+`SecureString` is.
+
+IAM permissions for the read-back: `cloudformation:DescribeType`,
+`cloudformation:GetResource`, plus the read permission Cloud Control needs
+for the resource type (its schema's `read` handler, e.g.
+`sqs:GetQueueAttributes` for an SQS queue).
 
 **Region handling**: the CFn client is region-bound at construction
 time using the precedence `--stack-region` > `--region` > `AWS_REGION` >
@@ -1446,7 +1459,7 @@ produces an error — they're mutually exclusive.
 | `--stage <name>` | first attached | Select an API Gateway Stage by `StageName`. Drives `event.stageVariables` (REST v1 + HTTP API v2). For HTTP API v2 routes, `requestContext.stage` is always `$default` regardless of this flag (AWS-side limitation); only `event.stageVariables` is affected. For REST v1 the selected StageName is also threaded into `requestContext.stage`. |
 | `--api <id>` | unset | **Deprecated** — use the positional `<targets...>` argument instead. Accepts a SINGLE identifier; for a subset pass multiple positional targets. Same accepted forms. Emits a deprecation warn on use. |
 | `--layer-role-arn <arn>` | — | Role to `sts:AssumeRole` before calling `lambda:GetLayerVersion` on every literal-ARN entry in `Properties.Layers`. Same semantics as `cdkl invoke --layer-role-arn`. |
-| `--from-cfn-stack [cfn-stack-name]` | off | Read a deployed CloudFormation stack via `ListStackResources` and substitute `Ref` / `Fn::ImportValue` in Lambda env vars with the deployed physical IDs / exports. Use for CDK apps deployed via the upstream CDK CLI. **The bare form is the typical shape** — `cdkl start-api MyStack/MyApi --from-cfn-stack` resolves to the routed stack's CDK name (`MyStack` here) per routed stack. Pass an explicit value (`--from-cfn-stack <name>`) only when the deployed CFn stack name differs from the CDK stack name (e.g. CDK's `stackName` prop was overridden). `Fn::GetAtt` (and other intrinsics `ListStackResources` can't resolve) in a routed Lambda's OWN env is recovered from the deployed function's resolved `Environment.Variables` via `lambda:GetFunctionConfiguration`. Same semantics as `cdkl invoke --from-cfn-stack`. |
+| `--from-cfn-stack [cfn-stack-name]` | off | Read a deployed CloudFormation stack via `ListStackResources` and substitute `Ref` / `Fn::ImportValue` in Lambda env vars with the deployed physical IDs / exports. Use for CDK apps deployed via the upstream CDK CLI. **The bare form is the typical shape** — `cdkl start-api MyStack/MyApi --from-cfn-stack` resolves to the routed stack's CDK name (`MyStack` here) per routed stack. Pass an explicit value (`--from-cfn-stack <name>`) only when the deployed CFn stack name differs from the CDK stack name (e.g. CDK's `stackName` prop was overridden). `Fn::GetAtt` is read from the deployed resource through Cloud Control; what that cannot answer in a routed Lambda's OWN env is recovered from the deployed function's resolved `Environment.Variables` via `lambda:GetFunctionConfiguration`. Same semantics as `cdkl invoke --from-cfn-stack`. |
 | `--stack-region <region>` | — | Region of the state record to read. Drives the CFn client region for `--from-cfn-stack`. |
 | `--mtls-truststore <path>` | unset | PEM-encoded CA bundle for client-certificate verification. When set, the server switches from HTTP to HTTPS and the TLS handshake rejects clients whose certificate doesn't chain to one of these CAs. Must be set together with `--mtls-cert` + `--mtls-key`; partial flag sets are rejected. See [local-emulation.md](./local-emulation.md) for the openssl recipe + event-shape details. |
 | `--mtls-cert <path>` | unset | PEM-encoded server certificate for mutual TLS. Self-signed is fine for local dev. Must be set together with `--mtls-truststore` + `--mtls-key`. |
@@ -1521,7 +1534,7 @@ Path matching is prefix-based: an L2 path like
 | `--assume-task-role [<arn>]` | unset | **Deprecated alias of `--assume-role`** (both forms accepted; `--assume-role` wins when both are passed and emits a one-time deprecation warn when only the legacy form is set). Bare flag uses the task definition's `TaskRoleArn`. Resolves a flat-string ARN directly; for `{Ref: <Role>}` / `{Fn::GetAtt: [<Role>, 'Arn']}` against a same-stack `AWS::IAM::Role`, the deployed role read from the state source (`--from-cfn-stack` or a host-provided extension: the role's recorded ARN, or its name plus the template's literal `Path`); without a state source, cdk-local substitutes the partition and account of the identity the CLI resolved (via STS `GetCallerIdentity`: the `--profile` account when one is selected, otherwise the `--role-arn` role's account when one is given) into `arn:<partition>:iam::<account>:role/<RoleLogicalId>` and warns, since a role CDK names for you is deployed as `<Stack>-<LogicalId>-<suffix>`. Pass an explicit ARN to override. Either way, `sts:AssumeRole` runs once at startup; the resulting creds (valid for one hour) are served by the local metadata sidecar at `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/creds`. |
 | `--assume-role [<arn>]` | unset | Cross-command alias for `--assume-task-role` matching the same flag on `invoke` / `invoke-agentcore` / `start-api`. Same three-form grammar and the same `sts:AssumeRole`-via-metadata-sidecar semantic. Issue #249 / C6 — non-breaking superset of the legacy name. |
 | `--emulate-role-via <arn>` | — | When the `--assume-role` / `--assume-task-role` AssumeRole is refused with `AccessDenied`, emulate the role's permissions through this role (see [role permission emulation](#a-refused---assume-role-role-permission-emulation)). Not needed for IAM user credentials. |
-| `--from-cfn-stack [cfn-stack-name]` | off | Read a deployed CloudFormation stack via `ListStackResources` and substitute `Ref` / `Fn::ImportValue` in container env vars / secrets / image URIs / `Command` / `EntryPoint` / `HealthCheck.Command` elements with the deployed physical IDs / exports. Use for CDK apps deployed via the upstream CDK CLI. Bare form uses the CDK stack name; pass an explicit value when the CFn stack name differs. `Fn::GetAtt` is warn-and-dropped in v1. See [Env / Secrets substitution](#env--secrets-substitution---from-cfn-stack) below. |
+| `--from-cfn-stack [cfn-stack-name]` | off | Read a deployed CloudFormation stack via `ListStackResources` and substitute `Ref` / `Fn::ImportValue` in container env vars / secrets / image URIs / `Command` / `EntryPoint` / `HealthCheck.Command` elements with the deployed physical IDs / exports. Use for CDK apps deployed via the upstream CDK CLI. Bare form uses the CDK stack name; pass an explicit value when the CFn stack name differs. `Fn::GetAtt` is read from the deployed resource through Cloud Control (a resource it cannot read is warn-and-dropped with the cause). See [Env / Secrets substitution](#env--secrets-substitution---from-cfn-stack) below. |
 | `--stack-region <region>` | — | Region of the state record to read. Drives the CFn client region for `--from-cfn-stack`. |
 | `--no-pull` | off | Skip `docker pull` for every container image and the metadata sidecar. |
 | `--no-build` | off | Skip `docker build` on every CDK-asset container (use the previously-built deterministic tag). Requires the tag to already be in the local registry; errors with an actionable message when missing. No-op for ECR-pull / public-registry containers. Same semantics as `cdkl invoke --no-build`. Compatible with `--no-pull`. |
@@ -1649,7 +1662,7 @@ entry against the deployed CFn stack plus AWS pseudo parameters:
 | `Fn::Join: [<delim>, [<elements>]]` | recursive substitution of every element, then `Array.join` |
 | `Ref: AWS::AccountId` / `AWS::Region` / `AWS::Partition` / `AWS::URLSuffix` | STS `GetCallerIdentity` (lazy, cached) + the resolved region + region-derived partition / URL suffix |
 | `Ref: AWS::StackName` | the deployed stack name: the explicit `--from-cfn-stack <name>`, else the stack's synthesized name. `AWS::StackId` is not resolved (dropped with a warning) |
-| `Fn::GetAtt: [<LogicalId>, <Attr>]` | **warn-and-dropped** in v1 (CFn `ListStackResources` does not return per-attribute values) |
+| `Fn::GetAtt: [<LogicalId>, <Attr>]` | read from the deployed resource through Cloud Control `GetResource` (see [`Fn::GetAtt` recovery](#cloudformation-driven-env-recovery---from-cfn-stack)); a resource it cannot read is warn-and-dropped with the cause. A credential attribute reaches the container off the `docker run` argv, and is refused in `Command` / `EntryPoint` / `HealthCheck.Command` |
 
 Per-key best-effort: when a substitution can't be produced (state
 missing for a referenced logical ID, attribute not captured, unsupported
@@ -1870,7 +1883,7 @@ error.
 | `--platform <platform>` | inferred | Force `--platform linux/amd64` or `linux/arm64`. |
 | `--no-pull` | off | Skip `docker pull` for every container image and the metadata sidecar. |
 | `--no-build` | off | Skip `docker build` on every CDK-asset container (use the previously-built deterministic tag). Requires the tag to already be in the local registry; errors when missing. No-op for ECR-pull / public-registry containers. Same semantics as `cdkl run-task --no-build`. Compatible with `--no-pull`. |
-| `--from-cfn-stack [cfn-stack-name]` | off | Read a deployed CloudFormation stack via `ListStackResources` and substitute `Ref` / `Fn::ImportValue` in container env vars / secrets / image URIs / `Command` / `EntryPoint` / `HealthCheck.Command` elements with the deployed physical IDs / exports. Use for CDK apps deployed via the upstream CDK CLI. Bare form uses the CDK stack name (per target when multiple `<targets...>` are supplied). `Fn::GetAtt` is warn-and-dropped in v1. Same shape as `cdkl run-task --from-cfn-stack`, including the producer-secret check on an imported value. |
+| `--from-cfn-stack [cfn-stack-name]` | off | Read a deployed CloudFormation stack via `ListStackResources` and substitute `Ref` / `Fn::ImportValue` in container env vars / secrets / image URIs / `Command` / `EntryPoint` / `HealthCheck.Command` elements with the deployed physical IDs / exports. Use for CDK apps deployed via the upstream CDK CLI. Bare form uses the CDK stack name (per target when multiple `<targets...>` are supplied). `Fn::GetAtt` is read from the deployed resource through Cloud Control (a resource it cannot read is warn-and-dropped with the cause). Same shape as `cdkl run-task --from-cfn-stack`, including the producer-secret check on an imported value. |
 | `--stack-region <region>` | — | Region of the state record to read. Drives the CFn client region for `--from-cfn-stack`. |
 | `--watch` | off | Hot reload: re-synth + per-replica rolling deploy when the CDK app's source changes (mirrors `cdkl start-api --watch` semantics; honors `cdk.json` `watch.include` / `watch.exclude`). Each replica is rolled one at a time — boot a shadow replica with the new image under a bumped generation suffix, wait for a TCP-ready probe on the container port, atomically swap Service-Connect / Cloud Map registrations, then retire the old container — so peer services see zero connection refusals across the reload even on multi-replica services. Synth failures keep the previous replica(s) serving (warn-and-continue). Off by default. |
 | `--no-logs` | off | Disable foreground streaming of each replica container stdout/stderr. By default every booted replica streams its docker logs to the host terminal with a `[svc=<service> r=<replica-index> c=<container>]` prefix, matching `cdkl run-task`'s log surface (so application `console.log` calls are visible without a side `docker logs -f`). Pass `--no-logs` for multi-replica / multi-service runs whose interleaved log volume is unreadable; `docker logs -f <id>` in a separate terminal stays available. |
