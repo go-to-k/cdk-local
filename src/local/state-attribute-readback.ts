@@ -85,6 +85,11 @@ export function uncapturedGetAttReads(
  *   resource cost one read.
  * - Touched records are copied, never mutated: the provider's own record map
  *   (and any other caller holding it) is left as it was.
+ *
+ * Exported through `cdk-local/internal` for a host's own commands (#1072).
+ * Call it after `provider.load()` and before `provider.dispose()`, with that
+ * load's `resources`, then substitute exactly `values` against the result;
+ * keep the loaded map for any other reader whose output can be printed.
  */
 export async function prefetchStateAttributes(
   provider: Pick<LocalStateProvider, 'resolveAttribute'> | undefined,
