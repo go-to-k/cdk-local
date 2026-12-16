@@ -3596,6 +3596,19 @@ async function resolveAndBuildImageOverrides(args: {
   // handler renders it cleanly.
   enforceImageOverrideOrphans(rawFlags, overrides);
 
+  // go-to-k/cdkd#8418 — a service image that cannot be resolved and that no
+  // override replaces refuses with its own message here, before
+  // `--strict-overrides` would replace it with the generic one and before any
+  // build runs. An override covers the representative container only.
+  for (const { target, service } of resolvedForPeek) {
+    const representative =
+      service.task.containers.find((c) => c.essential) ?? service.task.containers[0];
+    assertEcsTaskImagesResolvable(
+      service.task,
+      new Set(overrides.has(target) && representative ? [representative.name] : [])
+    );
+  }
+
   // `--strict-overrides` refuses BEFORE any replica boots: the post-boot
   // check below the boot loop only runs once every replica is up, so an
   // uncovered pin would first be pulled (or, under `--no-pull`, fail the boot

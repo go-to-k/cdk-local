@@ -341,6 +341,22 @@ async function localRunTaskCommand(
       stateProviderFor
     );
     const task = resolveEcsTaskTarget(resolvedTarget, stacks, imageContext);
+    // go-to-k/cdkd#8418 — an override (flag or boot prompt) can only ever
+    // replace the representative container (first essential, else first), so
+    // an unresolvable image anywhere else refuses HERE, before any AWS call
+    // or credential; so does the representative's when nothing can cover it.
+    const canPromptOverride =
+      options.interactiveOverrides !== false &&
+      Boolean(process.stdin.isTTY && process.stdout.isTTY);
+    const representative = task.containers.find((c) => c.essential) ?? task.containers[0];
+    assertEcsTaskImagesResolvable(
+      task,
+      new Set(
+        (options.imageOverride?.length || canPromptOverride) && representative
+          ? [representative.name]
+          : []
+      )
+    );
     logger.info(
       `Target: ${displayStackName(`${task.stack.stackName}/${task.taskDefinitionLogicalId}`)} (family=${displayIdent(task.family)}, containers=${task.containers.length})`
     );
@@ -1186,6 +1202,15 @@ export async function resolveRunTaskImageOverride(args: {
     ...(cwd !== undefined ? { cwd } : {}),
   });
   enforceImageOverrideOrphans(rawFlags, overrides);
+
+  // go-to-k/cdkd#8418 — an image that cannot be resolved and that no
+  // override replaces refuses with its own message here, before
+  // `--strict-overrides` would replace it with the generic one and before any
+  // build runs.
+  assertEcsTaskImagesResolvable(
+    task,
+    new Set(overrides.has(target) && essential !== undefined ? [essential.name] : [])
+  );
 
   const uncovered = pinnedTargets.filter((t) => !overrides.has(t));
   if (options.strictOverrides === true && uncovered.length > 0) {
