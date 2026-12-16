@@ -580,6 +580,15 @@ async function localRunTaskCommand(
             `remove that directory after removing them.`
         );
       }
+      // The containers mount the wiring's CA bundle / trust store / sidecar
+      // config, which the exit hook would otherwise remove under them.
+      const keptDirs = getActiveWorkloadAwsWiring()?.keepTempFiles?.() ?? [];
+      if (keptDirs.length > 0) {
+        logger.info(
+          `The task containers mount files from ${keptDirs.join(', ')}; ` +
+            `remove ${keptDirs.length === 1 ? 'that directory' : 'those directories'} after removing them.`
+        );
+      }
       // Detach mode skips cleanup — the caller manages container lifecycle
       // (the `finally` below removes the signal handlers).
       return;

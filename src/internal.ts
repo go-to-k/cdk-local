@@ -1429,6 +1429,7 @@ export {
   type WorkloadAwsWiringCommandOptions,
   type WorkloadMount,
 } from './local/workload-aws-wiring.js';
+export { removeKeptWorkloadTempDir } from './local/workload-temp-dirs.js';
 export {
   LOOPBACK_FORWARDER_IMAGE,
   buildLoopbackForwarderDockerArgs,

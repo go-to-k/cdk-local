@@ -1750,6 +1750,10 @@ exits immediately (130 for SIGINT, 143 for SIGTERM), skipping container cleanup 
 `--detach` skips steps 1, 2, and 4. The sidecar and user containers
 stay running for the caller to manage. cdk-local prints the network
 name on exit so you can `docker ps --filter network=<name>` to inspect.
+The files the containers mount from temp directories (`--profile`
+credentials, the `--aws-emulator` / `--ca-bundle` CA bundle, the Java
+trust store, the sidecar config) stay too: cdk-local prints each
+directory, to remove after the containers.
 
 `--keep-running` skips step 2 only, and keeps the loopback forwarder
 each kept container runs in (under a loopback AWS endpoint). The
