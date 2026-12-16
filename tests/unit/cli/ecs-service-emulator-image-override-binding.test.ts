@@ -70,9 +70,10 @@ describe('ecs-service-emulator image-override engine binding (issue #238)', () =
     // the tags must be resolved BEFORE the first runner boot so a
     // covered target's representative container starts with the
     // local-built image, not the deployed pin.
-    const resolveIdx = source.indexOf('resolveAndBuildImageOverrides(');
+    // go-to-k/cdk-local#1065 split the pass: the boot calls the build half here.
+    const resolveIdx = source.indexOf('await buildImageOverrides(');
     const bootCallIdx = source.indexOf('imageOverrideTags.get(pt.boot.target)');
-    expect(resolveIdx, 'resolveAndBuildImageOverrides call missing').toBeGreaterThan(-1);
+    expect(resolveIdx, 'buildImageOverrides call missing').toBeGreaterThan(-1);
     expect(bootCallIdx, 'bootOneTarget thread of imageOverrideTags missing').toBeGreaterThan(-1);
     expect(resolveIdx).toBeLessThan(bootCallIdx);
     // The downstream consumer must be the `bootOneTarget` call, not
@@ -175,7 +176,7 @@ describe('reload-time --image-override rebuild (issue #262)', () => {
     // line containing `tags: imageOverrideTags` AND
     // `overrides: imageOverrideMap`.
     expect(source).toMatch(
-      /\{\s*tags:\s*imageOverrideTags,\s*overrides:\s*imageOverrideMap\s*\}\s*=\s*await\s+resolveAndBuildImageOverrides\(/
+      /\{\s*tags:\s*imageOverrideTags,\s*overrides:\s*imageOverrideMap\s*\}\s*=\s*await\s+buildImageOverrides\(/
     );
   });
 
@@ -415,11 +416,12 @@ describe('addImageOverrideOptions wiring (issue #238)', () => {
  */
 describe('ecs-service-emulator --image-override key canonicalization (issue #659)', () => {
   const source = readFileSync(EMULATOR_SOURCE, 'utf-8');
-  const start = source.indexOf('async function resolveAndBuildImageOverrides(');
+  // The selection half (go-to-k/cdk-local#1065); the build half follows it.
+  const start = source.indexOf('async function selectImageOverrides(');
   const helper = source.slice(start, source.indexOf('\n}\n', start));
 
   it('canonicalizes the parsed flags against the aliases of the pinned entries', () => {
-    expect(start, 'resolveAndBuildImageOverrides missing').toBeGreaterThan(-1);
+    expect(start, 'selectImageOverrides missing').toBeGreaterThan(-1);
     expect(helper).toMatch(/pinnedAliases\.set\(entry\.target, entry\.aliases\)/);
     expect(helper).toMatch(
       /const rawFlags = canonicalizeImageOverrideKeys\(\s*parseImageOverrideFlags\(/
@@ -446,18 +448,20 @@ describe('ecs-service-emulator --image-override key canonicalization (issue #659
 
   it('builds each override for the platform its service task runs as (#1038)', () => {
     expect(helper).toMatch(
-      /resolveEcsTaskPlatform\(service\.task,\s*options\.platform\)[\s\S]*?runImageOverrideBuilds\(overrides,\s*platformByTarget\)/
+      /resolveEcsTaskPlatform\(service\.task,\s*options\.platform\)[\s\S]*?return \{ overrides, platformByTarget \}/
     );
+    expect(source).toMatch(/runImageOverrideBuilds\(overrides,\s*platformByTarget\)/);
   });
 
   it('enforces --strict-overrides before the override builds (and so before any boot)', () => {
     const strictIdx = helper.indexOf('enforceStrictOverrides(');
-    const buildIdx = helper.indexOf('runImageOverrideBuilds(');
     expect(strictIdx, 'pre-boot enforceStrictOverrides missing').toBeGreaterThan(-1);
-    expect(strictIdx).toBeLessThan(buildIdx);
-    expect(helper.slice(strictIdx, buildIdx)).toMatch(
-      /pinnedTargets\.filter\(\(t\) => !overrides\.has\(t\)\)/
+    // The selection half builds nothing; the boot builds only after it.
+    expect(helper).not.toMatch(/await runImageOverrideBuilds\(/);
+    expect(source.indexOf('await selectImageOverrides({')).toBeLessThan(
+      source.indexOf('await buildImageOverrides(')
     );
+    expect(helper.slice(strictIdx)).toMatch(/pinnedTargets\.filter\(\(t\) => !overrides\.has\(t\)\)/);
   });
 });
 

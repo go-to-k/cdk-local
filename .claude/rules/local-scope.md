@@ -73,9 +73,9 @@ Rebuilds a pinned target from a local Dockerfile under the deterministic tag
 - A per-service build-input form overrides the global per-key on that target;
   `enforceImageOverrideOrphans` FAILS the boot when one names a service the map
   does not cover.
-- The `ImageOverrideMap` survives boot, so every `--watch` firing re-invokes
-  `runImageOverrideBuilds` per covered target, while the picker, the prompt and
-  orphan re-validation are BOOT-TIME ONLY. A per-target rebuild failure warns and
+- Every `--watch` firing re-invokes `runImageOverrideBuilds` per covered
+  target; the picker, the prompt and orphan re-validation are BOOT-TIME ONLY. A
+  rebuild failure, or a re-synthesized image that cannot run (#1065), warns and
   keeps the old replica serving; siblings keep rolling.
 - A `run-task` task def has ONE override target, its representative essential
   container; a pinned but uncovered image WARNs.

@@ -123,10 +123,12 @@ describe('resolveAndBuildImageOverrides peek binding (state-warning dedup)', () 
     // peek's buildEcsImageResolutionContext call passes the suppress flag.
     // The peek lives in `peekServiceForTarget` (#1038: shared with the reload
     // platform lookup); the boot pass must route through it.
-    const bootStart = SOURCE.indexOf('async function resolveAndBuildImageOverrides');
+    // go-to-k/cdk-local#1065: the boot's selection half peeks, and the peek's
+    // body lives in `peekServiceOutcome` (shared with the reload preflight).
+    const bootStart = SOURCE.indexOf('async function selectImageOverrides');
     expect(bootStart).toBeGreaterThan(-1);
     expect(SOURCE.slice(bootStart, bootStart + 3000)).toContain('await peekServiceForTarget(');
-    const peekStart = SOURCE.indexOf('async function peekServiceForTarget');
+    const peekStart = SOURCE.indexOf('async function peekServiceOutcome');
     expect(peekStart).toBeGreaterThan(-1);
     const peekBody = SOURCE.slice(peekStart, peekStart + 2000);
     expect(peekBody).toContain('buildEcsImageResolutionContext');
