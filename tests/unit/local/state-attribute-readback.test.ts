@@ -387,13 +387,39 @@ describe('the assembled reference, not the template text, decides (#1063 round 3
     );
   });
 
-  it("serves a SecureString's own plaintext holding token text, Ref'd whole or inside literal text", () => {
+  it("serves a SecureString's own plaintext holding token text when Ref'd whole", () => {
     const plaintext = 'p-{{resolve:secretsmanager:x:SecretString:pw}}';
     const ctx = context({ Pw: plaintext });
     expect(substituteEnvVarsFromState({ K: { Ref: 'Pw' } }, ctx).env['K']).toBe(plaintext);
-    expect(
-      substituteEnvVarsFromState({ K: { 'Fn::Join': ['', ['x=', { Ref: 'Pw' }]] } }, ctx).env['K']
-    ).toBe(`x=${plaintext}`);
+  });
+
+  it('refuses an embedded SecureString holding token text (the documented false positive)', () => {
+    const plaintext = 'p-{{resolve:secretsmanager:x:SecretString:pw}}';
+    const ctx = context({ Pw: plaintext });
+    const out = substituteEnvVarsFromState({ K: { 'Fn::Join': ['', ['x=', { Ref: 'Pw' }]] } }, ctx);
+    expect(out.env['K']).toBeUndefined();
+    expect(out.audit.unresolved[0]!.reason).toMatch(/dynamic reference/);
+    expect(out.audit.unresolved[0]!.reason).not.toContain('SecretString:pw');
+  });
+
+  it('refuses a Fn::Select over Fn::Split of a sensitive value holding token text (false positive)', () => {
+    const ctx = context({ P: 'x|p-{{resolve:secretsmanager:x:SecretString:pw}}' });
+    const value = { 'Fn::Select': [1, { 'Fn::Split': ['|', { Ref: 'P' }] }] };
+    const out = substituteEnvVarsFromState({ K: value }, ctx);
+    expect(out.env['K']).toBeUndefined();
+    expect(out.audit.unresolved[0]!.reason).toMatch(/dynamic reference/);
+  });
+
+  it('refuses a reference assembled from a split sensitive value and template text', async () => {
+    const ctx = context({ P: '{{res|tail' });
+    const value = {
+      'Fn::Join': [
+        '',
+        [{ 'Fn::Select': [0, { 'Fn::Split': ['|', { Ref: 'P' }] }] }, 'olve:secretsmanager:x:SecretString:pw}}'],
+      ],
+    };
+    expect(substituteEnvVarsFromState({ K: value }, ctx).env['K']).toBeUndefined();
+    expect((await substituteEnvVarsFromStateAsync({ K: value }, ctx)).env['K']).toBeUndefined();
   });
 });
 

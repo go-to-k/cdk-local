@@ -7,11 +7,11 @@
 #     prove what reached the command line;
 #   - appends what each create made to "${INTEG_CREATED_LOG}", the run-specific
 #     record cleanup removes by, so no other session's `cdkl-*` resource is
-#     ever touched. Only a create that SUCCEEDED is recorded, by the ID docker
-#     returns (`create`, `run -d`, `network create`). A foreground `run` returns
-#     no ID before it ends, so its `--name` is recorded only when no container
-#     holds that name beforehand: a name another session already uses makes
-#     docker refuse the run, and is never recorded.
+#     ever touched. Only what docker actually CREATED is recorded, by its ID,
+#     never by name: the ID `create` / `run -d` / `network create` returns, and
+#     for a foreground `run` the ID docker writes to its `--cidfile` (injected
+#     when the caller passed none) once the container exists. A create that
+#     fails (a name another session holds) writes no ID and records nothing.
 # Both files are temp files verify.sh deletes; they are never printed.
 set -euo pipefail
 if [ "${1:-}" = "run" ] && [ -n "${INTEG_ARGV_LOG:-}" ]; then
@@ -33,11 +33,11 @@ record_returned_id() { # record_returned_id <kind> <docker args...>
   return "${rc}"
 }
 
-name_of() { # name_of <docker args...>: the --name value, if any
+cidfile_of() { # cidfile_of <docker args...>: the caller's --cidfile, if any
   local prev=""
   for arg in "$@"; do
-    if [ "${prev}" = "--name" ]; then printf '%s' "${arg}"; return; fi
-    case "${arg}" in --name=*) printf '%s' "${arg#--name=}"; return ;; esac
+    if [ "${prev}" = "--cidfile" ]; then printf '%s' "${arg}"; return; fi
+    case "${arg}" in --cidfile=*) printf '%s' "${arg#--cidfile=}"; return ;; esac
     prev="${arg}"
   done
 }
@@ -59,10 +59,36 @@ case "${1:-}" in
       record_returned_id container "$@"
       exit $?
     fi
-    name="$(name_of "$@")"
-    if [ -n "${name}" ] && ! docker container inspect "${name}" >/dev/null 2>&1; then
-      printf 'container %s\n' "${name}" >>"${INTEG_CREATED_LOG}"
+    # A foreground run: docker writes the container ID to the cidfile once it
+    # has created the container. Run it as a child (stdin kept, signals
+    # forwarded) and record the ID as soon as the file holds one.
+    cid="$(cidfile_of "$@")"
+    own_cid=0
+    if [ -z "${cid}" ]; then
+      cid="$(mktemp -u "${TMPDIR:-/tmp}/integ-cid.XXXXXX")"
+      own_cid=1
+      set -- run --cidfile "${cid}" "${@:2}"
     fi
+    docker "$@" <&0 &
+    child=$!
+    trap 'kill -TERM "${child}" 2>/dev/null || true' INT TERM
+    recorded=0
+    record_cid() {
+      if [ "${recorded}" -eq 0 ] && [ -s "${cid}" ]; then
+        printf 'container %s\n' "$(head -1 "${cid}")" >>"${INTEG_CREATED_LOG}"
+        recorded=1
+      fi
+    }
+    while kill -0 "${child}" 2>/dev/null; do
+      record_cid
+      [ "${recorded}" -eq 1 ] && break
+      sleep 0.2
+    done
+    rc=0
+    wait "${child}" || rc=$?
+    record_cid
+    [ "${own_cid}" -eq 0 ] || rm -f "${cid}"
+    exit "${rc}"
     ;;
   network)
     if [ "${2:-}" = "create" ]; then

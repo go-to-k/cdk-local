@@ -110,11 +110,7 @@ import { defineOwnKey } from '../utils/own-keys.js';
 import { containsDynamicReference } from './dynamic-reference-resolver.js';
 import type { AwsEmulatorWorkload } from '../utils/aws-proxy.js';
 import { crossStackSecretCheckOf, watchResolved } from './cross-stack-secret-check.js';
-import {
-  getAttReads,
-  isSecretCapableGetAtt,
-  readsSecretCapableAttribute,
-} from './secret-attributes.js';
+import { readsSecretCapableAttribute } from './secret-attributes.js';
 import { attributeReadbackFailure } from './state-attribute-readback.js';
 
 /**
@@ -1444,16 +1440,12 @@ export function resolveWithSensitivity(
           },
         };
   const sub = substituteAgainstState(value, keyContext);
-  const builds =
-    consumedSensitive &&
-    mayCarryReference(sub) &&
-    templateBuildsReference(
-      (() => {
-        const { masked, pieces } = maskSensitive(value, context);
-        return { masked: substituteAgainstState(value, masked), pieces };
-      })()
-    );
-  return { result: builds ? SENSITIVE_BUILT_REFERENCE : sub, consumedSensitive };
+  return {
+    result: sensitiveBuiltReference(value, sub, consumedSensitive)
+      ? SENSITIVE_BUILT_REFERENCE
+      : sub,
+    consumedSensitive,
+  };
 }
 
 /**
@@ -1490,110 +1482,36 @@ const SENSITIVE_BUILT_REFERENCE: StateSubstitutionResult = {
     'secret, which is not resolved locally; override it via --env-vars',
 };
 
-function mayCarryReference(result: StateSubstitutionResult): boolean {
+/**
+ * The fail-closed rule (go-to-k/cdk-local#1063): a value that a sensitive
+ * value contributed to (`sensitive`: a secret-capable `Fn::GetAtt` or a
+ * sensitive parameter `Ref`) and that resolves to text holding `{{resolve:`
+ * is refused — UNLESS the template is exactly one sensitive value served
+ * whole (`Ref` / `Fn::GetAtt` alone: a SecureString whose own plaintext holds
+ * such text is served as-is). Provenance through `Fn::Join` / `Fn::Split` /
+ * `Fn::Select` is not tracked, so a sensitive SUBSTRING that merely contains
+ * token text is refused too (a false positive no CDK app emits). Shared with
+ * the nested-stack parameter pass.
+ */
+export function sensitiveBuiltReference(
+  template: unknown,
+  result: StateSubstitutionResult,
+  sensitive: boolean
+): boolean {
   return (
+    sensitive &&
     result.kind === 'literal' &&
     typeof result.value === 'string' &&
-    result.value.includes('{{resolve:')
+    result.value.includes('{{resolve:') &&
+    !servedWhole(template)
   );
 }
 
-/** Marker standing for sensitive piece `i` in a masked substitution. */
-const markerOf = (i: number): string => `\ue000${i}\ue001`;
-const MARKER = /\ue000(\d+)\ue001/g;
-
-/**
- * `context` with every sensitive value `value` can read replaced by a marker:
- * each sensitive parameter (a decrypted SecureString, a nested-stack parameter
- * a secret was passed through) and each secret-capable attribute `value` reads.
- * `pieces[i]` is the real text marker `i` stands for. Callbacks are dropped so
- * the masked pass has no side effects.
- */
-function maskSensitive(
-  value: unknown,
-  context: SubstitutionContext
-): { masked: SubstitutionContext; pieces: string[] } {
-  const pieces: string[] = [];
-  const mark = (text: string): string => {
-    pieces.push(text);
-    return markerOf(pieces.length - 1);
-  };
-  const masked: SubstitutionContext = { ...context, resources: { ...context.resources } };
-  delete masked.onSensitiveParameterConsumed;
-  delete masked.onDynamicReferenceResolved;
-  if (context.parameters && context.sensitiveParameters?.size) {
-    const parameters: Record<string, string | string[]> = { ...context.parameters };
-    for (const id of context.sensitiveParameters) {
-      if (!Object.hasOwn(parameters, id)) continue;
-      const v = parameters[id]!;
-      parameters[id] = Array.isArray(v) ? v.map(mark) : mark(v);
-    }
-    masked.parameters = parameters;
-  }
-  for (const [logicalId, attribute] of getAttReads(value)) {
-    const record = Object.hasOwn(masked.resources, logicalId)
-      ? masked.resources[logicalId]
-      : undefined;
-    const attrs = record?.attributes;
-    if (!record || !attrs || !Object.hasOwn(attrs, attribute)) continue;
-    if (!isSecretCapableGetAtt(record.resourceType, attribute)) continue;
-    const v = attrs[attribute];
-    const replaced = Array.isArray(v)
-      ? v.map((e) => mark(String(e)))
-      : mark(typeof v === 'string' ? v : JSON.stringify(v));
-    masked.resources[logicalId] = { ...record, attributes: { ...attrs, [attribute]: replaced } };
-  }
-  return { masked, pieces };
-}
-
-/**
- * Whether the masked substitution assembles a `{{resolve:` that is not wholly
- * inside one sensitive value: the TEMPLATE (alone, or split across `Fn::Join`
- * elements, or straddling a sensitive value) builds the reference. A token
- * wholly inside a sensitive value's own plaintext (a SecureString `Ref`-ed
- * whole) does not count, nor does anything in an element `Fn::Select` did not
- * pick. A masked pass that does not resolve to a string counts (fail closed).
- */
-function templateBuildsReference(args: {
-  masked: StateSubstitutionResult;
-  pieces: readonly string[];
-}): boolean {
-  const { masked, pieces } = args;
-  if (masked.kind !== 'literal' || typeof masked.value !== 'string') return true;
-  let real = '';
-  const spans: Array<[number, number]> = [];
-  let last = 0;
-  for (const m of masked.value.matchAll(MARKER)) {
-    real += masked.value.slice(last, m.index);
-    const piece = pieces[Number(m[1])] ?? '';
-    spans.push([real.length, real.length + piece.length]);
-    real += piece;
-    last = m.index + m[0].length;
-  }
-  real += masked.value.slice(last);
-  const token = '{{resolve:';
-  for (let i = real.indexOf(token); i !== -1; i = real.indexOf(token, i + 1)) {
-    if (!spans.some(([start, end]) => start <= i && i + token.length <= end)) return true;
-  }
-  return false;
-}
-
-/**
- * Async form of the check {@link resolveWithSensitivity} applies: whether
- * `value`, substituted against `context`, assembles a `{{resolve:...}}`
- * reference from template text around a sensitive value (see
- * {@link templateBuildsReference}). Also read by the nested-stack parameter
- * pass, so both refuse the same shapes.
- */
-export async function sensitiveBuildsReferenceAsync(
-  value: unknown,
-  context: SubstitutionContext
-): Promise<boolean> {
-  const { masked, pieces } = maskSensitive(value, context);
-  return templateBuildsReference({
-    masked: await substituteAgainstStateAsync(value, masked),
-    pieces,
-  });
+/** A template value that is one `Ref` or `Fn::GetAtt`, nothing around it. */
+function servedWhole(template: unknown): boolean {
+  if (template === null || typeof template !== 'object' || Array.isArray(template)) return false;
+  const keys = Object.keys(template as Record<string, unknown>);
+  return keys.length === 1 && (keys[0] === 'Ref' || keys[0] === 'Fn::GetAtt');
 }
 
 /**
@@ -1626,11 +1544,12 @@ export async function resolveWithSensitivityAsync(
           },
         };
   const sub = await substituteAgainstStateAsync(value, keyContext);
-  const builds =
-    parameterSensitive &&
-    mayCarryReference(sub) &&
-    (await sensitiveBuildsReferenceAsync(value, context));
-  return { result: builds ? SENSITIVE_BUILT_REFERENCE : sub, consumedSensitive };
+  return {
+    result: sensitiveBuiltReference(value, sub, parameterSensitive)
+      ? SENSITIVE_BUILT_REFERENCE
+      : sub,
+    consumedSensitive,
+  };
 }
 
 /**
