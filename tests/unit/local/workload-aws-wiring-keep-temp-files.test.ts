@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
@@ -10,9 +10,12 @@ const {
   sweepStaleResignDirs,
   STALE_RESIGN_DIR_AGE_MS,
 } = await import('../../../src/local/workload-aws-wiring.js');
-const { removeKeptWorkloadTempDir } = await import('../../../src/local/workload-temp-dirs.js');
+const { KEPT_TEMP_DIR_MARKER, removeKeptWorkloadTempDir } = await import(
+  '../../../src/local/workload-temp-dirs.js'
+);
 const { findRealAwsExceptions } = await import('../../../src/local/aws-emulator-mixed-mode.js');
 const { createMixedModeTlsMaterials } = await import('../../../src/local/mixed-mode-tls.js');
+const { setEmbedConfig } = await import('../../../src/local/embed-config.js');
 
 type Wiring = Awaited<ReturnType<typeof resolveWorkloadAwsWiring>>;
 
@@ -21,7 +24,11 @@ const TRUSTSTORE = Buffer.from([0x30, 0x82, 0x01, 0x00, 0xde, 0xad, 0xbe, 0xef])
 const healthy = async (): Promise<undefined> => undefined;
 const noQueueUrls = async (): Promise<undefined> => undefined;
 
+const realTmpdir = tmpdir();
+const savedTmpdir = process.env['TMPDIR'];
 let home: string;
+/** This test's own TMPDIR: the wiring writes there, and the sweep reads only there. */
+let tmp: string;
 
 function writeEmulatorRun(port: number): void {
   const dir = path.join(home, '.aws', 'emulator', String(port));
@@ -35,22 +42,28 @@ function writeEmulatorRun(port: number): void {
   );
 }
 
-/** Every wiring shape that writes temp files. */
+const emulator = (port: number): Promise<Wiring> => {
+  writeEmulatorRun(port);
+  return resolveWorkloadAwsWiring({
+    awsEmulator: `https://127.0.0.1:${port}`,
+    env: {},
+    homeDir: home,
+    probeHealth: healthy,
+    probeQueueUrls: noQueueUrls,
+  });
+};
+
+/** Every wiring shape that writes temp files, one per temp-file writer. */
 const SHAPES: Record<string, () => Promise<Wiring>> = {
   'forward with --ca-bundle': async () => {
     const ca = path.join(home, 'ca.pem');
     writeFileSync(ca, EMU_CA);
     return resolveWorkloadAwsWiring({ caBundle: ca, env: {}, homeDir: home });
   },
-  'emulator (CA bundle, SQS sidecar config, Java trust store)': async () => {
-    writeEmulatorRun(9371);
-    return resolveWorkloadAwsWiring({
-      awsEmulator: 'https://127.0.0.1:9371',
-      env: {},
-      homeDir: home,
-      probeHealth: healthy,
-      probeQueueUrls: noQueueUrls,
-    });
+  'emulator (CA bundle, SQS sidecar config, rebuilt Java trust store)': () => emulator(9371),
+  'emulator without the SQS sidecar (CA bundle, copied Java trust store)': async () => {
+    setEmbedConfig({ cliName: 'host local' });
+    return emulator(9373);
   },
   'mixed mode (CA bundle, re-signing config)': async () => {
     writeEmulatorRun(9372);
@@ -75,16 +88,37 @@ function hostPathsOf(w: Wiring): string[] {
 }
 
 beforeEach(() => {
-  home = mkdtempSync(path.join(tmpdir(), 'wiring-keep-'));
+  home = mkdtempSync(path.join(realTmpdir, 'wiring-keep-home-'));
+  tmp = mkdtempSync(path.join(realTmpdir, 'wiring-keep-tmp-'));
+  process.env['TMPDIR'] = tmp;
   resetWorkloadAwsWiringForTest();
 });
 
 afterEach(() => {
   resetWorkloadAwsWiringForTest();
+  setEmbedConfig(undefined);
+  if (savedTmpdir === undefined) delete process.env['TMPDIR'];
+  else process.env['TMPDIR'] = savedTmpdir;
   rmSync(home, { recursive: true, force: true });
+  rmSync(tmp, { recursive: true, force: true });
 });
 
 describe('WorkloadAwsWiring.keepTempFiles (a detached task outlives the process, cdkd#8401)', () => {
+  it('the shapes cover both Java trust store writers', async () => {
+    const copied: boolean[] = [];
+    for (const shape of [
+      'emulator (CA bundle, SQS sidecar config, rebuilt Java trust store)',
+      'emulator without the SQS sidecar (CA bundle, copied Java trust store)',
+    ]) {
+      const w = await SHAPES[shape]!();
+      setEmbedConfig(undefined);
+      const store = w.mounts.find((m) => m.hostPath.endsWith('truststore.p12'))!;
+      copied.push(readFileSync(store.hostPath).equals(TRUSTSTORE));
+      w.dispose();
+    }
+    expect(copied).toEqual([false, true]);
+  });
+
   for (const [shape, resolve] of Object.entries(SHAPES)) {
     it(`${shape}: every mounted file survives dispose and the active-wiring swap`, async () => {
       const w = await resolve();
@@ -92,19 +126,17 @@ describe('WorkloadAwsWiring.keepTempFiles (a detached task outlives the process,
       expect(paths.length).toBeGreaterThan(0);
       setActiveWorkloadAwsWiring(w);
       const kept = w.keepTempFiles!();
-      try {
-        for (const p of paths) {
-          expect(kept.some((d) => path.dirname(p) === d)).toBe(true);
-        }
-        // What the exit hook runs, then what replacing the wiring runs.
-        w.dispose();
-        setActiveWorkloadAwsWiring(undefined);
-        for (const p of paths) expect(existsSync(p)).toBe(true);
-        expect(w.keepTempFiles!()).toEqual([]);
-      } finally {
-        for (const d of kept) removeKeptWorkloadTempDir(d);
+      for (const p of paths) {
+        expect(kept.some((d) => path.dirname(p) === d)).toBe(true);
       }
+      // What the exit hook runs, then what replacing the wiring runs.
+      w.dispose();
+      setActiveWorkloadAwsWiring(undefined);
+      for (const p of paths) expect(existsSync(p)).toBe(true);
+      expect(w.keepTempFiles!()).toEqual([]);
+      for (const d of kept) expect(removeKeptWorkloadTempDir(d)).toBe(true);
       for (const p of paths) expect(existsSync(p)).toBe(false);
+      for (const d of kept) expect(existsSync(d)).toBe(false);
     });
   }
 
@@ -120,41 +152,63 @@ describe('WorkloadAwsWiring.keepTempFiles (a detached task outlives the process,
   it("a kept re-signing dir is no longer swept as a dead run's leftover", async () => {
     const w = await SHAPES['mixed mode (CA bundle, re-signing config)']!();
     const resignDir = path.dirname(w.mixed!.resignConfigHostPath);
-    const kept = w.keepTempFiles!();
-    try {
-      expect(existsSync(path.join(resignDir, 'owner.pid'))).toBe(false);
-      // Long after this process is gone.
-      sweepStaleResignDirs(Date.now() + STALE_RESIGN_DIR_AGE_MS * 10);
-      expect(existsSync(w.mixed!.resignConfigHostPath)).toBe(true);
-    } finally {
-      for (const d of kept) removeKeptWorkloadTempDir(d);
-    }
+    w.keepTempFiles!();
+    expect(existsSync(path.join(resignDir, 'owner.pid'))).toBe(false);
+    // Long after this process is gone; `tmp` holds only this test's dirs.
+    sweepStaleResignDirs(Date.now() + STALE_RESIGN_DIR_AGE_MS * 10, tmp);
+    expect(existsSync(w.mixed!.resignConfigHostPath)).toBe(true);
   });
 });
 
 describe('removeKeptWorkloadTempDir', () => {
-  it('removes a kept dir once and reports it gone afterwards', async () => {
+  const keptCaDir = async (): Promise<string> => {
     const w = await SHAPES['forward with --ca-bundle']!();
-    const [dir] = w.keepTempFiles!();
-    expect(removeKeptWorkloadTempDir(dir!)).toBe(true);
-    expect(existsSync(dir!)).toBe(false);
-    expect(removeKeptWorkloadTempDir(dir!)).toBe(false);
+    return w.keepTempFiles!()[0]!;
+  };
+
+  it('removes a kept dir once and reports it gone afterwards', async () => {
+    const dir = await keptCaDir();
+    expect(removeKeptWorkloadTempDir(dir)).toBe(true);
+    expect(existsSync(dir)).toBe(false);
+    expect(removeKeptWorkloadTempDir(dir)).toBe(false);
+  });
+
+  it('accepts a TMPDIR spelled with a doubled or trailing slash', async () => {
+    process.env['TMPDIR'] = `${tmp.replace(/\/([^/]+)$/, '//$1')}/`;
+    const dir = await keptCaDir();
+    expect(removeKeptWorkloadTempDir(dir)).toBe(true);
+  });
+
+  it('names the TMPDIR to retry with when this process has another one', async () => {
+    const dir = await keptCaDir();
+    process.env['TMPDIR'] = home;
+    expect(() => removeKeptWorkloadTempDir(dir)).toThrow(
+      `Retry with the TMPDIR the task was started with (${tmp})`
+    );
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('refuses a live run\'s dir it never handed over, and one holding a file it never wrote', async () => {
+    const w = await SHAPES['forward with --ca-bundle']!();
+    const live = path.dirname(w.caHostPath!);
+    expect(() => removeKeptWorkloadTempDir(live)).toThrow(/never handed over/);
+    expect(existsSync(w.caHostPath!)).toBe(true);
+    const dir = w.keepTempFiles!()[0]!;
+    writeFileSync(path.join(dir, 'unexpected'), 'x');
+    expect(() => removeKeptWorkloadTempDir(dir)).toThrow();
+    expect(existsSync(path.join(dir, 'unexpected'))).toBe(true);
   });
 
   it('refuses a path the wiring never creates, and leaves it in place', () => {
     const outside = mkdtempSync(path.join(home, 'cdk-local-ca-'));
-    const foreign = mkdtempSync(path.join(tmpdir(), 'other-tool-ca-'));
-    const target = mkdtempSync(path.join(tmpdir(), 'keep-target-'));
-    const link = path.join(tmpdir(), `cdk-local-ca-link-${process.pid}`);
+    const foreign = mkdtempSync(path.join(tmp, 'other-tool-ca-'));
+    const target = mkdtempSync(path.join(tmp, 'keep-target-'));
+    writeFileSync(path.join(target, KEPT_TEMP_DIR_MARKER), '');
+    const link = path.join(tmp, 'cdk-local-ca-link');
     symlinkSync(target, link);
-    try {
-      for (const p of [outside, foreign, 'cdk-local-ca-relative', link]) {
-        expect(() => removeKeptWorkloadTempDir(p)).toThrow(/Refusing to remove/);
-      }
-      for (const p of [outside, foreign, target, link]) expect(existsSync(p)).toBe(true);
-    } finally {
-      rmSync(link, { force: true });
-      for (const d of [foreign, target]) rmSync(d, { recursive: true, force: true });
+    for (const p of [outside, foreign, 'cdk-local-ca-relative', `${tmp}/x/../cdk-local-ca-y`, link]) {
+      expect(() => removeKeptWorkloadTempDir(p)).toThrow(/Refusing to remove/);
     }
+    for (const p of [outside, foreign, target, link]) expect(existsSync(p)).toBe(true);
   });
 });

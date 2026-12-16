@@ -479,7 +479,9 @@ The rules:
   The sidecar's key and the emulator's keys sit in a `0600` file in a private
   temp directory, mounted read-only into the sidecar and removed when the
   command ends (a later run removes one that a killed run left behind, after
-  three hours). The sidecar listens on the workload's loopback only. A JVM
+  three hours). Under `run-task --detach` the directory stays for the
+  containers and no later run removes it: remove it after them (the command
+  prints its path). The sidecar listens on the workload's loopback only. A JVM
   reads none of these variables, and the emulator's `truststore.p12` does not
   hold the run's CA, so a Java handler needs its own trust store that trusts
   both. Mixed mode sets no `JAVA_TOOL_OPTIONS`, because that trust store would

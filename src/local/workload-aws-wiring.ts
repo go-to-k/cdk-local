@@ -65,6 +65,7 @@ import { assumedRoleRecorded } from '../utils/workload-identity.js';
 import type { CallerCredentials } from '../utils/workload-identity.js';
 import type { AwsCredentialIdentityProvider } from '@smithy/types';
 import { getEmbedConfig } from './embed-config.js';
+import { KEPT_TEMP_DIR_MARKER } from './workload-temp-dirs.js';
 import type { AwsEndpointOverride } from '../utils/aws-proxy.js';
 import {
   MIXED_MODE_RESIGN_PORT,
@@ -571,14 +572,13 @@ function copyTruststoreFile(source: string): TempDirFile {
   const dir = mkdtempSync(path.join(tmpdir(), `${getEmbedConfig().productName}-truststore-`));
   const hostPath = path.join(dir, 'truststore.p12');
   writeFileSync(hostPath, bytes, { mode: 0o644 });
-  return { hostPath, dir, dispose: () => rmSync(dir, { recursive: true, force: true }) };
+  return { hostPath, dir };
 }
 
-/** A file alone in its own temp dir, which `dispose` removes. */
+/** A file alone in its own temp dir; removing the dir disposes it. */
 interface TempDirFile {
   hostPath: string;
   dir: string;
-  dispose: () => void;
 }
 
 /** Path of the CA bundle inside workload containers. */
@@ -856,7 +856,7 @@ function writeJavaTrustStoreFile(pems: readonly string[]): TempDirFile {
   const dir = mkdtempSync(path.join(tmpdir(), `${getEmbedConfig().productName}-truststore-`));
   const hostPath = path.join(dir, 'truststore.p12');
   writeFileSync(hostPath, buildJavaTrustStore(pems), { mode: 0o644 });
-  return { hostPath, dir, dispose: () => rmSync(dir, { recursive: true, force: true }) };
+  return { hostPath, dir };
 }
 
 /**
@@ -976,10 +976,17 @@ export async function resolveWorkloadAwsWiring(
     }
   };
   const keepTempFiles = (): string[] => {
-    const kept = tempDirs.splice(0);
-    // No owner.pid: sweepStaleResignDirs leaves the dir to its new owner.
-    for (const dir of kept) rmSync(path.join(dir, 'owner.pid'), { force: true });
-    return kept;
+    for (const dir of tempDirs) {
+      try {
+        // The marker removeKeptWorkloadTempDir requires; without owner.pid,
+        // sweepStaleResignDirs leaves the dir to its new owner.
+        writeFileSync(path.join(dir, KEPT_TEMP_DIR_MARKER), '', { mode: 0o600 });
+        rmSync(path.join(dir, 'owner.pid'), { force: true });
+      } catch {
+        /* best effort: the dir is still handed over, never removed under a container */
+      }
+    }
+    return tempDirs.splice(0);
   };
   const caMount = (
     source: string,

@@ -607,12 +607,11 @@ async function localRunTaskCommand(
     // #882: keep the signal handlers installed until the cleanup has finished,
     // so a ^C during a non-signal exit's cleanup joins it (single-flight)
     // instead of killing the process with the default handler mid-teardown.
-    if (!options.detach) {
+    // A `--detach` run that failed while starting tears down what it started
+    // too: no caller manages those containers, and the exit hook removes the
+    // files they mount.
+    if (!options.detach || !detachedTaskStarted) {
       await cleanup();
-    } else if (!detachedTaskStarted && profileCredsFile) {
-      // A `--detach` run that failed before its containers started leaves no
-      // reader of the `--profile` credentials file.
-      await profileCredsFile.dispose().catch(() => undefined);
     }
     if (sigintHandler) process.off('SIGINT', sigintHandler);
     if (sigtermHandler) process.off('SIGTERM', sigtermHandler);
