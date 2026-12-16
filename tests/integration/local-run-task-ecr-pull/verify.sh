@@ -96,6 +96,8 @@ trap cleanup EXIT INT TERM
 # go-to-k/cdkd#8418's override build (this fixture's target slug only): only the tags this run creates are
 # removed (snapshot-and-delta; peers share the daemon).
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/image-cleanup.sh"
+# The daemon probe the image-cleanup snapshot is taken after.
+docker version --format '{{.Server.Version}}' >/dev/null
 integ_image_cleanup_init 'cdkl-override-cdklocalruntaskecrpullfi-*'
 # This run's own cluster, so the leftover checks see only this run's resources.
 UNDEPLOYED_CLUSTER="cdkl-8418-$$"
@@ -113,7 +115,7 @@ echo "[verify] step 1: install + build cdk-local"
 (cd "${REPO_ROOT}" && pnpm install)
 (cd "${REPO_ROOT}" && vp run build)
 
-cd "${TEST_DIR}"
+cd "$(dirname "$0")"
 echo "[verify] step 1b: install fixture deps + pull the public images"
 [ -d node_modules ] || vp install --prefer-offline
 docker pull "${SIDECAR_IMAGE}"
