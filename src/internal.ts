@@ -426,8 +426,18 @@ export { applyDeployedEnvFallback } from './local/state-resolver.js';
  *   loaded map is never mutated), and only those values: keep the loaded map
  *   for any other reader whose result can be printed (cdk-local's `start-api`
  *   keeps it for authorizer settings);
- * - pass only the values that reach substitution: an env key an `--env-vars`
- *   override replaces is removed first, so it costs no read.
+ * - `prefetchStateAttributes` reads exactly the `values` passed, so the
+ *   caller removes the env keys an `--env-vars` override replaces before
+ *   collecting them (cdk-local's `invoke` / `invoke-agentcore` do; its
+ *   `start-api` collects every key, which costs only an extra read). The ECS
+ *   form has no exclusion: it reads every container value, and an overridden
+ *   key costs only an extra read;
+ * - call it BEFORE `applyDeployedEnvFallback`: the template's expression,
+ *   read back, wins over the deployed function's copy;
+ * - a read-back value is an ordinary record attribute to the substituter: it
+ *   still goes through the caller's sensitivity classification downstream
+ *   (the audit's `sensitiveKeys` carried into the container env, never onto
+ *   the `docker run` argv), exactly as a captured attribute does.
  *
  * Nothing throws; a failed read leaves the attribute absent and the
  * substituter's drop warning names the cause. A provider without

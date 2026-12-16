@@ -75,8 +75,9 @@ describe('the Fn::GetAtt read-back exports (#1072)', () => {
     });
     expect(out['QUEUE_ARN']).toBe(QUEUE_ARN);
     expect(out).not.toHaveProperty('BUCKET_ARN');
-    // The failure cause reaches the substituter's reason: the read-back and
-    // the resolver share one module instance across the two entries.
+    // The failure cause reaches the substituter's reason (source path: both
+    // entries import the same `state-attribute-readback.ts` module; that the
+    // built entries share one chunk for it is checked on `dist/` in the PR).
     const bucket = audit.unresolved.find((u) => u.key === 'BUCKET_ARN');
     expect(bucket?.reason).toContain('AccessDenied on GetResource');
   });
@@ -118,11 +119,13 @@ describe('the Fn::GetAtt read-back exports (#1072)', () => {
       'TaskDef',
     ]);
     const calls: string[] = [];
+    // Typed through the export, so dropping `type EcsPrefetchScope` fails typecheck.
+    const scope: internal.EcsPrefetchScope = internal.sharedEcsPrefetchScope(stack, 'TaskDef');
     const resources = await internal.prefetchEcsStateAttributes(
       readbackProvider(calls) as never,
       cfnRecords(),
       stack,
-      internal.sharedEcsPrefetchScope(stack, 'TaskDef')
+      scope
     );
     expect(calls).toEqual(['Queue.Arn']);
     expect(resources['Queue']!.attributes).toEqual({ Arn: QUEUE_ARN });
