@@ -79,10 +79,9 @@ Rebuilds a pinned target from a local Dockerfile under the deterministic tag
   keeps the old replica serving; siblings keep rolling.
 - A `run-task` task def has ONE override target, its representative essential
   container; a pinned but uncovered image WARNs.
-- A same-stack ECR repository image with no state resolves to a `same-stack-ecr`
-  pin (#847), never a throw; `assertEcsTaskImagesResolvable` refuses an
-  uncovered one before any network exists. `--image-context` sets the build
-  context.
+- An image the resolver cannot resolve is deferred (#847, go-to-k/cdkd#8418),
+  never thrown; `assertEcsTaskImagesResolvable` refuses an uncovered one before
+  any network exists. `--image-context` sets the build context.
 
 ### `start-alb`
 

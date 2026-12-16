@@ -1623,10 +1623,12 @@ resolution tiers fire **before** the URI is fed to tier 2:
   [<Repo>, 'RepositoryUri']`, cdk-local needs the deployed physical
   repo name. Pass `--from-cfn-stack` (the stack must have been deployed
   via `cdk deploy`); cdk-local loads state, substitutes the physical
-  name, then routes through tier 2. Without state the image is a
-  pinned target `--image-override` (with `--image-context` for a
-  monorepo Dockerfile) can replace with a local build (issue #847);
-  left uncovered, the run stops before any container starts.
+  name, then routes through tier 2. Without state, or when the deployed
+  stack has no such repository, the image is a pinned target
+  `--image-override` (with `--image-context` for a monorepo Dockerfile)
+  can replace with a local build (issue #847); left uncovered, the run
+  stops before any container starts. Any other image cdk-local cannot
+  resolve is handled the same way.
 
 ### Env / Secrets substitution (`--from-cfn-stack`)
 
