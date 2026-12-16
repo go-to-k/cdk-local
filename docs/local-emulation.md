@@ -2586,7 +2586,9 @@ supplied Dockerfile, so `--from-cfn-stack` keeps wiring real
 DynamoDB / Secrets / SSM into the container while the application
 image is locally iterable. Under `--watch`, every reload re-runs
 `docker build` per covered Dockerfile (issue #262), then rolls each
-replica through the rebuild primitive — a source edit picked up by
+replica through the rebuild primitive (a target whose re-synthesized
+service or image can no longer run is reported and keeps its previous
+replicas instead, issue #1065) — a source edit picked up by
 the Dockerfile's `COPY` flips the content-addressed tag and the
 shadow boots against the freshly-built image. The Stage 1 picker /
 Stage 3 boot prompt are NOT re-fired (resolved once at boot); the

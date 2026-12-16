@@ -44,6 +44,7 @@ import {
 } from '../../../src/cli/commands/ecs-service-emulator.js';
 import { serviceStrategy } from '../../../src/cli/commands/local-start-service.js';
 import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
+import { resolveEcsServiceTarget } from '../../../src/local/ecs-service-resolver.js';
 import { getLogger } from '../../../src/utils/logger.js';
 
 const PUBLIC = 'public.ecr.aws/docker/library/nginx:latest';
@@ -137,7 +138,7 @@ describe('start-service refuses an uncoverable image before any shared resource 
     expect(createSharedSvcNetwork).not.toHaveBeenCalled();
   });
 
-  it('a covered representative passes the preflight and the boot reaches the shared network', async () => {
+  it('a covered representative passes the preflight; the build waits for the shared network', async () => {
     const dir = (await import('node:fs')).mkdtempSync(
       (await import('node:path')).join((await import('node:os')).tmpdir(), 'cdkl-1065-')
     );
@@ -149,8 +150,10 @@ describe('start-service refuses an uncoverable image before any shared resource 
         options({ imageOverride: [`S/Web=${dockerfile}`] })
       );
       expect(String(err)).toMatch(/boot stopped by the test/);
-      expect(runImageOverrideBuilds).toHaveBeenCalledTimes(1);
       expect(createSharedSvcNetwork).toHaveBeenCalledTimes(1);
+      // The build waits until after the shared network (and front-door), so a
+      // network or host-port failure surfaces before any build budget.
+      expect(runImageOverrideBuilds).not.toHaveBeenCalled();
     } finally {
       (await import('node:fs')).rmSync(dir, { recursive: true, force: true });
     }
@@ -169,14 +172,14 @@ describe('reloadImageRefusal (#1065)', () => {
       extraStateProviders: undefined,
       logger: getLogger(),
       overridden,
-      peek: (async () => service) as never,
+      peek: (async () => (service === undefined ? { error: 'PEEK-FAILED' } : { service })) as never,
     });
 
   it('names the reason when a re-synthesized image cannot run', async () => {
     const svc = task([
       { name: 'app', image: { kind: 'unresolved', unresolvedReason: 'APP-REASON' }, essential: true },
     ]);
-    expect(await refusal(svc, false)).toBe('APP-REASON');
+    expect((await refusal(svc, false)).refusal).toBe('APP-REASON');
   });
 
   it('lets an overridden representative through, but not its unresolvable sidecar', async () => {
@@ -184,15 +187,18 @@ describe('reloadImageRefusal (#1065)', () => {
       { name: 'app', image: { kind: 'unresolved', unresolvedReason: 'APP-REASON' }, essential: true },
       { name: 'side', image: { kind: 'unresolved', unresolvedReason: 'SIDE-REASON' }, essential: false },
     ]);
-    expect(await refusal(svc, true)).toBe('SIDE-REASON');
+    expect((await refusal(svc, true)).refusal).toBe('SIDE-REASON');
     const ok = task([
       { name: 'app', image: { kind: 'unresolved', unresolvedReason: 'APP-REASON' }, essential: true },
     ]);
-    expect(await refusal(ok, true)).toBeUndefined();
+    expect((await refusal(ok, true)).refusal).toBeUndefined();
+    expect((await refusal(ok, true)).service).toBe(ok);
   });
 
-  it('does not refuse when the service cannot be peeked (the roll surfaces it)', async () => {
-    expect(await refusal(undefined, false)).toBeUndefined();
+  it('refuses, naming the failure, when the re-synthesized service cannot be resolved', async () => {
+    expect((await refusal(undefined, false)).refusal).toMatch(
+      /re-synthesized service could not be resolved: PEEK-FAILED/
+    );
   });
 });
 
@@ -225,5 +231,92 @@ describe('reloadAllServices: an overridden service whose new sidecar cannot run 
     expect(runImageOverrideBuilds).not.toHaveBeenCalled();
     const text = warn.mock.calls.map((c) => String(c[0])).join('\n');
     expect(text).toMatch(/Reload of .*S\/Web.* refused; keeping the previous replica\(s\) serving\..*sidecar.* has an unparseable Image property/s);
+  });
+});
+
+describe('reloadAllServices with a live controller (#1065)', () => {
+  /** The controller of a service booted from `bootStack`. Its roll must not run. */
+  const liveController = (bootStack: StackInfo) => {
+    const service = resolveEcsServiceTarget('S/Web', [bootStack], undefined, {
+      suppressLoadBalancerWarning: true,
+    });
+    return new Proxy(
+      { service, runState: { replicas: [] } } as Record<string, unknown>,
+      {
+        get(t, k) {
+          if (k in t || typeof k === 'symbol' || k === 'then') return t[k as string];
+          throw new Error(`controller.${String(k)} was used: the roll ran`);
+        },
+      }
+    );
+  };
+  const reload = (
+    synthStack: StackInfo,
+    controller: unknown,
+    override: boolean,
+    info: ReturnType<typeof vi.fn>,
+    warn: ReturnType<typeof vi.fn>,
+    error: ReturnType<typeof vi.fn> = vi.fn()
+  ) =>
+    reloadAllServices({
+      perTarget: [{ boot: { target: 'S/Web' } as never, runState: {} as never, controller } as never],
+      synthesizer: { synthesize: async () => ({ stacks: [synthStack] }) } as never,
+      synthOpts: {} as never,
+      strategy: { resolveBoots: () => ({ boots: [{ target: 'S/Web' }], warnings: [] }) } as never,
+      resolvedTargets: ['S/Web'],
+      cloudMapIndexByStack: new Map(),
+      options: options(),
+      discovery: {} as never,
+      skipPull: true,
+      extraStateProviders: undefined,
+      profileCredsFile: undefined,
+      frontDoorByService: new Map(),
+      changedPaths: ['/app/src/index.js'],
+      imageOverrideTags: override ? new Map([['S/Web', 'cdkl-override-old:local']]) : new Map(),
+      imageOverrideMap: (override ? new Map([['S/Web', { dockerfile: '/app/Dockerfile' }]]) : new Map()) as never,
+      logger: { info, warn, error, debug: vi.fn() } as never,
+    });
+
+  it('an overridden target refused on reload is neither rebuilt nor rolled', async () => {
+    const warn = vi.fn();
+    const info = vi.fn();
+    const error = vi.fn();
+    await reload(
+      serviceStack([
+        { name: 'app', image: UNPARSEABLE, essential: true },
+        { name: 'sidecar', image: UNPARSEABLE, essential: false },
+      ]),
+      liveController(serviceStack([{ name: 'app', image: PUBLIC, essential: true }])),
+      true,
+      info,
+      warn,
+      error
+    );
+    // No roll was attempted: a roll would resolve the service and log a rejection.
+    expect(error).not.toHaveBeenCalled();
+    expect(runImageOverrideBuilds).not.toHaveBeenCalled();
+    const warns = warn.mock.calls.map((c) => String(c[0]));
+    expect(warns.filter((w) => /refused; keeping the previous replica/.test(w))).toHaveLength(1);
+    // The roll never touched the controller.
+    expect(warns.join('\n')).not.toMatch(/the roll ran/);
+    expect(info.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/Reload complete\./);
+  });
+
+  it('a pinned target whose re-synthesized sidecar cannot run is reported, not skipped as a no-op', async () => {
+    const warn = vi.fn();
+    const info = vi.fn();
+    await reload(
+      serviceStack([
+        { name: 'app', image: PUBLIC, essential: true },
+        { name: 'sidecar', image: UNPARSEABLE, essential: false },
+      ]),
+      liveController(serviceStack([{ name: 'app', image: PUBLIC, essential: true }])),
+      false,
+      info,
+      warn
+    );
+    const warns = warn.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(warns).toMatch(/refused; keeping the previous replica\(s\) serving\..*sidecar.* has an unparseable Image property/s);
+    expect(info.mock.calls.map((c) => String(c[0])).join('\n')).not.toMatch(/\(no-op\)/);
   });
 });

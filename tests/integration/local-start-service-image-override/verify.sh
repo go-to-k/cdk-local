@@ -456,7 +456,8 @@ fi
 rm -f "${LOG_FILE_NOOV}"
 # go-to-k/cdk-local#1065: refused BEFORE the shared network exists, not after
 # it was created and torn down again (a leftover check cannot see that).
-NOOV_EVENTS="$(docker events --since "${NOOV_SINCE}" --until "$(date +%s)" \
+# `--until` one second ahead: timestamps compare finer than seconds.
+NOOV_EVENTS="$(docker events --since "${NOOV_SINCE}" --until "$(( $(date +%s) + 1 ))" \
   --filter type=network --filter event=create --format '{{.Actor.Attributes.name}}')"
 if grep -qF "${NOOV_CLUSTER}-svc-" <<<"${NOOV_EVENTS}"; then
   echo "FAIL: the shared service network was created before the uncovered image was refused"

@@ -824,14 +824,14 @@ export async function runEcsServiceEmulator(
     // front-door (go-to-k/cdk-local#1065): it needs none of them, and it is
     // where a service image nothing covers is refused, so a refused run
     // creates nothing first.
-    const { tags: imageOverrideTags, overrides: imageOverrideMap } =
-      await resolveAndBuildImageOverrides({
-        perTarget: perTarget.map((pt) => pt.boot.target),
-        stacks,
-        options,
-        extraStateProviders,
-        logger,
-      });
+    const imageOverrideSelection = await selectImageOverrides({
+      perTarget: perTarget.map((pt) => pt.boot.target),
+      stacks,
+      options,
+      extraStateProviders,
+      logger,
+    });
+    throwIfStopping();
 
     const cloudMapIndexByStack = new Map<string, CloudMapIndex>();
     for (const stack of stacks) {
@@ -901,6 +901,13 @@ export async function runEcsServiceEmulator(
       frontDoorServers = built.servers;
       frontDoorByService = built.frontDoorByService;
     }
+
+    // The override builds (#238 stage 4) run here, after the shared
+    // credentials, network and front-door: a host-port bind or credential
+    // failure still surfaces before any docker build budget is spent.
+    const { tags: imageOverrideTags, overrides: imageOverrideMap } =
+      await buildImageOverrides(imageOverrideSelection);
+    throwIfStopping();
 
     // Boot every target SEQUENTIALLY so a first-target failure surfaces before
     // we burn docker budget on the rest.
@@ -1283,7 +1290,7 @@ export async function reloadAllServices(args: {
   const refusedOnReload = new Set<string>();
   for (const [target, entry] of imageOverrideMap.entries()) {
     if (reloadCancelled(signal, logger)) return;
-    const refusal = await reloadImageRefusal({
+    const preflight = await reloadImageRefusal({
       target,
       stacks,
       options,
@@ -1291,11 +1298,15 @@ export async function reloadAllServices(args: {
       logger,
       overridden: true,
     });
-    if (refusal !== undefined) {
-      warnReloadRefused(logger, target, refusal);
+    if (preflight.refusal !== undefined) {
+      warnReloadRefused(logger, target, preflight.refusal);
       refusedOnReload.add(target);
       continue;
     }
+    // The preflight loaded state: a signal during it must not start a build.
+    // The platform below reuses the preflight's peek, so no await is left
+    // between this check and the build.
+    if (reloadCancelled(signal, logger)) return;
     try {
       // #1038 — rebuild for the platform the re-synthesized task runs as.
       const oneTagMap = await runImageOverrideBuilds(
@@ -1310,6 +1321,8 @@ export async function reloadAllServices(args: {
               extraStateProviders,
               logger,
               livePlatform: livePlatformForTarget(perTarget, target, options.platform),
+              // The preflight's peek, so a reload peeks each target once.
+              peek: async () => preflight.service,
             }),
           ],
         ])
@@ -1470,7 +1483,7 @@ export async function reloadAllServices(args: {
       // go-to-k/cdk-local#1065 — the skip reads the RUNNING image; a
       // re-synthesized image that can no longer run is reported, not skipped
       // silently as a no-op.
-      const refusal = await reloadImageRefusal({
+      const { refusal } = await reloadImageRefusal({
         target: newBoot.target,
         stacks,
         options,
@@ -3458,29 +3471,47 @@ async function peekServiceForTarget(
   extraStateProviders: ExtraStateProviders | undefined,
   logger: ReturnType<typeof getLogger>
 ): Promise<ResolvedEcsService | undefined> {
-  const candidate = pickCandidateStack(target, stacks);
-  const stateProvider = createLocalStateProvider(
-    options,
-    candidate?.stackName ?? '',
-    await resolveCfnFallbackRegion(options, candidate?.region),
-    extraStateProviders,
-    { workload: UNNAMED_WORKLOAD }
-  );
+  const outcome = await peekServiceOutcome(target, stacks, options, extraStateProviders, logger);
+  return 'service' in outcome ? outcome.service : undefined;
+}
+
+/**
+ * {@link peekServiceForTarget} with the failure kept: `{ error }` when the
+ * service cannot be resolved (go-to-k/cdk-local#1065 reports it on a reload
+ * instead of treating it as "nothing to refuse").
+ */
+async function peekServiceOutcome(
+  target: string,
+  stacks: StackInfo[],
+  options: EcsServiceEmulatorOptions,
+  extraStateProviders: ExtraStateProviders | undefined,
+  logger: ReturnType<typeof getLogger>
+): Promise<{ service: ResolvedEcsService } | { error: string }> {
+  let stateProvider: ReturnType<typeof createLocalStateProvider> | undefined;
   try {
+    const candidate = pickCandidateStack(target, stacks);
+    stateProvider = createLocalStateProvider(
+      options,
+      candidate?.stackName ?? '',
+      await resolveCfnFallbackRegion(options, candidate?.region),
+      extraStateProviders,
+      { workload: UNNAMED_WORKLOAD }
+    );
     // Suppress the "needs deployed state" WARN here: this is a peek (its own
     // errors are DEBUG, below), and the real boot path emits the WARN once.
     const imageContext: EcsImageResolutionContext | undefined =
       await buildEcsImageResolutionContext(target, stacks, options, stateProvider, {
         suppressStateWarning: true,
       });
-    return resolveEcsServiceTarget(target, stacks, imageContext, {
-      suppressLoadBalancerWarning: true,
-    });
+    return {
+      service: resolveEcsServiceTarget(target, stacks, imageContext, {
+        suppressLoadBalancerWarning: true,
+      }),
+    };
   } catch (err) {
-    logger.debug(
-      `Service peek failed for ${displayStackName(target)}: ${err instanceof Error ? err.message : String(err)}.`
-    );
-    return undefined;
+    const error = err instanceof Error ? err.message : String(err);
+    logger.debug(`Service peek failed for ${displayStackName(target)}: ${error}.`);
+    return { error };
   } finally {
     if (stateProvider) stateProvider.dispose();
   }
@@ -3488,8 +3519,10 @@ async function peekServiceForTarget(
 
 /**
  * go-to-k/cdk-local#1065 — the reason a reload must not rebuild or roll
- * `target`, or `undefined`: the re-synthesized service (resolved with its own
- * state, as the roll would) has an image that cannot be resolved and that
+ * `target` (`refusal`, absent when it may), plus the peeked `service` so the
+ * caller reuses the one peek (for the rebuild platform). It refuses when the
+ * re-synthesized service (resolved with its own state, as the roll would)
+ * cannot be resolved at all, or has an image that cannot be resolved and that
  * the target's `--image-override` (`overridden`) does not replace. An
  * override covers the representative container only.
  *
@@ -3502,17 +3535,21 @@ export async function reloadImageRefusal(args: {
   extraStateProviders: ExtraStateProviders | undefined;
   logger: ReturnType<typeof getLogger>;
   overridden: boolean;
-  peek?: typeof peekServiceForTarget;
-}): Promise<string | undefined> {
-  const peek = args.peek ?? peekServiceForTarget;
-  const service = await peek(
+  peek?: typeof peekServiceOutcome;
+}): Promise<{ refusal?: string; service?: ResolvedEcsService }> {
+  const peek = args.peek ?? peekServiceOutcome;
+  const outcome = await peek(
     args.target,
     args.stacks,
     args.options,
     args.extraStateProviders,
     args.logger
   );
-  if (!service) return undefined;
+  // The roll would resolve the same service and fail the same way.
+  if ('error' in outcome) {
+    return { refusal: `The re-synthesized service could not be resolved: ${outcome.error}` };
+  }
+  const { service } = outcome;
   const representative =
     service.task.containers.find((c) => c.essential) ?? service.task.containers[0];
   try {
@@ -3520,9 +3557,9 @@ export async function reloadImageRefusal(args: {
       service.task,
       new Set(args.overridden && representative ? [representative.name] : [])
     );
-    return undefined;
+    return { service };
   } catch (err) {
-    return err instanceof Error ? err.message : String(err);
+    return { refusal: err instanceof Error ? err.message : String(err), service };
   }
 }
 
@@ -3590,13 +3627,39 @@ export async function reloadPlatformFor(args: {
  * @internal — exported for the go-to-k/cdkd#8418 unit rows only; not part of
  * the host surface.
  */
-export async function resolveAndBuildImageOverrides(args: {
+export async function resolveAndBuildImageOverrides(
+  args: ImageOverrideSelectArgs
+): Promise<{ tags: Map<string, string>; overrides: ImageOverrideMap }> {
+  return buildImageOverrides(await selectImageOverrides(args));
+}
+
+/** The arguments of {@link selectImageOverrides}. */
+export interface ImageOverrideSelectArgs {
   perTarget: string[];
   stacks: StackInfo[];
   options: EcsServiceEmulatorOptions;
   extraStateProviders: ExtraStateProviders | undefined;
   logger: ReturnType<typeof getLogger>;
-}): Promise<{ tags: Map<string, string>; overrides: ImageOverrideMap }> {
+}
+
+/** The covered Dockerfiles {@link buildImageOverrides} builds, per target. */
+export interface ImageOverrideSelection {
+  overrides: ImageOverrideMap;
+  platformByTarget: Map<string, string | undefined>;
+}
+
+/**
+ * The selection half of {@link resolveAndBuildImageOverrides}: the peek, flag
+ * parsing, the boot prompt, the orphan check, the image refusal and
+ * `--strict-overrides`. It builds nothing and needs no credential, network or
+ * front-door, so the boot runs it before any of those (go-to-k/cdk-local#1065)
+ * and builds later.
+ *
+ * @internal
+ */
+export async function selectImageOverrides(
+  args: ImageOverrideSelectArgs
+): Promise<ImageOverrideSelection> {
   const { perTarget, stacks, options, extraStateProviders, logger } = args;
 
   // Issue #242 / N1 — collect every target's resolved service first,
@@ -3665,7 +3728,7 @@ export async function resolveAndBuildImageOverrides(args: {
     // whose image cannot be resolved (a sidecar's, behind a CDK-asset
     // representative) refuses now, before any target boots.
     for (const { service } of resolvedForPeek) assertEcsTaskImagesResolvable(service.task);
-    return { tags: new Map(), overrides: new Map() };
+    return { overrides: new Map(), platformByTarget: new Map() };
   }
 
   // Resolve overrides — picker prompts + boot prompt fire here when in
@@ -3711,7 +3774,7 @@ export async function resolveAndBuildImageOverrides(args: {
     pinnedTargets.filter((t) => !overrides.has(t))
   );
 
-  if (overrides.size === 0) return { tags: new Map(), overrides: new Map() };
+  if (overrides.size === 0) return { overrides: new Map(), platformByTarget: new Map() };
 
   // Build every covered Dockerfile. Per-build progress goes to stderr
   // via the docker-runner's streamLive path; the per-target
@@ -3734,6 +3797,20 @@ export async function resolveAndBuildImageOverrides(args: {
       resolveEcsTaskPlatform(service.task, options.platform),
     ])
   );
+  return { overrides, platformByTarget };
+}
+
+/**
+ * The build half of {@link resolveAndBuildImageOverrides}: `docker build`s
+ * every covered Dockerfile and returns the per-target local tags.
+ *
+ * @internal
+ */
+export async function buildImageOverrides(
+  selection: ImageOverrideSelection
+): Promise<{ tags: Map<string, string>; overrides: ImageOverrideMap }> {
+  const { overrides, platformByTarget } = selection;
+  if (overrides.size === 0) return { tags: new Map(), overrides };
   const tags = await runImageOverrideBuilds(overrides, platformByTarget);
   return { tags, overrides };
 }
