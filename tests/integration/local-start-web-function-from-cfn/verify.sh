@@ -280,6 +280,8 @@ echo "${BODY}" | grep -qF "\"getattValue\":\"${ROLE_ARN}\"" || fail "GetAtt not 
 echo "${BODY}" | grep -q '"staticValue":"always-the-same"' || fail "literal env regressed: ${BODY}"
 grep -q 'could not substitute env var GETATT_VALUE' "${OUT_FILE}" \
   && fail "GETATT_VALUE was dropped although the role's Arn reads back"
+WHO="$(curl -s --max-time 20 "http://127.0.0.1:$((PORT + 1))/whoami")"
+echo "${WHO}" | grep -q "assumed-role/${ROLE_NAME}/" && fail "the execution role was assumed without --assume-role: ${WHO}"
 echo "[verify]   ${BODY}"
 CFN_PID="${CDKL_PID}"
 stop_server

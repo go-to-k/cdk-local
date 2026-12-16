@@ -337,3 +337,28 @@ describe('read-back edges (#1063 review)', () => {
   });
 });
 
+describe('sensitive-parameter Ref sinks (#1063 round 2)', () => {
+  it('a {{resolve:}} built from a sensitive parameter is unresolved, sync and async', async () => {
+    const value = { 'Fn::Sub': '{{resolve:secretsmanager:${PwArn}:SecretString:password}}' };
+    const context = {
+      resources: {},
+      parameters: { PwArn: 'arn:aws:secretsmanager:us-east-1:1:secret:db-AbCdEf' },
+      sensitiveParameters: new Set(['PwArn']),
+    };
+    const sync = substituteEnvVarsFromState({ PASSWORD: value }, context);
+    expect(sync.env['PASSWORD']).toBeUndefined();
+    expect(sync.audit.unresolved[0]!.reason).toMatch(/dynamic reference/);
+    const async_ = await substituteEnvVarsFromStateAsync({ PASSWORD: value }, context);
+    expect(async_.env['PASSWORD']).toBeUndefined();
+    expect(async_.audit.unresolved[0]!.reason).toMatch(/dynamic reference/);
+    // A non-sensitive parameter still builds the token for the dynamic-reference pass.
+    const plain = substituteEnvVarsFromState(
+      { PASSWORD: value },
+      { ...context, sensitiveParameters: new Set<string>() }
+    );
+    expect(plain.env['PASSWORD']).toBe(
+      '{{resolve:secretsmanager:arn:aws:secretsmanager:us-east-1:1:secret:db-AbCdEf:SecretString:password}}'
+    );
+  });
+});
+

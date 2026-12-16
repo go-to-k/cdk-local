@@ -26,6 +26,7 @@ const runTask = await import('../../../src/cli/commands/local-run-task.js');
 const service = await import('../../../src/cli/commands/ecs-service-emulator.js');
 const { resolveNestedStackParameters } = await import('../../../src/local/nested-stack-state.js');
 const agentcore = await import('../../../src/cli/commands/local-invoke-agentcore.js');
+const { buildContainerSpec } = await import('../../../src/cli/commands/local-start-api.js');
 
 const QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/q';
 const QUEUE_ARN = 'arn:aws:sqs:us-east-1:123456789012:q';
@@ -338,6 +339,126 @@ describe('mixed mode: the shared ECS state skips containers routed apart (#1063)
       expect(shared.resolveAttribute).not.toHaveBeenCalled();
     } finally {
       setAwsEmulatorServiceRouting(undefined);
+    }
+  });
+});
+
+describe('start-api buildContainerSpec (#1063)', () => {
+  it('substitutes the env from envResources, the read-back copy, not state.resources', async () => {
+    const { rmSync } = await import('node:fs');
+    const inlineTmpDirs = new Set<string>();
+    const stack = {
+      stackName: 'S',
+      displayName: 'S',
+      artifactId: 'S',
+      dependencyNames: [],
+      region: 'us-east-1',
+      template: {
+        Resources: {
+          Queue: { Type: 'AWS::SQS::Queue' },
+          Fn: {
+            Type: 'AWS::Lambda::Function',
+            Properties: {
+              Runtime: 'nodejs20.x',
+              Handler: 'index.handler',
+              Code: { ZipFile: 'exports.handler = () => {};' },
+              Environment: { Variables: { QUEUE_ARN: { 'Fn::GetAtt': ['Queue', 'Arn'] } } },
+            },
+          },
+        },
+      },
+    } as unknown as StackInfo;
+    const loaded = {
+      Queue: { physicalId: QUEUE_URL, resourceType: 'AWS::SQS::Queue', properties: {}, attributes: {} },
+    };
+    const stateByStack = new Map([
+      [
+        'S',
+        {
+          region: 'us-east-1',
+          state: { version: 1, stackName: 'S', resources: loaded, outputs: {}, lastModified: 0 },
+          envResources: { Queue: { ...loaded.Queue, attributes: { Arn: QUEUE_ARN } } },
+        },
+      ],
+    ]);
+    try {
+      const spec = await buildContainerSpec({
+        logicalId: 'Fn',
+        stacks: [stack],
+        overrides: undefined,
+        assumeRole: undefined,
+        containerHost: '127.0.0.1',
+        stsRegion: 'us-east-1',
+        inlineTmpDirs,
+        layerTmpDirs: new Set(),
+        stateByStack,
+        skipPull: true,
+      } as never);
+      expect(spec.env['QUEUE_ARN']).toBe(QUEUE_ARN);
+    } finally {
+      for (const d of inlineTmpDirs) rmSync(d, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('start-service builder: the shared read-back is scoped to the target (#1063)', () => {
+  it('reads only the target service task definition', async () => {
+    const provider = cfnProvider();
+    const s = ecsStack();
+    s.template.Resources!['Other'] = {
+      Type: 'AWS::ECS::TaskDefinition',
+      Properties: {
+        ContainerDefinitions: [
+          { Name: 'o', Image: 'x', Environment: [{ Name: 'N', Value: { 'Fn::GetAtt': ['Queue', 'QueueName'] } }] },
+        ],
+      },
+    };
+    s.template.Resources!['Svc'] = {
+      Type: 'AWS::ECS::Service',
+      Properties: { TaskDefinition: { Ref: 'TaskDef' } },
+    };
+    await service.buildEcsImageResolutionContext('Stack:Svc', [s], {} as never, provider);
+    expect(provider.resolveAttribute.mock.calls.map((c) => `${c[0]}.${c[3]}`)).toEqual(['Queue.Arn']);
+  });
+});
+
+describe('nested stack parameters: a {{resolve:}} built from a sensitive parent value', () => {
+  it('is dropped, not handed to the child as its token', async () => {
+    const { getLogger } = await import('../../../src/utils/logger.js');
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    try {
+      const provider = {
+        ...cfnProvider(),
+        resolveTemplateSsmParameters: vi.fn(async () => ({
+          values: { PwArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:db-AbCdEf' },
+          secureStringLogicalIds: ['PwArn'],
+        })),
+      };
+      const parent = {
+        stackName: 'Parent',
+        region: 'us-east-1',
+        template: { Parameters: { PwArn: { Type: 'String' } }, Resources: {} },
+      } as unknown as StackInfo;
+      const child = {
+        stackName: 'ParentChild',
+        region: 'us-east-1',
+        template: { Resources: {} },
+        nestedStack: {
+          logicalId: 'Child',
+          parentStackName: 'Parent',
+          parameters: {
+            Pw: { 'Fn::Sub': '{{resolve:secretsmanager:${PwArn}:SecretString:password}}' },
+            Arn: { Ref: 'PwArn' },
+          },
+        },
+      } as unknown as StackInfo;
+      const out = await resolveNestedStackParameters(child, parent, provider);
+      expect(out.values).toEqual({
+        Arn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:db-AbCdEf',
+      });
+      expect(out.secureStringLogicalIds).toEqual(['Arn']);
+    } finally {
+      warn.mockRestore();
     }
   });
 });

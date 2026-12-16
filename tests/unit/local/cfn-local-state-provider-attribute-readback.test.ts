@@ -233,6 +233,22 @@ describe('CfnLocalStateProvider.resolveAttribute', () => {
     p.dispose();
   });
 
+  it('retries a throttled DescribeType instead of caching the failure', async () => {
+    cfnSend
+      .mockRejectedValueOnce(Object.assign(new Error('Rate exceeded'), { name: 'Throttling' }))
+      .mockResolvedValueOnce(describeType(['/properties/QueueUrl']));
+    ccSend.mockResolvedValue(model({ Arn: QUEUE_ARN }));
+    const p = provider();
+    expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
+      reason: expect.stringMatching(/DescribeType failed: .*Throttling/),
+    });
+    expect(await p.resolveAttribute('Q', 'AWS::SQS::Queue', QUEUE_URL, 'Arn')).toEqual({
+      value: QUEUE_ARN,
+    });
+    expect(cfnSend).toHaveBeenCalledTimes(2);
+    p.dispose();
+  });
+
   it('caches a deterministic skip (no retry of a composite identifier)', async () => {
     cfnSend.mockResolvedValue(describeType(['/properties/A', '/properties/B']));
     const p = provider();

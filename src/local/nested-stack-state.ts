@@ -6,7 +6,11 @@ import { displayIdent, displayStackName } from '../utils/ident-display.js';
 import type { LocalStateProvider } from './local-state-provider.js';
 import { isSecretCapableGetAtt } from './secret-attributes.js';
 import type { ResolvedSsmParameters } from './ssm-parameter-resolver.js';
-import { substituteAgainstStateAsync, type SubstitutionContext } from './state-resolver.js';
+import {
+  substituteAgainstStateAsync,
+  templateSpellsDynamicReference,
+  type SubstitutionContext,
+} from './state-resolver.js';
 import { deployedFillMayBeSecret } from './dynamic-reference-resolver.js';
 import { prefetchStateAttributes } from './state-attribute-readback.js';
 
@@ -141,12 +145,17 @@ export async function resolveNestedStackParameters(
       unresolved.push(name);
       continue;
     }
+    const sensitive = consumedSensitive || carriesSecret(value, parentResources);
+    // A `{{resolve:...}}` built from a sensitive value would reach the child
+    // as its token (the child skips a sensitive value's dynamic-reference
+    // pass): dropped like an unresolved one, as `resolveWithSensitivity` does
+    // for a value substituted directly (go-to-k/cdk-local#1063).
+    if (sensitive && templateSpellsDynamicReference(value)) {
+      unresolved.push(name);
+      continue;
+    }
     out.values[name] = String(result.value);
-    if (
-      consumedSensitive ||
-      carriesSecret(value, parentResources) ||
-      deployedFillMayBeSecret(value, parent.template)
-    ) {
+    if (sensitive || deployedFillMayBeSecret(value, parent.template)) {
       out.secureStringLogicalIds.push(name);
     }
   }

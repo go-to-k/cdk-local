@@ -1429,29 +1429,42 @@ export function resolveWithSensitivity(
 ): { result: StateSubstitutionResult; consumedSensitive: boolean } {
   // A credential attribute read from state (an IAM SecretAccessKey, an IVS
   // stream key, ...) is as sensitive as a SecureString (go-to-k/cdk-local#1058).
-  const readsSecret = readsSecretCapableAttribute(value, context.resources);
-  if (!context.sensitiveParameters || context.sensitiveParameters.size === 0) {
-    return {
-      result: withoutSecretBuiltReference(substituteAgainstState(value, context), readsSecret),
-      consumedSensitive: readsSecret,
-    };
-  }
-  let consumedSensitive = readsSecret;
-  const keyContext: SubstitutionContext = {
-    ...context,
-    onSensitiveParameterConsumed: () => {
-      consumedSensitive = true;
-    },
-  };
+  let consumedSensitive = readsSecretCapableAttribute(value, context.resources);
+  const keyContext: SubstitutionContext =
+    !context.sensitiveParameters || context.sensitiveParameters.size === 0
+      ? context
+      : {
+          ...context,
+          onSensitiveParameterConsumed: () => {
+            consumedSensitive = true;
+          },
+        };
+  const sub = substituteAgainstState(value, keyContext);
   return {
-    result: withoutSecretBuiltReference(substituteAgainstState(value, keyContext), readsSecret),
+    result: withoutSensitiveBuiltReference(value, sub, consumedSensitive),
     consumedSensitive,
   };
 }
 
 /**
- * A value built from a secret-capable attribute (a nested stack output, ...)
- * that came out as a CloudFormation dynamic reference
+ * The ONE sensitivity predicate every sink that must not receive a secret
+ * consults (go-to-k/cdk-local#1063): whether `value`, substituted against
+ * `context`, reads a secret-capable `Fn::GetAtt` OR a sensitive parameter (a
+ * decrypted SecureString, a nested stack parameter its parent passed a
+ * secret through) — the same verdict {@link resolveWithSensitivity} gives,
+ * returned with the substitution so a caller never judges one source alone.
+ */
+export function substituteWithSensitivity(
+  value: unknown,
+  context: SubstitutionContext
+): { result: StateSubstitutionResult; sensitive: boolean } {
+  const { result, consumedSensitive } = resolveWithSensitivity(value, context);
+  return { result, sensitive: consumedSensitive };
+}
+
+/**
+ * A sensitive value (built from a secret-capable attribute or a sensitive
+ * parameter) that came out as a CloudFormation dynamic reference
  * (`{{resolve:secretsmanager:<nested output ARN>:...}}`) is reported
  * unresolved rather than served (go-to-k/cdk-local#1063): it is sensitive, so
  * the dynamic-reference pass skips it and the container would get the token.
@@ -1460,12 +1473,17 @@ export function resolveWithSensitivity(
  * the deployed function's resolved value; elsewhere it is dropped with this
  * reason.
  */
-function withoutSecretBuiltReference(
+function withoutSensitiveBuiltReference(
+  template: unknown,
   result: StateSubstitutionResult,
-  readsSecret: boolean
+  sensitive: boolean
 ): StateSubstitutionResult {
   if (
-    readsSecret &&
+    sensitive &&
+    // The TEMPLATE spells the reference around the sensitive part. A
+    // sensitive value that merely contains `{{resolve:` text (a SecureString's
+    // own plaintext, `Ref`-ed whole) is served verbatim, as before.
+    templateSpellsDynamicReference(template) &&
     result.kind === 'literal' &&
     typeof result.value === 'string' &&
     result.value.includes('{{resolve:')
@@ -1473,11 +1491,24 @@ function withoutSecretBuiltReference(
     return {
       kind: 'unresolved',
       reason:
-        'it builds a CloudFormation dynamic reference ({{resolve:...}}) from an attribute that is or may be a ' +
+        'it builds a CloudFormation dynamic reference ({{resolve:...}}) from a value that is or may be a ' +
         'secret, which is not resolved locally; override it via --env-vars',
     };
   }
   return result;
+}
+
+/**
+ * Whether a template value's own text (a literal string, a `Fn::Sub`
+ * template, a `Fn::Join` element) spells a `{{resolve:` dynamic reference.
+ */
+export function templateSpellsDynamicReference(node: unknown): boolean {
+  if (typeof node === 'string') return node.includes('{{resolve:');
+  if (Array.isArray(node)) return node.some(templateSpellsDynamicReference);
+  if (node !== null && typeof node === 'object') {
+    return Object.values(node as Record<string, unknown>).some(templateSpellsDynamicReference);
+  }
+  return false;
 }
 
 /**
@@ -1490,34 +1521,28 @@ export async function resolveWithSensitivityAsync(
   value: unknown,
   context: SubstitutionContext
 ): Promise<{ result: StateSubstitutionResult; consumedSensitive: boolean }> {
-  const readsSecret = readsSecretCapableAttribute(value, context.resources);
-  if (
+  let consumedSensitive = readsSecretCapableAttribute(value, context.resources);
+  // A parameter counts only when consumed; a dynamic reference resolved at the
+  // cross-stack boundary marks the value sensitive but is plaintext by then,
+  // so it never trips the token guard.
+  let parameterSensitive = consumedSensitive;
+  const keyContext: SubstitutionContext =
     (!context.sensitiveParameters || context.sensitiveParameters.size === 0) &&
     !context.resolveDynamicReferences
-  ) {
-    return {
-      result: withoutSecretBuiltReference(
-        await substituteAgainstStateAsync(value, context),
-        readsSecret
-      ),
-      consumedSensitive: readsSecret,
-    };
-  }
-  let consumedSensitive = readsSecret;
-  const keyContext: SubstitutionContext = {
-    ...context,
-    onSensitiveParameterConsumed: () => {
-      consumedSensitive = true;
-    },
-    onDynamicReferenceResolved: () => {
-      consumedSensitive = true;
-    },
-  };
+      ? context
+      : {
+          ...context,
+          onSensitiveParameterConsumed: () => {
+            consumedSensitive = true;
+            parameterSensitive = true;
+          },
+          onDynamicReferenceResolved: () => {
+            consumedSensitive = true;
+          },
+        };
+  const sub = await substituteAgainstStateAsync(value, keyContext);
   return {
-    result: withoutSecretBuiltReference(
-      await substituteAgainstStateAsync(value, keyContext),
-      readsSecret
-    ),
+    result: withoutSensitiveBuiltReference(value, sub, parameterSensitive),
     consumedSensitive,
   };
 }

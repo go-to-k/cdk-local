@@ -47,35 +47,28 @@ echo "[verify] region=${REGION} stack=${STACK}"
 OUT_FILE=""
 ARGV_LOG=""
 WE_CREATED_STACK=0
-# The cdkl-* containers / networks present before this run's first cdkl
-# command: cleanup removes only ones created after it, never another
-# session's (empty until then, so a pre-flight abort removes nothing).
-PRE_CONTAINERS=""
-PRE_NETWORKS=""
-CDKL_STARTED=0
-snapshot_docker() {
-  PRE_CONTAINERS=$(docker ps -aq --filter "name=cdkl-" | sort)
-  PRE_NETWORKS=$(docker network ls -q --filter "name=cdkl-task-" | sort)
-  CDKL_STARTED=1
-}
-remove_new_docker() {
-  [ "${CDKL_STARTED}" -eq 1 ] || return 0
-  comm -13 <(printf '%s\n' "${PRE_CONTAINERS}") <(docker ps -aq --filter "name=cdkl-" | sort) \
+# Every container / network this run's cdkl commands create, by name, as
+# recorded by the CDK_DOCKER shim (docker-argv-log.sh): cleanup removes exactly
+# these, never another session's `cdkl-*` resources.
+CREATED_LOG=""
+remove_created_docker() {
+  [ -n "${CREATED_LOG}" ] && [ -f "${CREATED_LOG}" ] || return 0
+  awk '$1 == "container" { print $2 }' "${CREATED_LOG}" | sort -u \
     | xargs -r docker rm -f >/dev/null 2>&1 || true
-  comm -13 <(printf '%s\n' "${PRE_NETWORKS}") <(docker network ls -q --filter "name=cdkl-task-" | sort) \
+  awk '$1 == "network" { print $2 }' "${CREATED_LOG}" | sort -u \
     | xargs -r docker network rm >/dev/null 2>&1 || true
 }
 cleanup() {
   rc=$?
   # Once: an INT / TERM cleanup's own exit must not re-run it on EXIT.
   trap - EXIT INT TERM
-  remove_new_docker
+  remove_created_docker
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then
     echo "[verify] cleanup: cdk destroy (exit ${rc})"
     (cd "${TEST_DIR}" && cdk destroy "${STACK}" --force --region "${REGION}" \
       --no-version-reporting --no-asset-metadata --no-path-metadata) || true
   fi
-  rm -f "${OUT_FILE}" "${ARGV_LOG}"
+  rm -f "${OUT_FILE}" "${ARGV_LOG}" "${CREATED_LOG}"
   exit "${rc}"
 }
 trap cleanup EXIT INT TERM
@@ -143,11 +136,12 @@ echo "[verify]   queue=${QUEUE_NAME}"
 
 OUT_FILE=$(mktemp)
 ARGV_LOG=$(mktemp)
+CREATED_LOG=$(mktemp)
+export INTEG_CREATED_LOG="${CREATED_LOG}"
 
 echo "[verify] step 5: cdkl invoke — the Lambda env GetAtts are read back"
-snapshot_docker
 rc=0
-${CLI} invoke "${STACK}/Fn" --from-cfn-stack --no-pull --verbose >"${OUT_FILE}" 2>&1 || rc=$?
+CDK_DOCKER="${TEST_DIR}/docker-argv-log.sh" ${CLI} invoke "${STACK}/Fn" --from-cfn-stack --no-pull --verbose >"${OUT_FILE}" 2>&1 || rc=$?
 [ "${rc}" -eq 0 ] || fail "invoke exited ${rc}"
 grep -qF "\"queueArn\":\"${QUEUE_ARN}\"" "${OUT_FILE}" || fail "QUEUE_ARN is not the deployed queue ARN"
 grep -qF "\"queueName\":\"${QUEUE_NAME}\"" "${OUT_FILE}" || fail "QUEUE_NAME is not the deployed queue name"

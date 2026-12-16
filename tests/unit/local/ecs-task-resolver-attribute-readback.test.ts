@@ -213,7 +213,7 @@ describe('prefetchEcsStateAttributes + resolveEcsTaskTarget (#1063)', () => {
     } catch (err) {
       message = (err as Error).message;
     }
-    expect(message).toMatch(/Host\.SourcePath reads an attribute that is or may be a secret/);
+    expect(message).toMatch(/Host\.SourcePath is built from a value that is or may be a secret/);
     expect(message).not.toContain('nested-secret-token');
   });
 

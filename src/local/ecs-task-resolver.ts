@@ -20,10 +20,9 @@ import {
 } from './intrinsic-image.js';
 import {
   containsCrossStackIntrinsic,
-  substituteAgainstState,
-  substituteAgainstStateAsync,
   resolveWithSensitivity,
   resolveWithSensitivityAsync,
+  substituteWithSensitivity,
   type CrossStackResolver,
   type StateSubstitutionResult,
   type SubstitutionContext,
@@ -1130,13 +1129,9 @@ function parseContainerDefinition(
       // parameters; without it, drop the secret and warn — the user's
       // workaround is `fromSecretCompleteArn` (literal ARN at synth time).
       if (subContext) {
-        const sub = substituteAgainstState(valueFromRaw, subContext);
+        const { result: sub, sensitive } = substituteWithSensitivity(valueFromRaw, subContext);
         if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
-          const refused = secretCapableValueFromReason(
-            valueFromRaw,
-            subContext.resources,
-            sub.value
-          );
+          const refused = sensitiveValueFromReason(sensitive, sub.value);
           if (refused !== undefined) {
             droppedSecretKeys.push({ key: sName, reason: refused });
             continue;
@@ -1427,20 +1422,17 @@ function isSecretPointerArn(value: string): boolean {
 
 /**
  * Why a `Secrets` `ValueFrom` that resolved to `value` is refused, or
- * `undefined` to keep it (go-to-k/cdk-local#1063). A `ValueFrom` read from a
- * secret-capable attribute (a nested stack output, a custom resource's) is
- * kept only when it is a Secrets Manager / SSM ARN, a pointer: anything else
- * may be the secret itself, which the secrets resolver would echo in its
- * error. The reason never quotes the value.
+ * `undefined` to keep it (go-to-k/cdk-local#1063). A `ValueFrom` built from a
+ * sensitive value ({@link substituteWithSensitivity}: a secret-capable
+ * attribute such as a nested stack output, or a sensitive parameter) is kept
+ * only when it is a Secrets Manager / SSM ARN, a pointer: anything else may be
+ * the secret itself, which the secrets resolver would echo in its error. The
+ * reason never quotes the value.
  */
-function secretCapableValueFromReason(
-  raw: unknown,
-  resources: SubstitutionContext['resources'],
-  value: string
-): string | undefined {
-  if (!readsSecretCapableAttribute(raw, resources) || isSecretPointerArn(value)) return undefined;
+function sensitiveValueFromReason(sensitive: boolean, value: string): string | undefined {
+  if (!sensitive || isSecretPointerArn(value)) return undefined;
   return (
-    'its ValueFrom reads an attribute that is or may be a secret and did not resolve to a ' +
+    'its ValueFrom is built from a value that is or may be a secret and did not resolve to a ' +
     'Secrets Manager or SSM parameter ARN, so it is not used (the value is not shown)'
   );
 }
@@ -1968,15 +1960,16 @@ function resolveVolumeSourcePath(
     );
   }
   // A host path lands on the `docker run -v` argv and in this module's
-  // messages: one read from a secret-capable attribute is refused, as an argv
-  // element's is (go-to-k/cdk-local#1063).
-  if (readsSecretCapableAttribute(raw, subContext.resources)) {
+  // messages: one built from a sensitive value (a secret-capable attribute or
+  // a sensitive parameter) is refused, as an argv element's is
+  // (go-to-k/cdk-local#1063). The value is never quoted.
+  const { result: sub, sensitive } = substituteWithSensitivity(raw, subContext);
+  if (sensitive) {
     throw new EcsTaskResolutionError(
-      `Task ${displayIdent(taskLogicalId)} Volumes[${idx}] ${displayIdent(volumeName)} Host.SourcePath reads an ` +
-        'attribute that is or may be a secret, which would put it on the docker run command line; use a literal path.'
+      `Task ${displayIdent(taskLogicalId)} Volumes[${idx}] ${displayIdent(volumeName)} Host.SourcePath is built ` +
+        'from a value that is or may be a secret, which would put it on the docker run command line; use a literal path.'
     );
   }
-  const sub = substituteAgainstState(raw, subContext);
   if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
     return sub.value;
   }
@@ -2182,7 +2175,10 @@ function resolveRoleArn(
   // as the existing Ref-to-missing-resource path.
   if ('Fn::Join' in obj || 'Fn::Sub' in obj) {
     if (!subContext) return {};
-    const sub = substituteAgainstState(value, subContext);
+    // A role ARN is printed (the assume line, its errors): one built from a
+    // sensitive value is not used (go-to-k/cdk-local#1063).
+    const { result: sub, sensitive } = substituteWithSensitivity(value, subContext);
+    if (sensitive) return {};
     if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
       return { arn: sub.value };
     }
@@ -2483,7 +2479,10 @@ export async function applyCrossStackResolverToTask(
           ownState ? withContainerState(secretContext, ownState) : secretContext,
           producerSecrets
         );
-        const sub = await substituteAgainstStateAsync(valueFromRaw, watched.context);
+        const { result: sub, consumedSensitive } = await resolveWithSensitivityAsync(
+          valueFromRaw,
+          watched.context
+        );
         // A producer's secret is no ARN, and the secrets resolver would name it
         // in its lookup line: it stays dropped, with this reason (go-to-k/cdkd#6339).
         // A value that could not be checked but IS a well-formed Secrets
@@ -2507,11 +2506,7 @@ export async function applyCrossStackResolverToTask(
           continue;
         }
         if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
-          const refused = secretCapableValueFromReason(
-            valueFromRaw,
-            watched.context.resources,
-            sub.value
-          );
+          const refused = sensitiveValueFromReason(consumedSensitive, sub.value);
           if (refused !== undefined) {
             redropSecret(task, container, containerName, sName, refused);
             continue;
