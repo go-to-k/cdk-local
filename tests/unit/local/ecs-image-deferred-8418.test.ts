@@ -51,7 +51,7 @@ const SAME_STACK = /references same-stack ECR repository .*Repo.*--image-overrid
 const UNSUPPORTED_JOIN = /unsupported Fn::Join Image shape/;
 /** A loaded state with no record of the repository names that, not the shape. */
 const NOT_DEPLOYED =
-  /references same-stack ECR repository .*Repo.* via Fn::Join.*has no record of the repository.*deploy the stack.*--image-override/s;
+  /references same-stack ECR repository .*Repo.* via Fn::Join.*has no record of the repository — deploy the stack if the repository is missing.*--image-override/s;
 const PSEUDO = /references AWS pseudo parameters/;
 const PLACEHOLDER = /unresolved \$\{\.\.\.\} placeholders/;
 const UNPARSEABLE = /unparseable Image property/;
@@ -255,4 +255,39 @@ describe('an overridden container never needs its original image (go-to-k/cdkd#8
       );
     }
   );
+
+  it.each([
+    ['base lacks the repository, the container record has it', false, true],
+    ['base has the repository, the container record lacks it', true, false],
+  ] as const)(
+    'mixed mode: the image follows the stack-level record (%s)',
+    async (_n, baseHasRepo, ownHasRepo) => {
+      const repoRecord = {
+        Repo: {
+          physicalId: 'repo',
+          resourceType: 'AWS::ECR::Repository',
+          properties: {},
+          attributes: { Arn: 'arn:aws:ecr:us-east-1:123456789012:repository/repo' },
+          dependencies: [],
+        },
+      };
+      const base = provider(record({ realSideLogicalIds: [], ...(baseHasRepo && { resources: repoRecord }) }));
+      const own = provider(record({ realSideLogicalIds: [], ...(ownHasRepo && { resources: repoRecord }) }));
+      const stack = stackFor([{ name: 'app', image: fromEcrRepositoryJoin('Repo') }]);
+      const context = await runTask.buildEcsImageResolutionContext(
+        stack,
+        base as never,
+        { region: 'us-east-1' } as never,
+        (() => own) as never
+      );
+      const task = resolveEcsTaskTarget('S:TD', [stack], context);
+      if (baseHasRepo) {
+        expect(task.containers[0]!.image.kind).toBe('ecr');
+      } else {
+        expect(() => assertEcsTaskImagesResolvable(task)).toThrow(NOT_DEPLOYED);
+        expect(() => assertEcsTaskImagesResolvable(task, new Set(['app']))).not.toThrow();
+      }
+    }
+  );
 });
+

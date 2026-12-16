@@ -284,7 +284,7 @@ describe('resolveAgentCoreTarget — unresolvable container URI', () => {
     );
     const imageContext = { stateResources: {} };
     expect(() => resolveAgentCoreTarget('ChatAgent', [stack], imageContext)).toThrow(
-      /references same-stack ECR repository MyRepo via Fn::Join\. The loaded stack state has no record of the repository, so it is not deployed yet — deploy the stack to create it/
+      /references same-stack ECR repository MyRepo via Fn::Join\. The loaded stack state has no record of the repository — deploy the stack if the repository is missing, or check that the selected state source reads it/
     );
     expect(() => resolveAgentCoreTarget('ChatAgent', [stack], imageContext)).not.toThrow(
       /unsupported|without state/

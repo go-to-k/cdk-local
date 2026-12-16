@@ -162,14 +162,22 @@ export function contextForContainer(
  * ContainerImage.fromAsset, or pin a public image.").
  */
 export function formatStateRemedy(context: ImageResolutionContext | undefined): string {
-  return formatStateRemedyText(context);
+  if (context?.stateLoadFailureMessage) {
+    return (
+      `the state-source attempt failed: ${context.stateLoadFailureMessage}; ` +
+      'verify the stack name (try --from-cfn-stack <deployed-name> if it differs ' +
+      'from the synthesized name) and that --region / --profile target the right account'
+    );
+  }
+  return 'pass --from-cfn-stack to load the deployed stack state';
 }
 
 /**
  * go-to-k/cdkd#8418 — the clause naming why a same-stack ECR repository has no
  * URI, and the next step: with a state loaded that has no record of the
- * repository, the repository is not deployed yet; with no state, a state
- * source is missing ({@link formatStateRemedy}). `cliName` is the host's
+ * repository, it is missing from the deployed stack or from what the state
+ * source read (a mixed-mode or host state can be partial); with no state, a
+ * state source is missing ({@link formatStateRemedy}). `cliName` is the host's
  * command name. No trailing punctuation, so callers append their
  * alternatives.
  */
@@ -180,22 +188,11 @@ export function formatSameStackRepoGap(
 ): string {
   if (context?.stateResources && !Object.hasOwn(context.stateResources, repoLogicalId)) {
     return (
-      'The loaded stack state has no record of the repository, so it is not deployed yet — ' +
-      'deploy the stack to create it'
+      'The loaded stack state has no record of the repository — deploy the stack if the ' +
+      'repository is missing, or check that the selected state source reads it'
     );
   }
   return `${cliName} cannot resolve the repository URI without state — ${formatStateRemedy(context)}`;
-}
-
-function formatStateRemedyText(context: ImageResolutionContext | undefined): string {
-  if (context?.stateLoadFailureMessage) {
-    return (
-      `the state-source attempt failed: ${context.stateLoadFailureMessage}; ` +
-      'verify the stack name (try --from-cfn-stack <deployed-name> if it differs ' +
-      'from the synthesized name) and that --region / --profile target the right account'
-    );
-  }
-  return 'pass --from-cfn-stack to load the deployed stack state';
 }
 
 /**
@@ -314,16 +311,12 @@ export function derivePseudoParametersFromRegion(
 export type FnJoinResolveOutcome =
   | { kind: 'not-applicable' }
   | { kind: 'resolved'; uri: string }
-  | {
-      kind: 'needs-state';
-      repoLogicalId: string;
-      /**
-       * go-to-k/cdkd#8418 — true when a state WAS loaded but holds no record
-       * of the repository (it is not deployed yet), as opposed to no state at
-       * all. Render it with {@link formatSameStackRepoGap}.
-       */
-      stateLoaded?: true;
-    }
+  /**
+   * The join names a same-stack repository the context cannot resolve: no
+   * state, or (go-to-k/cdkd#8418) a loaded state with no record of it. Render
+   * the cause with {@link formatSameStackRepoGap}.
+   */
+  | { kind: 'needs-state'; repoLogicalId: string }
   | { kind: 'unsupported-join'; reason: string };
 
 /**
@@ -383,14 +376,6 @@ export function tryResolveImageFnJoin(
   if (repoLogicalId && !stateResources) {
     return { kind: 'needs-state', repoLogicalId };
   }
-  // go-to-k/cdkd#8418 — a loaded state with no record of the repository (the
-  // stack was deployed before the repository was added) cannot resolve it
-  // either; reporting that as an "unsupported Fn::Join shape" misnamed the
-  // canonical shape the user wrote. Decided on the record's presence, before
-  // the walk.
-  if (repoLogicalId && stateResources && !Object.hasOwn(stateResources, repoLogicalId)) {
-    return { kind: 'needs-state', repoLogicalId, stateLoaded: true };
-  }
 
   // Walk every element through the generic intrinsic resolver. Any
   // unresolvable element aborts with `unsupported-join`.
@@ -403,6 +388,14 @@ export function tryResolveImageFnJoin(
       // `not-applicable` so the caller falls back to its existing
       // flat-string / Fn::Sub path.
       if (!repoLogicalId) return { kind: 'not-applicable' };
+      // go-to-k/cdkd#8418 — the walk failed and the loaded state has no
+      // record of the repository: that is the cause, not an "unsupported
+      // Fn::Join shape" (the canonical shape the user wrote). Decided only
+      // once the walk fails, so a join that resolves without the record
+      // (an `Fn::Select` picking a literal) still resolves.
+      if (stateResources && !Object.hasOwn(stateResources, repoLogicalId)) {
+        return { kind: 'needs-state', repoLogicalId };
+      }
       return {
         kind: 'unsupported-join',
         reason: 'one or more Fn::Join elements could not be resolved',

@@ -62,6 +62,7 @@ export class LocalRunTaskEcrPullStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
     const undeployedTask = new ecs.TaskDefinition(this, 'UndeployedRepoTask', {
+      family: 'ecr-pull-undeployed-8418',
       compatibility: ecs.Compatibility.EC2,
       networkMode: ecs.NetworkMode.BRIDGE,
     });

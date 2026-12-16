@@ -94,7 +94,7 @@ describe('tryResolveImageFnJoin', () => {
     expect(result).toEqual({ kind: 'needs-state', repoLogicalId: 'Repo1' });
   });
 
-  it('returns needs-state (stateLoaded) when a loaded state has no record of the repository (go-to-k/cdkd#8418)', () => {
+  it('returns needs-state when a loaded state has no record of the repository (go-to-k/cdkd#8418)', () => {
     const ctx: ImageResolutionContext = {
       pseudoParameters: { urlSuffix: 'amazonaws.com', region: 'us-east-1', accountId: '111111111111', partition: 'aws' },
       stateResources: {
@@ -110,13 +110,36 @@ describe('tryResolveImageFnJoin', () => {
     expect(tryResolveImageFnJoin(canonicalFromEcrJoin('Repo1', 'latest'), repoResources, ctx)).toEqual({
       kind: 'needs-state',
       repoLogicalId: 'Repo1',
-      stateLoaded: true,
     });
   });
 
-  it('still reports a malformed join as unsupported when the state lacks the repository', () => {
-    const ctx: ImageResolutionContext = { stateResources: {} };
-    expect(tryResolveImageFnJoin({ 'Fn::Join': [1, [{ Ref: 'Repo1' }]] }, repoResources, ctx)).toMatchObject({
+  it('still resolves a join that does not need the missing record (Fn::Select of a literal)', () => {
+    const join = {
+      'Fn::Join': [
+        '',
+        [{ 'Fn::Select': [0, ['nginx', { 'Fn::GetAtt': ['Repo1', 'RepositoryUri'] }]] }, ':alpine'],
+      ],
+    };
+    expect(tryResolveImageFnJoin(join, repoResources, { stateResources: {} })).toEqual({
+      kind: 'resolved',
+      uri: 'nginx:alpine',
+    });
+  });
+
+  it('keeps unsupported-join when the record is present but the walk still fails', () => {
+    // A present record with no pseudo parameters: the Arn cannot be synthesized.
+    const ctx: ImageResolutionContext = {
+      stateResources: {
+        Repo1: {
+          physicalId: 'my-repo',
+          resourceType: 'AWS::ECR::Repository',
+          properties: {},
+          attributes: {},
+          dependencies: [],
+        },
+      },
+    };
+    expect(tryResolveImageFnJoin(canonicalFromEcrJoin('Repo1', 'latest'), repoResources, ctx)).toMatchObject({
       kind: 'unsupported-join',
     });
   });
@@ -381,7 +404,7 @@ describe('formatSameStackRepoGap (go-to-k/cdkd#8418)', () => {
   it('names the missing record and the deploy step when a loaded state lacks the repository', () => {
     const out = formatSameStackRepoGap({ stateResources: {} }, 'Repo1', 'cdkl');
     expect(out).toBe(
-      'The loaded stack state has no record of the repository, so it is not deployed yet — deploy the stack to create it'
+      'The loaded stack state has no record of the repository — deploy the stack if the repository is missing, or check that the selected state source reads it'
     );
   });
 
