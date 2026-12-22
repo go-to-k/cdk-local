@@ -11,20 +11,12 @@ import type { WebFunctionRuntimeSpec } from './web-function-runtime.js';
 
 const execFileAsync = promisify(execFile);
 
-/** The port the server listens on INSIDE the container (`AWS_LAMBDA_HTTP_ENDPOINT`). */
 export const WEB_FUNCTION_CONTAINER_PORT = 8080;
 
-/** How many trailing container output lines a failure quotes. */
 export const READY_FAILURE_LOG_LINES = 20;
 
-/** The longest one readiness probe waits for a response. */
 export const MAX_PROBE_TIMEOUT_MS = 10_000;
 
-/**
- * What one artifact kind needs from the container, decided in ONE place so the
- * command never inspects an artifact: the image, the mounts and the start
- * command. `label` names what is started, for logs and errors.
- */
 export interface WebFunctionContainerPlan {
   image: string;
   mounts: { hostPath: string; containerPath: string; readOnly: boolean }[];
@@ -34,12 +26,6 @@ export interface WebFunctionContainerPlan {
   label: string;
 }
 
-/**
- * Seam 1's per-kind arm. A zip bundle is bind-mounted READ-ONLY at the runtime
- * row's code path and started with the row's own start command (seam 2). The
- * reserved image kind is refused. `env` is the final container env — a row may
- * read its entrypoint variable from it.
- */
 export function planWebFunctionContainer(
   artifact: WebFunctionArtifact,
   spec: WebFunctionRuntimeSpec,
@@ -64,28 +50,18 @@ export function planWebFunctionContainer(
   };
 }
 
-/** Options for {@link startWebFunctionContainer}. */
 export interface StartWebFunctionContainerOptions {
   plan: WebFunctionContainerPlan;
   env: Record<string, string>;
   sensitiveEnvKeys: ReadonlySet<string>;
-  /** Host address the port is published on. */
   host: string;
   hostPort: number;
-  /** `--platform`. */
   platform: string;
-  /** `cdkl-`-prefixed container name, so the orphan sweep finds it. */
+  /** Keep the `cdkl-` prefix: the orphan sweep finds containers by it. */
   name: string;
 }
 
-/**
- * Boot the web function's server container, shared by every artifact kind: the
- * port published straight to the server (no host proxy — a plain HTTP server
- * already takes the runtime's concurrent requests), the env, and the
- * `--platform`. WITHOUT `--rm`: a server that crashes at boot keeps its logs
- * for the readiness error, so the caller MUST `removeContainer` in teardown.
- * Returns the container id.
- */
+/** No `--rm`, so boot-crash logs survive; the caller must remove the container in teardown. */
 export async function startWebFunctionContainer(
   opts: StartWebFunctionContainerOptions
 ): Promise<string> {
@@ -107,7 +83,6 @@ export async function startWebFunctionContainer(
   });
 }
 
-/** A bounded ring of the most recent output lines of a container. */
 export class RecentOutput {
   private lines: string[] = [];
   private partial = '';
@@ -121,14 +96,12 @@ export class RecentOutput {
     const parts = text.split('\n');
     this.partial = parts.pop() ?? '';
     for (const line of parts) this.add(line);
-    // Never hold an unterminated line without bound.
     if (this.partial.length > 4096) {
       this.add(this.partial);
       this.partial = '';
     }
   }
 
-  /** The held lines, the unterminated tail last. */
   tail(): string[] {
     return this.partial.length > 0 ? [...this.lines, this.partial].slice(-this.max) : this.lines;
   }
@@ -139,35 +112,19 @@ export class RecentOutput {
   }
 }
 
-/** One readiness probe's result. */
-export type ProbeOutcome =
-  /** Any HTTP response arrived. */
-  | 'answered'
-  /** Refused or reset — nothing is listening (yet). */
-  | 'refused'
-  /** The connection stayed open but no response arrived within the probe's timeout. */
-  | 'timeout';
+export type ProbeOutcome = 'answered' | 'refused' | 'timeout';
 
-/** Seams for {@link waitForWebFunctionReady}, injectable in unit tests. */
 export interface WebFunctionReadyDeps {
   probe: (host: string, port: number, timeoutMs: number) => Promise<ProbeOutcome>;
-  /** Whether the container is still running. */
   isRunning: (containerId: string) => Promise<boolean>;
-  /** The container's last log lines, read from Docker (the container still exists). */
   fetchLogs: (containerId: string, lines: number) => Promise<string[]>;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
 }
 
 /**
- * Wait until the server answers an HTTP request on the published port, or fail
- * with the container's last output lines.
- *
- * Readiness is an HTTP response, NOT a TCP accept: Docker's port forwarder
- * accepts the connection on the host before anything listens in the container,
- * so a connect alone reports ready too early. The probe is one `GET /` that any
- * status satisfies, allowed `min(remaining, 10s)` to answer, so an app whose
- * `/` is slow still comes up. A container that exits first fails fast.
+ * Probe with HTTP, not TCP: Docker's port forwarder accepts connections before the container
+ * listens.
  */
 export async function waitForWebFunctionReady(
   args: {
@@ -214,11 +171,6 @@ export async function waitForWebFunctionReady(
   );
 }
 
-/**
- * A container failure with its last output lines: read from Docker when it can
- * (the container is not `--rm`, so a boot crash keeps its stack trace), else
- * what the log stream relayed. Exported for the command's post-ready exit path.
- */
 export async function containerFailure(
   message: string,
   containerId: string,
@@ -244,12 +196,7 @@ export async function containerFailure(
   return new CdkLocalError(`${message}${detail}`, code);
 }
 
-/**
- * Follow a container until it exits (`docker wait`). `exited` resolves with
- * the exit code (`undefined` when it could not be read); `stop()` ends the
- * watch WITHOUT resolving, for a teardown that removes the container itself.
- * The child also keeps the event loop alive while the server runs.
- */
+/** stop() ends the watch without resolving `exited`. */
 export function watchContainerExit(containerId: string): {
   exited: Promise<number | undefined>;
   stop: () => void;
@@ -279,10 +226,8 @@ export function watchContainerExit(containerId: string): {
 }
 
 /**
- * One `GET /` against the published port; any HTTP status counts. The socket
- * timeout also runs during connect, so a probe is `timeout` ("accepted, slow to
- * answer") only once the `connect` event fired; a connect that never completes
- * (a dropped SYN) is `refused`. Exported for unit testing.
+ * The socket timeout also covers connect: without a `connect` event, report `refused`, not
+ * `timeout`.
  */
 export function probeHttp(host: string, port: number, timeoutMs: number): Promise<ProbeOutcome> {
   return new Promise((resolveProbe) => {
@@ -330,13 +275,6 @@ async function containerIsRunning(containerId: string): Promise<boolean> {
   }
 }
 
-/**
- * `docker logs --tail <n>` of a (possibly exited) container with stdout and
- * stderr merged in ARRIVAL order. Two pipes make that approximate — close to,
- * but not guaranteed to be, the container's own interleaving (a true `2>&1`)
- * — which still keeps a stderr stack trace near the stdout lines around it.
- * Rejects on a non-zero exit.
- */
 export function readContainerLogTail(
   containerId: string,
   lines: number,

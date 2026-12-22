@@ -97,10 +97,9 @@ Empty → skip to Category 4. For each new export:
 - [ ] **Exported from `src/internal.ts`?** `grep -nE "from '\./local/" src/internal.ts`
       — the new symbol must appear as a named re-export or under an `export *`
       line covering its module.
-- [ ] **JSDoc explains the host-side use case?** `internal.ts` carries no semver
-      guarantee, so the JSDoc is the only contract a host author has: it must
-      name the intended host-side use ("consumed by cdkd's `<command>` provider
-      to …"). A pure-implementation docstring ("returns a Foo") is not enough.
+- [ ] **Host-side use clear?** From the symbol's name and types; add a one-line
+      JSDoc only when they leave a host author guessing. Name the intended use
+      in the PR body and the tracking issue.
 - [ ] **cdkd tracking issue filed?** Label it cat 3, "new internal primitive
       available — OPTIONAL: adopt if useful, cdkd decides". Additive, so cdkd's
       build cannot break by not adopting; filing just lets cdkd make the call.

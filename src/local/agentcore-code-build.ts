@@ -10,29 +10,6 @@ import { isImageInLocalCache } from './ecr-puller.js';
 import { getEmbedConfig } from './embed-config.js';
 import { displayIdent, displayToolOutput } from '../utils/ident-display.js';
 
-/**
- * Local from-source build for an AgentCore Runtime `CodeConfiguration`
- * (managed-runtime) artifact.
- *
- * Unlike the container artifact (which ships its own Dockerfile/image), a code
- * artifact is just source + an `EntryPoint` + a `Runtime`; AWS's managed
- * runtime runs the entrypoint, which self-serves the AgentCore HTTP contract
- * (`POST /invocations` + `GET /ping` on 8080) — typically via the
- * `bedrock-agentcore` SDK. Crucially, the managed runtime does NOT install
- * dependencies at runtime: deps are vendored INTO the bundle at deploy time
- * (e.g. `uv pip install --target`), and the runtime resolves them from the
- * bundle's dependency search path. We replicate that locally faithfully:
- * generate a Dockerfile for the runtime's base image that copies the bundle
- * and runs the entrypoint AS-IS (no install). So a bundle that forgot to
- * vendor its deps fails locally the same way it fails deployed
- * (`ModuleNotFoundError`) instead of passing locally only because we installed
- * them — `buildAgentCoreCodeImage` warns up-front with the vendoring recipe
- * when a dependency manifest is present without vendored deps. The resulting
- * container speaks the same 8080 contract, so the existing HTTP client drives
- * it unchanged.
- */
-
-/** AgentCore CodeConfiguration `Runtime` enum → local Docker base image. */
 const RUNTIME_BASE_IMAGES: Record<string, string> = {
   PYTHON_3_10: 'public.ecr.aws/docker/library/python:3.10-slim',
   PYTHON_3_11: 'public.ecr.aws/docker/library/python:3.11-slim',
@@ -42,30 +19,17 @@ const RUNTIME_BASE_IMAGES: Record<string, string> = {
   NODE_22: 'public.ecr.aws/docker/library/node:22-slim',
 };
 
-/** Runtimes this CLI can build a from-source image for. */
 export const SUPPORTED_CODE_RUNTIMES = Object.keys(RUNTIME_BASE_IMAGES);
 
 export interface BuildAgentCoreCodeImageOptions {
-  /** Absolute path to the extracted code-bundle source dir (the cdk.out asset). */
   sourceDir: string;
-  /** `CodeConfiguration.Runtime` enum value. */
   runtime: string;
-  /** `CodeConfiguration.EntryPoint` argv. */
   entryPoint: string[];
-  /**
-   * Drives `docker build --platform` and is part of the local tag, so
-   * `--no-build` never reuses an image built for the other architecture.
-   */
   architecture: 'x86_64' | 'arm64';
-  /** Skip the build and require the deterministic tag to already be cached. */
   noBuild?: boolean;
 }
 
-/**
- * Build (or, with `noBuild`, verify) a local image for a code artifact and
- * return its tag. The generated Dockerfile is written to a temp dir and built
- * with the source dir as the context, so the cdk.out asset is never mutated.
- */
+/** The source dir is the cdk.out asset: never write into it. */
 export async function buildAgentCoreCodeImage(
   options: BuildAgentCoreCodeImageOptions
 ): Promise<string> {
@@ -127,14 +91,7 @@ export async function buildAgentCoreCodeImage(
   return tag;
 }
 
-/**
- * Render the generated Dockerfile. Dependencies are NOT installed: the
- * AgentCore managed runtime resolves deps from the bundle (vendored at deploy
- * time), so we copy the bundle and run the EntryPoint as-is to match deployed
- * behavior. The EntryPoint is mapped to a CMD: a bare script (`app.py` /
- * `server.js`) is run by the interpreter, while an explicit launcher (e.g.
- * `opentelemetry-instrument`) is run verbatim.
- */
+/** Never install deps: the managed runtime resolves them only from the bundle, so match deploy. */
 export function renderCodeDockerfile(base: string, entryPoint: string[], isNode: boolean): string {
   return (
     [
@@ -147,16 +104,6 @@ export function renderCodeDockerfile(base: string, entryPoint: string[], isNode:
   );
 }
 
-/**
- * Warn when a code bundle declares a dependency manifest but does not appear to
- * vendor its dependencies. The AgentCore managed runtime does NOT install deps
- * at runtime, so an unvendored bundle that "works" only because something
- * installed deps for it would fail on deploy with `ModuleNotFoundError`. We run
- * the bundle as-is locally (matching deploy); this surfaces the likely cause
- * up-front with the vendoring recipe. Heuristic: a Python bundle is considered
- * vendored if it contains any `*.dist-info` dir (what `pip install --target`
- * leaves); a Node bundle if it has a `node_modules` dir.
- */
 async function warnIfDependenciesNotVendored(
   sourceDir: string,
   runtime: string,
@@ -198,12 +145,6 @@ async function warnIfDependenciesNotVendored(
   }
 }
 
-/**
- * Map the EntryPoint argv to a Docker CMD argv. The managed runtime execs the
- * entrypoint as the program; a bare script file is run by the language
- * interpreter (`python` / `node`), while a non-script first token (a launcher
- * already on PATH, e.g. `opentelemetry-instrument`) is run verbatim.
- */
 export function toCmdArgv(entryPoint: string[], isNode: boolean): string[] {
   const first = entryPoint[0] ?? '';
   const isScript = isNode ? /\.[cm]?js$/.test(first) : /\.py$/.test(first);
@@ -211,12 +152,6 @@ export function toCmdArgv(entryPoint: string[], isNode: boolean): string[] {
   return [isNode ? 'node' : 'python', ...entryPoint];
 }
 
-/**
- * Return the Python dependency manifest filename that declares at least one
- * real dependency, or undefined. A `requirements.txt` that is empty or only
- * comments/pip-options (the stdlib-only-agent case) declares nothing, so it
- * must not trigger the unvendored-deps warning.
- */
 async function pythonManifestDeclaringDeps(
   sourceDir: string,
   entries: string[]
@@ -231,7 +166,6 @@ async function pythonManifestDeclaringDeps(
   }
   if (entries.includes('pyproject.toml')) {
     const content = await readFile(join(sourceDir, 'pyproject.toml'), 'utf-8').catch(() => '');
-    // PEP 621 `dependencies = ["..."]` with an entry, or a poetry deps table.
     const declares =
       /dependencies\s*=\s*\[\s*["']/.test(content) ||
       content.includes('[tool.poetry.dependencies]');
@@ -241,11 +175,8 @@ async function pythonManifestDeclaringDeps(
 }
 
 /**
- * Deterministic local tag, stable for identical source + runtime + entrypoint
- * + architecture. `architecture` is part of the fingerprint so an image built
- * for one architecture is never reused (e.g. by `--no-build`) for the other
- * (go-to-k/cdk-local#1037). It is optional only to keep the exported signature
- * source-compatible; every in-package caller passes it.
+ * Always pass `architecture` so an image built for one is never reused for the other; it is
+ * optional only to keep the exported signature source-compatible.
  */
 export function computeCodeImageTag(
   sourceDir: string,

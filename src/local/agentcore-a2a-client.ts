@@ -1,62 +1,25 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { formatAuthority } from '../utils/url-authority.js';
 
-/**
- * Client for the Bedrock AgentCore Runtime A2A protocol contract.
- *
- * An A2A-protocol AgentCore Runtime container listens on `0.0.0.0:9000` and
- * serves the Agent2Agent JSON-RPC 2.0 contract at `POST /` (the root). Each
- * call is one JSON-RPC request and one JSON-RPC response. Unlike MCP there is
- * no session lifecycle to negotiate — the request is sent directly. `cdkl
- * invoke-agentcore` POSTs the method/params from `--event` (defaults to
- * `agent/getCard`, the agent's discovery card) and prints the response.
- *
- * Talking to the local container is **vanilla A2A**: the
- * `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header and the inbound OAuth
- * bearer are AgentCore managed-plane concerns the front door layers on top,
- * so a direct local client does not send them.
- */
-
-/** Container port an A2A-protocol AgentCore Runtime listens on. */
 export const A2A_CONTAINER_PORT = 9000;
-/** HTTP path of the A2A JSON-RPC endpoint. */
 export const A2A_PATH = '/';
 
-/** A JSON-RPC request to send to an A2A agent (id + jsonrpc are added). */
 export interface A2aJsonRpcRequest {
   method: string;
   params?: unknown;
 }
 
 export interface A2aInvokeResult {
-  /** True when the JSON-RPC response carried no top-level `error`. */
   ok: boolean;
-  /** The JSON-RPC response message, pretty-printed for display. */
   raw: string;
 }
 
 export interface A2aInvokeOptions {
-  /**
-   * Total ms to keep retrying the POST while the container boots (A2A has no
-   * dedicated readiness endpoint, so a successful POST IS the readiness
-   * signal). Default 30s.
-   */
   readyTimeoutMs?: number;
-  /**
-   * Per-attempt abort timeout. Bounds each POST (including the user's real
-   * agent call), so a legitimately slow first response isn't misreported as
-   * "not ready". Default 120s.
-   */
   requestTimeoutMs?: number;
-  /** Injected `fetch` for tests. Defaults to the global. */
   fetchImpl?: typeof fetch;
 }
 
-/**
- * Send one JSON-RPC request to a local A2A container and return the parsed
- * response. The POST is retried while the container boots (there is no
- * separate readiness endpoint), so this also serves as the wait-for-ready step.
- */
 export async function a2aInvokeOnce(
   host: string,
   port: number,
@@ -80,17 +43,6 @@ export async function a2aInvokeOnce(
   return { ok, raw: JSON.stringify(message ?? null, null, 2) };
 }
 
-/**
- * POST a JSON-RPC message, retrying transient connect failures + reachable-
- * but-non-2xx responses until the container is up. The retry window is
- * `readyTimeoutMs`; each attempt is bounded by `requestTimeoutMs` (the
- * per-attempt abort), which protects the user's real (potentially slow)
- * agent call without misreporting it as "not ready". Connect failures
- * (ECONNREFUSED) propagate immediately regardless of the abort timer, so
- * the retry cadence keeps working during boot. The loop exits once a 2xx
- * arrives (returning the parsed body) or once `readyTimeoutMs` elapses
- * (throwing the final "did not become ready" error below).
- */
 async function postWithReadyRetry(
   fetchImpl: typeof fetch,
   url: string,
@@ -119,18 +71,12 @@ async function postWithReadyRetry(
         if (!text) return undefined;
         const parsed = safeJsonParse(text);
         if (parsed === undefined) {
-          // 2xx but the body isn't valid JSON — a framing error from the
-          // agent, not a transient warmup state. Fail fast with the bytes
-          // we saw rather than silently reporting ok=true / raw="null".
           throw new Error(
             `A2A POST at ${url} returned HTTP ${response.status} with a non-JSON body: ${text.slice(0, 200)}`
           );
         }
         return parsed;
       }
-      // Reachable-but-non-2xx during the readiness window is treated as
-      // "framework still wiring its / route" (mirroring MCP); the loop
-      // bails out below with this detail when the window expires.
       lastDetail = `A2A POST returned HTTP ${response.status}`;
     } catch (err) {
       if (!isTransientNetworkError(err)) throw err;

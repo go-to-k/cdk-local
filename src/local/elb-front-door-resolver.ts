@@ -8,76 +8,6 @@ import { getEmbedConfig } from './embed-config.js';
 import { jwtPlaceholderIssuer, userPoolArnFromState } from './authorizer-resolver.js';
 import { substituteAgainstState, type SubstitutionContext } from './state-resolver.js';
 
-/**
- * Resolve an `AWS::ElasticLoadBalancingV2::LoadBalancer` (an ALB) into the
- * backing ECS service(s) and the host listener port(s) a local front-door
- * should expose. This is the `cdkl start-alb` entry: you name the ALB, and
- * cdk-local discovers the services behind it (mirroring how `start-api` names
- * the API and discovers the backing Lambdas).
- *
- * The synthesized linkage (confirmed against real `cdk synth` of an
- * `ApplicationLoadBalancer` + `addAction` rules):
- *
- * ```
- * ElasticLoadBalancingV2::LoadBalancer  (the ALB you name)
- * ElasticLoadBalancingV2::Listener      : { LoadBalancerArn:{Ref:<ALB>}, Port, Protocol,
- *     DefaultActions:[ <action> ] }
- * ElasticLoadBalancingV2::ListenerRule  : { ListenerArn:{Ref:<Listener>}, Priority,
- *     Conditions:[{ Field:"path-pattern", PathPatternConfig:{ Values:["/api/*"] } },
- *                 { Field:"host-header",  HostHeaderConfig:{ Values:["api.example.com"] } },
- *                 { Field:"http-header",  HttpHeaderConfig:{ HttpHeaderName:"X-API", Values:["*"] } },
- *                 { Field:"http-request-method", HttpRequestMethodConfig:{ Values:["POST"] } },
- *                 { Field:"query-string", QueryStringConfig:{ Values:[{ Key:"v", Value:"1" }] } },
- *                 { Field:"source-ip",    SourceIpConfig:{ Values:["10.0.0.0/8"] } }],
- *     Actions:[ <action> ] }
- * ElasticLoadBalancingV2::TargetGroup   : { Port, Protocol, TargetType:"ip" }
- * ECS::Service.LoadBalancers[]          -> { ContainerName, ContainerPort, TargetGroupArn:{Ref:<TG>} }
- * ```
- *
- * Each `<action>` is one of:
- *   - `forward` — `{ Type:"forward", TargetGroupArn:{Ref} }` (single target) OR
- *     `{ Type:"forward", ForwardConfig:{ TargetGroups:[{ TargetGroupArn:{Ref}, Weight }] } }`
- *     (one or more weighted targets);
- *   - `redirect` — `{ Type:"redirect", RedirectConfig:{ Protocol/Host/Port/Path/Query/StatusCode } }`;
- *   - `fixed-response` — `{ Type:"fixed-response", FixedResponseConfig:{ StatusCode/ContentType/MessageBody } }`.
- *
- * Resolution walks ALB -> listeners (by `LoadBalancerArn` Ref) -> their default
- * action AND any ListenerRules -> for each `forward`, the ECS Service whose
- * `LoadBalancers[]` references each target group (a reverse scan; there is no
- * direct TG -> service pointer). Output is a per-listener routing table: a
- * default action plus the ordered rules, each carrying its resolved action and
- * its full set of routing conditions.
- *
- * Scope: HTTP listeners; all six ALB rule-condition fields (`path-pattern`,
- * `host-header`, `http-header`, `http-request-method`, `query-string`,
- * `source-ip`); `forward` (single or weighted) to ECS services AND/OR Lambda
- * functions (`TargetType:"lambda"` target groups — #123: the TG -> backing
- * `AWS::Lambda::Function` is resolved and the front-door invokes it locally per
- * request); `redirect` / `fixed-response` actions. A single weighted forward may
- * mix ECS and Lambda targets. HTTPS listeners are served — local TLS
- * termination uses a user-supplied or auto-generated self-signed cert/key
- * pair (the deployed `Listener.Certificates[]` ACM ARNs are not fetched,
- * because ACM private keys are not retrievable by design).
- *
- * `authenticate-cognito` / `authenticate-oidc` actions ARE served — they are
- * lifted from the `Actions[]` array into an `authGuard` attached to the
- * terminal action they wrap. The front-door enforces a Bearer-JWT check
- * locally (signature + `iss` + `exp` + `aud`) using the existing JWKS-cached
- * verifier; missing / invalid token -> 401 with `WWW-Authenticate: Bearer`.
- * A declared guard is never dropped (#1004): an intrinsic `UserPoolArn` /
- * `UserPoolClientId` / `Issuer` / `ClientId` is recorded as `pending` and
- * resolved from the state source at boot
- * ({@link resolveFrontDoorAuthGuardIntrinsics}); a config that cannot be
- * resolved keeps a placeholder guard that still refuses a request without a
- * Bearer token (any Bearer token is admitted, warned).
- * Out of scope: the full OAuth roundtrip (authorize-endpoint redirect +
- * callback). The local-dev parity is "I have a JWT, let me through" — the
- * `--bearer-token <jwt>` flag is the convenience escape hatch; the
- * `--no-verify-auth` flag disables the guard entirely.
- *
- * Skipped with a warning: TLS listeners (NLB-style, not ALB).
- */
-
 const ALB_TYPE = 'AWS::ElasticLoadBalancingV2::LoadBalancer';
 const LISTENER_TYPE = 'AWS::ElasticLoadBalancingV2::Listener';
 const LISTENER_RULE_TYPE = 'AWS::ElasticLoadBalancingV2::ListenerRule';
@@ -85,235 +15,101 @@ const TARGET_GROUP_TYPE = 'AWS::ElasticLoadBalancingV2::TargetGroup';
 const SERVICE_TYPE = 'AWS::ECS::Service';
 const LAMBDA_FUNCTION_TYPE = 'AWS::Lambda::Function';
 
-/**
- * The backing target one forward target group routes to, plus its weight. A
- * discriminated union: either an ECS service (the original `start-alb` path) or
- * a Lambda function (`TargetType: lambda` target groups, #123). A single
- * weighted forward may mix both. The front-door dispatches an ECS target to a
- * replica pool and a Lambda target to a locally-invoked RIE container.
- */
 export type FrontDoorForwardTarget = FrontDoorEcsTarget | FrontDoorLambdaTarget;
 
-/** A weighted forward target backed by an ECS service behind the target group. */
 export interface FrontDoorEcsTarget {
   kind: 'ecs';
-  /** Logical id of the `AWS::ECS::Service` behind the target group. */
   serviceLogicalId: string;
-  /** Container the action forwards to (`LoadBalancers[].ContainerName`). */
   targetContainerName: string;
-  /** Container port the target group targets (`LoadBalancers[].ContainerPort`). */
   targetContainerPort: number;
-  /** Logical id of the resolved target group (diagnostics). */
   targetGroupLogicalId: string;
-  /**
-   * Forward weight for weighted routing. A single-target forward defaults to 1;
-   * a `ForwardConfig.TargetGroups[]` entry carries its declared `Weight`
-   * (weight 0 means "never routed", per ALB semantics).
-   */
+  /** Weight 0 means never routed (ALB semantics). */
   weight: number;
 }
 
-/**
- * A weighted forward target backed by a Lambda function (a `TargetType: lambda`
- * target group, #123). The synthesized linkage:
- *
- * ```
- * ElasticLoadBalancingV2::TargetGroup : { TargetType:"lambda",
- *     Targets:[{ Id:{ "Fn::GetAtt":[<FnLogicalId>, "Arn"] } }],
- *     TargetGroupAttributes?:[{ Key:"lambda.multi_value_headers.enabled", Value:"true" }] }
- * Lambda::Permission                  : grants elasticloadbalancing principal invoke
- * ```
- *
- * The backing function is read from `Targets[0].Id.Fn::GetAtt[0]`.
- */
 export interface FrontDoorLambdaTarget {
   kind: 'lambda';
-  /** Logical id of the backing `AWS::Lambda::Function`. */
   lambdaLogicalId: string;
-  /** Logical id of the resolved target group (diagnostics + `requestContext.elb`). */
   targetGroupLogicalId: string;
-  /**
-   * `lambda.multi_value_headers.enabled` target-group attribute. `true` ->
-   * the ALB event uses `multiValueHeaders` / `multiValueQueryStringParameters`;
-   * `false` (default) -> single-value `headers` / `queryStringParameters`.
-   */
   multiValueHeaders: boolean;
-  /**
-   * Forward weight for weighted routing. A single-target forward defaults to 1;
-   * a `ForwardConfig.TargetGroups[]` entry carries its declared `Weight`
-   * (weight 0 means "never routed", per ALB semantics).
-   */
   weight: number;
 }
 
-/** A resolved `redirect` action (ALB builds a `Location` from these + request placeholders). */
 export interface FrontDoorRedirectAction {
   kind: 'redirect';
-  /** HTTP status (301 permanent / 302 found). ALB emits `HTTP_301` / `HTTP_302`. */
   statusCode: 301 | 302;
-  /** `#{protocol}` (default) / `HTTP` / `HTTPS`. */
   protocol?: string;
-  /** `#{host}` (default) or a literal host. */
   host?: string;
-  /** `#{port}` (default) or a literal port. */
   port?: string;
-  /** `/#{path}` (default) or a literal path; ALB requires a leading `/`. */
   path?: string;
-  /** `#{query}` (default) or a literal query (without the leading `?`). */
   query?: string;
 }
 
-/** A resolved `fixed-response` action (ALB synthesizes the whole response). */
 export interface FrontDoorFixedResponseAction {
   kind: 'fixed-response';
-  /** HTTP status code (ALB stores it as a numeric string, e.g. `"404"`). */
   statusCode: number;
-  /** Response `Content-Type` (defaults to `text/plain` when absent). */
   contentType?: string;
-  /** Response body (empty when absent). */
   messageBody?: string;
 }
 
-/** A resolved `forward` action: one or more weighted ECS-service targets. */
 export interface FrontDoorForwardAction {
   kind: 'forward';
-  /** The weighted forward targets (length >= 1; single-target forward = one entry, weight 1). */
   targets: FrontDoorForwardTarget[];
 }
 
-/**
- * The local-enforced ALB authenticate-* guard. An `authenticate-cognito` /
- * `authenticate-oidc` action in `Actions[]` is parsed into one of these and
- * attached to the terminal action it wraps. The front-door evaluates the
- * guard before serving the action; the cloud-side OAuth roundtrip is NOT
- * reproduced (see module jsdoc).
- *
- * Cognito vs OIDC are mostly the same shape — both end up checking a Bearer
- * JWT's `iss` + `aud` + signature. The `kind` is retained for logs / docs and
- * for the Cognito-direct JWKS optimization (`region` + `userPoolId`).
- */
 export interface FrontDoorAuthGuard {
   kind: 'authenticate-cognito' | 'authenticate-oidc';
-  /** Expected JWT `iss` (Cognito issuer URL or the OIDC `Issuer`). */
   issuer: string;
-  /**
-   * Allowed JWT `aud` value (Cognito `UserPoolClientId` or OIDC `ClientId`).
-   * Absent when that field could not be resolved (#1004): signature, `iss`
-   * and `exp` are still verified, the audience is not.
-   */
   audience?: string;
-  /** Cognito-only: enables the direct JWKS URL fast path. */
   region?: string;
-  /** Cognito-only: enables the direct JWKS URL fast path. */
   userPoolId?: string;
-  /**
-   * Cookie name prefix that ALB issues on a successful sign-in. The presence
-   * of any cookie matching `<prefix>-N` short-circuits the guard (the user is
-   * acting as if already signed in via the deployed ALB; local-dev parity).
-   * Defaults to `AWSELBAuthSessionCookie` per ALB.
-   */
   sessionCookieName: string;
-  /** Diagnostic label for log lines + the 401 `WWW-Authenticate` realm. */
   label: string;
-  /**
-   * Set while a required config field is an intrinsic (#1004). The guard
-   * meanwhile carries the unresolved placeholder (a token is required, and
-   * not verified); {@link resolveFrontDoorAuthGuardIntrinsics} replaces it
-   * once the state source has loaded.
-   */
   pending?: FrontDoorAuthGuardPending;
 }
 
-/** The raw template values of an authenticate-* guard awaiting state (#1004). */
 export interface FrontDoorAuthGuardPending {
-  /** Stack whose state the intrinsics resolve against. */
   stackName: string;
-  /** Logical id of the listener / rule declaring the action (warn-once key). */
   siteLogicalId: string;
-  /** Diagnostic location, e.g. `Listener X (port 80) default action`. */
   location: string;
-  /** Raw `UserPoolArn` (cognito) or `Issuer` (oidc). */
   primary: unknown;
-  /** Raw `UserPoolClientId` (cognito) or `ClientId` (oidc). */
   audience: unknown;
 }
 
-/** Any resolved listener / rule action the local front-door can serve. */
 export type ResolvedListenerAction =
   | FrontDoorForwardAction
   | FrontDoorRedirectAction
   | FrontDoorFixedResponseAction;
 
-/** One resolved routing rule on a listener — all six ALB condition fields + an action. */
 export interface ResolvedListenerRule {
-  /** ALB rule priority (lower = evaluated first). */
   priority: number;
-  /** The rule's `path-pattern` condition values (OR-matched; empty = no path constraint). */
   pathPatterns: string[];
-  /** The rule's `host-header` condition values (OR-matched; empty = no host constraint). */
   hostPatterns: string[];
-  /** The rule's `http-header` conditions (each AND'd; values within OR; empty = no header constraint). */
   httpHeaderConditions: AlbHttpHeaderCondition[];
-  /** The rule's `http-request-method` values (OR-matched, exact; empty = no method constraint). */
   httpRequestMethods: string[];
-  /** The rule's `query-string` `{ Key?, Value }` pairs (OR-matched; empty = no query-string constraint). */
   queryStringConditions: AlbQueryStringCondition[];
-  /** The rule's `source-ip` CIDR values (OR-matched; empty = no source-IP constraint). */
   sourceIpCidrs: string[];
-  /** The action this rule performs when its conditions match. */
   action: ResolvedListenerAction;
-  /**
-   * When the rule's `Actions[]` declared an `authenticate-cognito` /
-   * `authenticate-oidc` action before the terminal action, this carries the
-   * resolved guard. The front-door enforces it before serving `action`.
-   */
   authGuard?: FrontDoorAuthGuard;
 }
 
-/** A resolved listener front-door: one host port, an optional default action + rules. */
 export interface ResolvedListenerFrontDoor {
-  /** Listener port declared on the ALB (the stable host endpoint port). */
   listenerPort: number;
-  /** Listener protocol — `HTTP` or `HTTPS`. */
   listenerProtocol: 'HTTP' | 'HTTPS';
-  /** Logical id of the listener (diagnostics). */
   listenerLogicalId: string;
-  /**
-   * Default action. Present when the listener's `DefaultActions` is a resolvable
-   * forward / redirect / fixed-response. Absent when the default action was a
-   * bare authenticate-* with no terminal action, or has an action whose Type
-   * is not a literal string (fail closed) — unmatched requests then get a 404
-   * from the front-door.
-   */
   defaultAction?: ResolvedListenerAction;
-  /**
-   * Auth guard for the default action (when `DefaultActions[]` started with
-   * an `authenticate-cognito` / `authenticate-oidc` entry).
-   */
   defaultAuthGuard?: FrontDoorAuthGuard;
-  /** Rules (unordered here; the matcher evaluates by priority). */
   rules: ResolvedListenerRule[];
 }
 
 export interface AlbFrontDoorResolution {
-  /** Front-door listeners discovered on the ALB, each with its routing table. */
   listeners: ResolvedListenerFrontDoor[];
-  /** Non-fatal warnings (the CLI surfaces these and proceeds). */
   warnings: string[];
 }
 
 /**
- * Resolve an ALB into its front-door listeners + routing tables. Pure — reads
- * only the supplied stack template. Returns an empty `listeners` array (with
- * warnings) when the ALB fronts nothing cdk-local can serve locally.
- *
- * An authenticate-* guard whose config is an intrinsic comes back as the
- * placeholder guard carrying `pending` (#1004). A host that SERVES the result
- * must pass the listeners through {@link resolveFrontDoorAuthGuardIntrinsics}
- * (with the stack's state, or `undefined` for none) before building the
- * front-door; otherwise every such route stays on the placeholder (a Bearer
- * token is required but never verified). A host that only inspects routes
- * (targets, paths) can ignore `pending`.
+ * A host serving the result must first run resolveFrontDoorAuthGuardIntrinsics, else pending
+ * guards never verify the Bearer token.
  */
 export function resolveAlbFrontDoor(
   stack: StackInfo,
@@ -323,11 +119,7 @@ export function resolveAlbFrontDoor(
   const resources = stack.template.Resources ?? {};
   const stackName = stack.stackName;
 
-  // TG logical id -> backing ECS service (reverse of Service.LoadBalancers[]).
   const tgToService = indexTargetGroupToService(resources);
-  // Listener logical id -> its ListenerRules, including the guarded rules
-  // whose composite ListenerArn may name it (widened onto every listener the
-  // expression references).
   const { byListener: rulesByListener, widened, external } = indexRulesByListener(resources);
   const isOwnListener = (id: string): boolean =>
     refOf(
@@ -381,18 +173,12 @@ export function resolveAlbFrontDoor(
       Array.isArray(props['Certificates']) &&
       props['Certificates'].length > 0
     ) {
-      // The deployed Listener's ACM-backed Certificates[] is not fetched: ACM
-      // private keys are not retrievable, by design. The local front-door
-      // terminates TLS with a user-supplied or auto-generated self-signed
-      // cert instead.
       warnings.push(
         `Listener ${displayIdent(listenerLogicalId)} on port ${port} declares ACM Certificates which are not ` +
           'retrievable locally. The front-door terminates TLS with --tls-cert/--tls-key or an ' +
           'auto-generated self-signed cert.'
       );
     }
-    // mTLS: the trust store lives in the deployed account, so no client
-    // certificate check runs locally — warn rather than drop it (#1010).
     const mtls = props['MutualAuthentication'];
     if (mtls !== undefined && mtls !== null) {
       const mode =
@@ -421,8 +207,6 @@ export function resolveAlbFrontDoor(
     );
     let defaultResolved: ResolvedActionOutcome | undefined;
     if (defaultOutcome && 'deny' in defaultOutcome) {
-      // No lower-priority fallback exists below the default: leaving it unset
-      // already refuses unmatched requests (404, or no listener at all).
       warnings.push(
         `${defaultLabel} ${defaultOutcome.deny.warning}, so the default action is not served ` +
           'locally (fail closed): a request no rule matches is refused.'
@@ -431,32 +215,12 @@ export function resolveAlbFrontDoor(
       defaultResolved = defaultOutcome;
     }
 
-    // FAIL-CLOSED RULE (#1004) for every rule below. Once
-    // `actionsMayCarryGuard` is true for a rule, the rule is NEVER skipped:
-    // skipping it lets its requests fall through to an unguarded lower rule or
-    // the listener default. Each dimension the template does not determine
-    // collapses to its widest superset (with a warning; ids via displayIdent),
-    // decided in one place, `widenIfGuarded`:
-    //   - listener   -> every in-stack listener its ListenerArn expression
-    //                   references (indexRulesByListener; an expression that
-    //                   references none names another stack's listener and is
-    //                   not served here)
-    //   - priority   -> UNPLACEABLE_GUARDED_PRIORITY (evaluated first)
-    //   - conditions -> the evaluable subset, down to none at all (also zero
-    //                   evaluable conditions: none, `Conditions: []`,
-    //                   non-object entries, all-empty Values)
-    //   - action     -> a 503 deny (also forced when a condition was dropped
-    //                   or none is evaluable, since serving the target on a
-    //                   widened set would route requests the deployed ALB
-    //                   sends elsewhere)
-    // An unguarded rule keeps its earlier fallback (usually a skip: there is
-    // no guard to lose). The only `continue` in this loop is on SKIP_RULE.
+    // Fail closed: a rule that may carry an authenticate-* guard is never skipped, or its requests
+    // fall through to unguarded lower rules or the default.
     const rules: ResolvedListenerRule[] = [];
     for (const { ruleLogicalId, ruleProps } of rulesForListener(listenerLogicalId)) {
       const literalPriority = parsePriority(ruleProps['Priority']);
       const guarded = actionsMayCarryGuard(ruleProps['Actions']);
-      // An unguarded rule with no literal Priority sorts last (an explicitly
-      // prioritized rule wins over it).
       const priority =
         literalPriority ??
         widenIfGuarded(guarded, UNPLACEABLE_GUARDED_PRIORITY, Number.MAX_SAFE_INTEGER);
@@ -473,7 +237,6 @@ export function resolveAlbFrontDoor(
         );
       }
 
-      // Conditions dimension.
       const parsed = parseRuleConditions(
         ruleProps['Conditions'],
         albLogicalId,
@@ -487,12 +250,8 @@ export function resolveAlbFrontDoor(
         undetermined || !evaluable
           ? widenIfGuarded(guarded, parsedConditions, SKIP_RULE)
           : parsedConditions;
-      // Unguarded: an undetermined condition was warned by parseRuleConditions;
-      // a rule with no condition to route on was never served.
       if (settledConditions === SKIP_RULE) continue;
       const conditions: ParsedRuleConditions = settledConditions;
-      // Reached only when guarded: the conditions do not determine what the
-      // rule matches, so it denies rather than serving its target.
       const conditionsUndetermined = undetermined || !evaluable;
       if (undetermined) {
         warnings.push(
@@ -514,7 +273,6 @@ export function resolveAlbFrontDoor(
         );
       }
 
-      // Action dimension.
       const ruleLabelAction = `${ruleLabel} action`;
       const ruleResolved = conditionsUndetermined
         ? {
@@ -546,7 +304,6 @@ export function resolveAlbFrontDoor(
           },
           SKIP_RULE
         );
-      // Unguarded: resolveAction already warned (no guard to lose).
       if (settledAction === SKIP_RULE) continue;
       if ('deny' in settledAction) {
         if (!conditionsUndetermined) {
@@ -568,8 +325,6 @@ export function resolveAlbFrontDoor(
     }
 
     if (!defaultResolved && rules.length === 0) {
-      // The listener serves nothing cdk-local can route (e.g. a bare authenticate-*
-      // default and every rule skipped above).
       continue;
     }
 
@@ -586,11 +341,9 @@ export function resolveAlbFrontDoor(
   return { listeners, warnings };
 }
 
-/** True when the resource is an application Load Balancer (the `start-alb` target type). */
 export function isApplicationLoadBalancer(resource: TemplateResource): boolean {
   if (resource.Type !== ALB_TYPE) return false;
   const type = (resource.Properties as Record<string, unknown> | undefined)?.['Type'];
-  // CDK / CFn default for ELBv2 LoadBalancer.Type is `application`.
   return type === undefined || type === 'application';
 }
 
@@ -600,16 +353,6 @@ interface BackingServiceRef {
   containerPort: number;
 }
 
-/**
- * Resolve a listener / rule `Actions` (or `DefaultActions`) array. ALB allows
- * any number of `authenticate-cognito` / `authenticate-oidc` entries followed
- * by exactly one terminal action (`forward` / `redirect` / `fixed-response`).
- * The authenticate-* entry (the last one if multiple) becomes the
- * returned `authGuard`; the terminal action becomes `action`. Returns
- * `undefined` when no terminal action is resolvable and no guard is at stake,
- * and `{ deny }` when the actions carry (or may carry) an authenticate-* guard
- * that cannot be served: the caller must refuse the route, never drop it.
- */
 function resolveAction(
   actions: unknown,
   resources: Record<string, TemplateResource>,
@@ -620,8 +363,6 @@ function resolveAction(
   warnings: string[]
 ): ResolvedActionOutcome | { deny: ActionDeny } | undefined {
   if (actions === undefined || actions === null) return undefined;
-  // A whole Actions value that is not a literal array (an `Fn::If` choosing
-  // between two action lists): whether it carries a guard cannot be known.
   if (!Array.isArray(actions)) {
     return {
       deny: {
@@ -633,10 +374,8 @@ function resolveAction(
     };
   }
 
-  // Fail closed on an action whose Type is not a literal string (an `Fn::If`
-  // choosing between an authenticate-* and a forward, or a whole action entry
-  // wrapped in an intrinsic): skipping just that entry could serve the
-  // terminal action without the guard it may stand for.
+  // A non-literal Type may stand for an authenticate-* action; skipping just that entry could
+  // serve the terminal action unguarded.
   if (actions.some(hasNonLiteralType)) {
     return {
       deny: {
@@ -650,25 +389,22 @@ function resolveAction(
 
   let authGuard: FrontDoorAuthGuard | undefined;
   let sawAuthenticate = false;
-  // ALB runs every authenticate-* action before the terminal one whatever its
-  // array position (`Order` decides), so read the guard first: a terminal
-  // listed before its authenticate-* is never served unguarded.
+  // ALB runs authenticate-* before the terminal action whatever the array position, so read the
+  // guard first.
   for (const action of actions) {
-    if (!action || typeof action !== 'object') continue; // not an action (cannot be a guard)
+    if (!action || typeof action !== 'object') continue;
     const a = action as Record<string, unknown>;
     const type = a['Type'];
     if (type === 'authenticate-cognito' || type === 'authenticate-oidc') {
       sawAuthenticate = true;
-      // A declared guard is never dropped (#1004): an unresolvable config
-      // yields a guard that still requires a token.
       authGuard = parseAuthenticateAction(a, type, stackName, siteLogicalId, label, warnings);
     }
   }
   for (const action of actions) {
-    if (!action || typeof action !== 'object') continue; // not an action (cannot be a guard)
+    if (!action || typeof action !== 'object') continue;
     const a = action as Record<string, unknown>;
     const type = a['Type'];
-    if (type === 'authenticate-cognito' || type === 'authenticate-oidc') continue; // read above
+    if (type === 'authenticate-cognito' || type === 'authenticate-oidc') continue;
     let terminal: ResolvedListenerAction | undefined;
     if (type === 'forward') {
       terminal = resolveForwardAction(a, resources, tgToService, stackName, label, warnings);
@@ -698,16 +434,13 @@ function resolveAction(
   return undefined;
 }
 
-/** A resolved action: the terminal action plus the guard in front of it, if any. */
 type ResolvedActionOutcome = { action: ResolvedListenerAction; authGuard?: FrontDoorAuthGuard };
 
-/** Why a guarded action cannot be served: warning text (after the label) + 503 body reason. */
 interface ActionDeny {
   warning: string;
   body: string;
 }
 
-/** True for an action entry whose `Type` is not a literal string (it may be an authenticate-*). */
 function hasNonLiteralType(action: unknown): boolean {
   return (
     action !== null &&
@@ -716,9 +449,7 @@ function hasNonLiteralType(action: unknown): boolean {
   );
 }
 
-/** True when an `Actions` array carries, or may carry, an authenticate-* guard. */
 function actionsMayCarryGuard(actions: unknown): boolean {
-  // A present non-array value (an intrinsic) may stand for a guarded list.
   if (!Array.isArray(actions)) return actions !== undefined && actions !== null;
   return actions.some((action) => {
     if (hasNonLiteralType(action)) return true;
@@ -728,11 +459,6 @@ function actionsMayCarryGuard(actions: unknown): boolean {
   });
 }
 
-/**
- * The terminal a guarded rule that cannot be served is replaced with: a 503
- * fixed-response with no guard, so the rule still claims its requests at its
- * priority instead of letting them reach a lower-priority rule unguarded.
- */
 function denyAction(reason: string): FrontDoorFixedResponseAction {
   return {
     kind: 'fixed-response',
@@ -742,12 +468,6 @@ function denyAction(reason: string): FrontDoorFixedResponseAction {
   };
 }
 
-/**
- * Resolve a `forward` action into one or more weighted targets. Each target
- * group is either an ECS service (the original `start-alb` path) or a
- * `TargetType: lambda` group backed by an in-stack Lambda (#123); a single
- * weighted forward may mix both.
- */
 function resolveForwardAction(
   action: Record<string, unknown>,
   resources: Record<string, TemplateResource>,
@@ -780,7 +500,6 @@ function resolveForwardAction(
     const tgProps = (tg.Properties as Record<string, unknown> | undefined) ?? {};
     const tgType = tgProps['TargetType'];
     if (tgType === 'lambda') {
-      // #123 Lambda-target slice: resolve the TG -> backing Lambda function.
       const lambdaTarget = resolveLambdaForwardTarget(
         tgProps,
         tgRef,
@@ -811,15 +530,10 @@ function resolveForwardAction(
     });
   }
 
-  if (targets.length === 0) return undefined; // every target group was skipped (already warned)
+  if (targets.length === 0) return undefined;
   return { kind: 'forward', targets };
 }
 
-/**
- * Resolve a `TargetType: lambda` target group into its `FrontDoorLambdaTarget`
- * (weight applied by the caller), or `undefined` (with a warning) when the
- * backing function is not an in-stack `AWS::Lambda::Function` reference.
- */
 function resolveLambdaForwardTarget(
   tgProps: Record<string, unknown>,
   tgRef: string,
@@ -854,7 +568,6 @@ function resolveLambdaForwardTarget(
   };
 }
 
-/** Resolve a `redirect` action into its `Location`-template fields + status code. */
 function resolveRedirectAction(
   action: Record<string, unknown>,
   label: string,
@@ -876,7 +589,6 @@ function resolveRedirectAction(
   return out;
 }
 
-/** Resolve a `fixed-response` action into its status / content-type / body. */
 function resolveFixedResponseAction(
   action: Record<string, unknown>
 ): FrontDoorFixedResponseAction | undefined {
@@ -889,13 +601,6 @@ function resolveFixedResponseAction(
   return out;
 }
 
-/**
- * Resolve a `TargetType: lambda` target group's backing Lambda logical id from
- * its `Targets[].Id`. CDK synthesizes the registration as
- * `Targets: [{ Id: { "Fn::GetAtt": [<FnLogicalId>, "Arn"] } }]`; a `Ref` to the
- * function (its name) is also accepted. Returns the logical id, or `undefined`
- * when the target is a literal / imported ARN (not an in-stack reference).
- */
 function resolveLambdaTargetLogicalId(targets: unknown): string | undefined {
   if (!Array.isArray(targets) || targets.length === 0) return undefined;
   const first = targets[0];
@@ -912,10 +617,6 @@ function resolveLambdaTargetLogicalId(targets: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * Read the `lambda.multi_value_headers.enabled` target-group attribute (a
- * string `"true"` / `"false"` in CFn). Defaults to `false` when absent.
- */
 function readMultiValueHeadersAttribute(attributes: unknown): boolean {
   if (!Array.isArray(attributes)) return false;
   for (const attr of attributes) {
@@ -928,11 +629,6 @@ function readMultiValueHeadersAttribute(attributes: unknown): boolean {
   return false;
 }
 
-/**
- * Build a `targetGroupLogicalId -> backing ECS service` index by scanning every
- * `AWS::ECS::Service.LoadBalancers[]`. First service wins on a shared target
- * group (unusual; would only happen with a hand-rolled template).
- */
 function indexTargetGroupToService(
   resources: Record<string, TemplateResource>
 ): Map<string, BackingServiceRef> {
@@ -956,19 +652,6 @@ function indexTargetGroupToService(
 
 type IndexedRule = { ruleLogicalId: string; ruleProps: Record<string, unknown> };
 
-/**
- * Group every `AWS::ElasticLoadBalancingV2::ListenerRule` by the listener it
- * references. A bare `Ref` to an in-stack `AWS::ElasticLoadBalancingV2::Listener`
- * names exactly that listener. Any other ListenerArn goes through
- * {@link widenIfGuarded}: a guarded rule widens to every in-stack listener its
- * expression references (`Fn::If` branches, `Fn::Sub` / `Fn::Join` /
- * `Fn::Select` operands, ...), recorded in `widened`; an unguarded one is
- * skipped. An expression that references no in-stack listener (a literal ARN,
- * `Fn::ImportValue`, a `Ref` to a parameter, e.g. a rule on
- * `ApplicationListener.fromListenerAttributes(...)`) cannot name a listener of
- * this stack, so the rule is skipped whether guarded or not (guarded ones are
- * recorded in `external` for a warning).
- */
 function indexRulesByListener(resources: Record<string, TemplateResource>): {
   byListener: Map<string, IndexedRule[]>;
   widened: Array<{ ruleLogicalId: string; listenerLogicalIds: string[] }>;
@@ -983,7 +666,7 @@ function indexRulesByListener(resources: Record<string, TemplateResource>): {
     byListener.set(listenerLogicalId, list);
   };
   for (const [ruleLogicalId, resource] of Object.entries(resources)) {
-    if (resource.Type !== LISTENER_RULE_TYPE) continue; // not a rule
+    if (resource.Type !== LISTENER_RULE_TYPE) continue;
     const ruleProps = (resource.Properties ?? {}) as Record<string, unknown>;
     const entry = { ruleLogicalId, ruleProps };
     const listenerArn = ruleProps['ListenerArn'];
@@ -995,7 +678,6 @@ function indexRulesByListener(resources: Record<string, TemplateResource>): {
     const candidates = inStackListenerRefsIn(listenerArn, resources);
     const guarded = actionsMayCarryGuard(ruleProps['Actions']);
     if (candidates.length === 0) {
-      // Cannot name an in-stack listener: not served here (as for an unguarded rule).
       if (guarded) external.push(ruleLogicalId);
       continue;
     }
@@ -1007,14 +689,6 @@ function indexRulesByListener(resources: Record<string, TemplateResource>): {
   return { byListener, widened, external };
 }
 
-/**
- * Every in-stack `AWS::ElasticLoadBalancingV2::Listener` logical id an
- * intrinsic expression references: a `Ref`, an `Fn::GetAtt` target, or a
- * `${Id}` / `${Id.Attr}` token of an `Fn::Sub` string, found at any depth. A
- * superset of the listeners the expression can evaluate to: the deployed ARN
- * of an in-stack listener is unknown to the template except through one of
- * these references.
- */
 function inStackListenerRefsIn(
   expr: unknown,
   resources: Record<string, TemplateResource>
@@ -1052,22 +726,13 @@ function inStackListenerRefsIn(
   return [...found].sort();
 }
 
-/** Sentinel: an unguarded rule whose dimension cannot be determined is skipped. */
 const SKIP_RULE: unique symbol = Symbol('skip-rule');
 
-/**
- * The single fail-closed decision for a listener-rule dimension (listener,
- * priority, conditions, action) the template does not determine: a rule that
- * carries, or may carry, an authenticate-* guard gets `widest` (the dimension's
- * widest superset) and is never skipped; an unguarded rule keeps `unguarded`
- * (its earlier fallback, usually {@link SKIP_RULE}). Route every new dimension
- * through here so a guarded rule cannot be dropped by a per-site `continue`.
- */
+/** Route every undetermined rule dimension through here so a guarded rule is never dropped. */
 function widenIfGuarded<W, U>(guarded: boolean, widest: W, unguarded: U): W | U {
   return guarded ? widest : unguarded;
 }
 
-/** True when the parsed conditions constrain at least one field. */
 function hasAnyCondition(c: ParsedRuleConditions): boolean {
   return (
     c.pathPatterns.length > 0 ||
@@ -1089,30 +754,8 @@ interface ParsedRuleConditions {
 }
 
 /**
- * Parse a ListenerRule's `Conditions` into the six supported fields. Sets
- * `undetermined: true` (with a warning) when an unknown field is encountered
- * or a known field is malformed enough that honoring the rule would silently
- * drop a constraint (ALB ANDs conditions of different fields, so dropping any
- * condition would route requests it should not). The caller settles it via
- * {@link widenIfGuarded}: an unguarded rule is skipped (the parse stops at the
- * first failure).
- *
- * For a `guarded` rule (one whose actions carry, or may carry, an
- * authenticate-* guard) skipping is not safe: its requests would fall through
- * to a lower-priority rule or the listener default without the guard. Such a
- * rule's result keeps its supported conditions with every unsupported field
- * dropped whole; the caller turns it into a 503 deny.
- * Dropping a field (ANDed with the others) only widens the matched set, so the
- * deny over-denies locally but never under-guards.
- *
- * Multiple `http-header` conditions on different names are kept (they AND).
- * Multiple `path-pattern` / `host-header` / `http-request-method` /
- * `query-string` / `source-ip` conditions on the same field merge their
- * values (each field OR-matches). A `source-ip` value that does not parse as
- * a CIDR makes the whole rule unsupported (the rule's authoring intent was
- * specific; dropping the invalid range would silently widen the allow list).
- * Likewise a value that is not a literal string skips the rule, except a
- * `host-header` value naming this ALB's own `DNSName` (match-all locally).
+ * ALB ANDs condition fields, so silently dropping any condition would route requests it should
+ * not.
  */
 function parseRuleConditions(
   conditions: unknown,
@@ -1132,9 +775,6 @@ function parseRuleConditions(
   const tail = guarded ? 'the rule is kept as a local 503 deny instead' : 'skipping the rule';
   if (conditions === undefined || conditions === null) return out;
   if (!Array.isArray(conditions)) {
-    // A whole Conditions value that is not a literal array (an `Fn::If`): no
-    // condition can be evaluated, so a guarded rule denies every request at
-    // its priority (the caller's undetermined path); an unguarded one is skipped.
     warnings.push(
       `${ruleLabel} has a Conditions value that is not a literal array (for example an Fn::If); ` +
         `${tail}.`
@@ -1142,7 +782,6 @@ function parseRuleConditions(
     return { ...out, undetermined: true };
   }
   const failedFields = new Set<string>();
-  // Record one unsupported condition. True = stop and skip the rule (unguarded).
   const fail = (field: string, message: string): boolean => {
     warnings.push(message);
     failedFields.add(field);
@@ -1150,8 +789,6 @@ function parseRuleConditions(
   };
   for (const cond of conditions) {
     if (!cond || typeof cond !== 'object') {
-      // Not a condition: ignoring it only widens the rule (zero evaluable
-      // conditions make a guarded rule a 503 deny in the caller).
       if (guarded) {
         warnings.push(
           `${ruleLabel} has a Conditions entry that is not an object; it is ignored, which only ` +
@@ -1236,8 +873,7 @@ function parseRuleConditions(
     }
   }
   if (failedFields.size === 0) return out;
-  // Guarded rule: drop every failed field whole (a partially kept field could
-  // narrow its OR-set; a dropped field only widens the deny).
+  // Drop each failed field whole: a partially kept field could narrow its OR-set, under-denying.
   if (failedFields.has('path-pattern')) out.pathPatterns = [];
   if (failedFields.has('host-header')) out.hostPatterns = [];
   if (failedFields.has('http-header')) out.httpHeaderConditions = [];
@@ -1247,12 +883,6 @@ function parseRuleConditions(
   return { ...out, undetermined: true };
 }
 
-/**
- * Parse an `http-header` condition into its `{ name, values }` form. Returns
- * `undefined` when `HttpHeaderName` is missing / non-string or `Values` is
- * empty or holds a non-literal value (each makes the rule's authoring intent
- * unrecoverable).
- */
 function parseHttpHeaderCondition(
   cond: Record<string, unknown>
 ): AlbHttpHeaderCondition | undefined {
@@ -1268,17 +898,6 @@ function parseHttpHeaderCondition(
   return { name, values };
 }
 
-/**
- * Parse a `query-string` condition's `Values` into `{ key?, value }` pairs.
- * ALB accepts either object entries (`{ Key?, Value }`) or bare strings
- * (legacy v1 shape: a string is treated as `{ value }`). An entry with no
- * string `Value` (or a non-string `Key`) is dropped. Returns `undefined` when
- * the list or any `Key` / `Value` is an intrinsic — the caller skips the rule.
- * Returns
- * `hadEntries` so the caller can distinguish an absent / empty `Values` array
- * (drop the field silently) from one whose entries were all unparseable
- * (warn + skip the whole rule — silently dropping would widen routing).
- */
 function parseQueryStringConditionValues(cond: Record<string, unknown>):
   | {
       parsed: AlbQueryStringCondition[];
@@ -1296,12 +915,10 @@ function parseQueryStringConditionValues(cond: Record<string, unknown>):
       if (isIntrinsic(e)) return undefined;
       const value = e['Value'];
       const key = e['Key'];
-      // An intrinsic Key / Value cannot be resolved locally; dropping the
-      // Key would match the Value under ANY key (widening the rule).
+      // Dropping an intrinsic Key would match the Value under any key, widening the rule.
       if ((value && typeof value === 'object') || (key && typeof key === 'object')) {
         return undefined;
       }
-      // Any other malformed entry is dropped (all dropped -> the caller skips).
       if (typeof value !== 'string' || (key !== undefined && typeof key !== 'string')) continue;
       parsed.push(key !== undefined ? { key, value } : { value });
     }
@@ -1313,11 +930,6 @@ function isIntrinsic(obj: Record<string, unknown>): boolean {
   return Object.keys(obj).some((k) => k === 'Ref' || k.startsWith('Fn::'));
 }
 
-/**
- * Cheap CIDR validity check used at parse time. Mirrors the more permissive
- * matcher (`albCidrMatches`) but only confirms shape; we do not need to
- * remember the parsed bytes here.
- */
 function isValidCidr(value: string): boolean {
   const slash = value.indexOf('/');
   if (slash === -1) return false;
@@ -1337,13 +949,7 @@ function isValidCidr(value: string): boolean {
   return false;
 }
 
-/**
- * Extract a condition's raw values from either the typed `<Field>Config`
- * sub-object's `Values` or the legacy top-level `Values` array. Returns
- * `undefined` when the list itself is not a literal array (`Values` is an
- * intrinsic such as `Fn::Split` over a CommaDelimitedList parameter, or the
- * whole config is an intrinsic): reading it as empty would drop the field.
- */
+/** undefined for a non-literal list: reading it as empty would drop the constraint. */
 function rawConditionValues(
   cond: Record<string, unknown>,
   configKey: string
@@ -1360,25 +966,11 @@ function rawConditionValues(
   return cond['Values'] === undefined ? [] : undefined;
 }
 
-/**
- * Extract a condition's string values. Returns `undefined` when any value is
- * not a literal string (an intrinsic such as `Ref` / `Fn::GetAtt` /
- * `Fn::Join` / `Fn::ImportValue` that cannot be resolved locally): dropping
- * that value would leave the field emptier than authored — an empty field is
- * no constraint at all — so the caller must skip the rule instead.
- */
 function conditionValues(cond: Record<string, unknown>, configKey: string): string[] | undefined {
   const raw = rawConditionValues(cond, configKey);
   return raw?.every((v): v is string => typeof v === 'string') ? raw : undefined;
 }
 
-/**
- * Extract a `host-header` condition's values. `Fn::GetAtt [<Alb>, DNSName]` of
- * the ALB the listener belongs to means "addressed to this load balancer";
- * every request that reaches the local front door is addressed to it, so the
- * value becomes the match-all `*`. Any other non-literal value makes the
- * result `undefined` (see {@link conditionValues}).
- */
 function hostHeaderConditionValues(
   cond: Record<string, unknown>,
   albLogicalId: string
@@ -1414,7 +1006,6 @@ function unresolvableConditionWarning(ruleLabel: string, field: string, tail: st
   );
 }
 
-/** Collect a forward action's `(targetGroupRef, weight)` pairs (single + ForwardConfig forms). */
 function collectForwardTargetGroupRefs(
   action: Record<string, unknown>
 ): Array<{ tgRef: string; weight: number }> {
@@ -1436,12 +1027,6 @@ function collectForwardTargetGroupRefs(
   return out;
 }
 
-/**
- * True when `action` is a `forward` that references a target group via a
- * NON-`Ref` arn (literal / `Fn::GetAtt` / cross-stack) — i.e. a forward we
- * could not resolve to an in-stack target group. Used to warn rather than
- * silently skip.
- */
 function hasUnresolvableForward(action: Record<string, unknown>): boolean {
   if (action['TargetGroupArn'] !== undefined && refOf(action['TargetGroupArn']) === undefined) {
     return true;
@@ -1481,37 +1066,23 @@ function parseContainerPort(raw: unknown): number | undefined {
   return parsePort(raw);
 }
 
-/**
- * Parse a `ForwardConfig.TargetGroups[].Weight`. ALB weights are 0-999; a
- * missing weight defaults to 1 (CDK's `weightedForward` always emits one, but
- * a hand-rolled template may omit it). Negative / non-numeric clamps to 0.
- */
 function parseWeight(raw: unknown): number {
   if (typeof raw === 'number' && Number.isFinite(raw)) return raw < 0 ? 0 : raw;
   if (typeof raw === 'string' && /^\d+$/.test(raw)) return parseInt(raw, 10);
   return 1;
 }
 
-/** ALB emits redirect status as `HTTP_301` / `HTTP_302`; default to 302 when absent / unknown. */
 function parseRedirectStatusCode(raw: unknown): 301 | 302 {
   if (raw === 'HTTP_301' || raw === '301' || raw === 301) return 301;
   return 302;
 }
 
-/** Parse a `FixedResponseConfig.StatusCode` (a numeric string); default 200 when absent. */
 function parseFixedResponseStatusCode(raw: unknown): number {
   if (typeof raw === 'number' && Number.isInteger(raw)) return raw;
   if (typeof raw === 'string' && /^\d+$/.test(raw)) return parseInt(raw, 10);
   return 200;
 }
 
-/**
- * Parse a literal ListenerRule `Priority` (ALB priorities are 1-50000, lower =
- * higher precedence). Only an integer 1-50000 (number or digit string) is a
- * literal; anything else (missing, an intrinsic, a fraction, 0, out of range)
- * is `undefined` and the caller places it via {@link widenIfGuarded} (last
- * when unguarded, first when guarded).
- */
 function parsePriority(raw: unknown): number | undefined {
   let n: number | undefined;
   if (typeof raw === 'number' && Number.isInteger(raw)) n = raw;
@@ -1519,41 +1090,24 @@ function parsePriority(raw: unknown): number | undefined {
   return n !== undefined && n >= 1 && n <= 50000 ? n : undefined;
 }
 
-/** Where a guarded rule with a non-literal Priority sorts: before every ALB priority (1-50000). */
 const UNPLACEABLE_GUARDED_PRIORITY = 0;
 
-/** ALB's default session cookie name prefix (suffixed `-0` / `-1` / ... by ALB). */
 const DEFAULT_ALB_SESSION_COOKIE = 'AWSELBAuthSessionCookie';
 
 /**
- * Cognito User Pool ARN shape:
- *   `arn:aws:cognito-idp:<region>:<account>:userpool/<pool-id>`
- * The pool id itself contains a `_`, but never a `/`, so anchoring on the
- * `userpool/` segment is robust. The region is restricted to `[a-z0-9-]` because
- * it is spliced into the JWKS host (`cognito-idp.<region>.amazonaws.com`): a
- * value such as `evil.example/x` must not steer that fetch to another host.
+ * Keep the region charset strict: it is spliced into the JWKS host, so a crafted value must not
+ * redirect that fetch.
  */
 const COGNITO_USERPOOL_ARN = /^arn:[^:]+:cognito-idp:([a-z0-9-]+):[^:]+:userpool\/([^/]+)$/;
 
 type GuardKind = FrontDoorAuthGuard['kind'];
 
-/**
- * One config field's value, or why it has none. `stateSourceActive` marks an
- * intrinsic that a state source was asked to resolve (loaded or failed), so
- * the warning does not tell the user to pass one.
- */
 type FieldResult =
   | { value: string }
   | { reason: string; intrinsic: boolean; stateSourceActive?: boolean };
 
-/**
- * A stack's substitution context for {@link resolveFrontDoorAuthGuardIntrinsics}:
- * the loaded state, `{ loadError }` when a state source was active but the
- * stack's state did not load, or `undefined` when no state source is active.
- */
 export type AuthGuardStateContext = SubstitutionContext | { loadError: string } | undefined;
 
-/** The two required config fields of each authenticate-* kind. */
 function fieldNames(kind: GuardKind): { primary: string; audience: string; config: string } {
   return kind === 'authenticate-cognito'
     ? { primary: 'UserPoolArn', audience: 'UserPoolClientId', config: 'AuthenticateCognitoConfig' }
@@ -1564,7 +1118,6 @@ function isIntrinsicValue(value: unknown): boolean {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** A literal field value: a non-empty string, or why it is not one. */
 function literalField(raw: unknown): FieldResult {
   if (typeof raw === 'string') {
     return raw === '' ? { reason: 'it is an empty string', intrinsic: false } : { value: raw };
@@ -1573,10 +1126,8 @@ function literalField(raw: unknown): FieldResult {
 }
 
 /**
- * The placeholder guard an unresolvable authenticate-* config is served with
- * (#1004): a Cognito-shaped issuer naming a pool that does not exist, so the
- * JWKS fetch fails into the documented pass-through mode. A request without a
- * Bearer token is refused (401); any Bearer token is admitted, warned.
+ * Names a nonexistent pool so the JWKS fetch fails into pass-through: no Bearer token gets 401,
+ * any Bearer token is admitted (warned).
  */
 function placeholderGuard(
   kind: GuardKind,
@@ -1584,7 +1135,7 @@ function placeholderGuard(
   sessionCookieName: string,
   pending?: FrontDoorAuthGuardPending
 ): FrontDoorAuthGuard {
-  // The id lands in the JWKS URL path; keep it to URL-safe characters.
+  // The id lands in the JWKS URL path; keep it URL-safe.
   const issuer = jwtPlaceholderIssuer(siteLogicalId.replace(/[^A-Za-z0-9]/g, ''));
   return {
     kind,
@@ -1597,13 +1148,7 @@ function placeholderGuard(
   };
 }
 
-/**
- * An OIDC `Issuer` the guard verifies against: any `http://` or `https://`
- * URL. ALB itself requires `https://` and rejects a plain-`http://` issuer at
- * deploy time, so an `http://` value is only ever a local test IdP; it is
- * still verified, as it was before #1004. A non-http(s), unparseable or empty
- * value is unresolved.
- */
+/** http:// is deliberately accepted for local test IdPs, although deployed ALB requires https://. */
 function isUsableOidcIssuer(value: string): boolean {
   let url: URL;
   try {
@@ -1614,14 +1159,6 @@ function isUsableOidcIssuer(value: string): boolean {
   return url.protocol === 'https:' || url.protocol === 'http:';
 }
 
-/**
- * The one builder every guard goes through — literal template values and
- * values resolved from state alike (#1004). The primary field (Cognito
- * `UserPoolArn` / OIDC `Issuer`) must be a Cognito user pool ARN / an
- * `http(s)://` URL; otherwise the placeholder guard is returned. An audience
- * that has no value leaves the audience unchecked. Every shortfall is
- * reported through `warn`, keyed by the field it concerns.
- */
 function materializeGuard(
   kind: GuardKind,
   primary: FieldResult,
@@ -1714,18 +1251,6 @@ function materializeGuard(
   };
 }
 
-/**
- * Parse an `authenticate-cognito` / `authenticate-oidc` ALB action into a
- * {@link FrontDoorAuthGuard}. A declared guard is never dropped (#1004):
- *
- * - every required field is a usable literal: the real guard;
- * - a required field is an intrinsic: the placeholder guard carrying
- *   `pending`, resolved by {@link resolveFrontDoorAuthGuardIntrinsics} once
- *   the state source has loaded;
- * - the config block is missing, or a literal is unusable (a malformed
- *   UserPoolArn, a non-https Issuer, an empty string): the placeholder guard,
- *   warned — a request without a Bearer token is refused.
- */
 function parseAuthenticateAction(
   action: Record<string, unknown>,
   type: GuardKind,
@@ -1770,7 +1295,6 @@ function parseAuthenticateAction(
   );
 }
 
-/** Resolve one raw config field against a stack's state. */
 function resolveField(
   raw: unknown,
   context: AuthGuardStateContext,
@@ -1800,10 +1324,6 @@ function resolveField(
   };
 }
 
-/**
- * Resolve one guard's pending intrinsics; a guard without `pending` is
- * returned as-is. See {@link resolveFrontDoorAuthGuardIntrinsics}.
- */
 function resolvePendingGuard(
   guard: FrontDoorAuthGuard,
   contextFor: (stackName: string) => AuthGuardStateContext,
@@ -1824,24 +1344,6 @@ function resolvePendingGuard(
   );
 }
 
-/**
- * Resolve every `start-alb` authenticate-* guard whose template config is an
- * intrinsic (#1004) — the listener default guard and every rule guard —
- * against its stack's state, once a state source has loaded. `contextFor`
- * returns the stack's substitution context, `{ loadError }` when a state
- * source was active but the stack's state did not load (the cause lands in
- * the warning), or `undefined` when no state source is active. Pure: returns new listeners, leaving the input untouched.
- *
- * - Every field resolves to a usable value: the real guard, exactly as with
- *   literal values.
- * - The primary field (`UserPoolArn` / `Issuer`) does not resolve, or
- *   resolves to an unusable value: the placeholder guard stays — a request
- *   without a Bearer token gets 401, any Bearer token is admitted (warned).
- * - Only the audience does not resolve: signature, issuer and expiry are
- *   verified, the audience is not (warned).
- *
- * `warned` dedups the warnings by stack + logical id + field.
- */
 export function resolveFrontDoorAuthGuardIntrinsics<
   L extends {
     defaultAuthGuard?: FrontDoorAuthGuard;
@@ -1870,7 +1372,6 @@ export function resolveFrontDoorAuthGuardIntrinsics<
   }));
 }
 
-/** The stacks owning a guard that awaits state (#1004), deduplicated. */
 export function pendingAuthGuardStackNames(
   listeners: ReadonlyArray<{
     defaultAuthGuard?: FrontDoorAuthGuard;

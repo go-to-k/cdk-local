@@ -1,58 +1,25 @@
-/**
- * The non-CORS half of a CloudFront `AWS::CloudFront::ResponseHeadersPolicy`:
- * `SecurityHeadersConfig`, `CustomHeadersConfig` and `RemoveHeadersConfig`.
- * (The `CorsConfig` half lives in cors-handler, shared with `start-api`.)
- *
- * `start-cloudfront` resolves one per cache behavior and applies it to every
- * response it sends to the viewer, as CloudFront does at the edge:
- *
- * - `RemoveHeadersConfig` runs first, so a header the policy both removes and
- *   adds is still sent (with the policy's value).
- * - Each security / custom header carries `Override`: `true` replaces the
- *   origin's header, `false` adds the header only when the origin did not
- *   send one.
- *
- * `ServerTimingHeadersConfig` is not reproduced: its metrics describe the
- * CloudFront edge and cache layers, which do not exist locally.
- */
-
 import type { CloudFormationTemplate } from '../types/resource.js';
 import { pickRhpRefLogicalId } from './cors-handler.js';
 
-/** One header the policy sets on the viewer response. */
 export interface PolicyHeader {
   name: string;
   value: string;
-  /** `true` replaces an origin header of the same name; `false` keeps it. */
   override: boolean;
 }
 
-/** The resolved non-CORS headers of a response headers policy. */
 export interface ResponseHeadersPolicyHeaders {
-  /** Header names removed from the response before {@link set} is applied. */
+  /** Removal runs before `set`, so a header both removed and added is still sent. */
   remove: string[];
   set: PolicyHeader[];
-  /**
-   * Headers left out because their value is not a literal in the template (a
-   * CDK token such as `Fn::GetAtt` / `Fn::Join`), so the caller can warn.
-   */
   skipped: string[];
 }
 
-/** Minimal response surface the policy writes to (Node's `ServerResponse` satisfies it). */
 export interface HeaderWritable {
   hasHeader(name: string): boolean;
   setHeader(name: string, value: string): unknown;
   removeHeader(name: string): void;
 }
 
-/**
- * Resolve a cache behavior's `ResponseHeadersPolicyId` to the policy's
- * security, custom and remove headers. Returns undefined unless the value is a
- * `{ Ref: <logicalId> }` to a local `AWS::CloudFront::ResponseHeadersPolicy`
- * that declares at least one of them (an AWS-managed-policy id literal cannot
- * be read locally).
- */
 export function resolveResponseHeadersPolicyHeaders(
   template: CloudFormationTemplate,
   responseHeadersPolicyId: unknown
@@ -76,12 +43,6 @@ export function resolveResponseHeadersPolicyHeaders(
   return { remove, set, skipped };
 }
 
-/**
- * Apply the policy to a response whose headers are already set: remove the
- * policy's remove-list, then set each header, honoring its `Override`. A
- * header Node refuses (an invalid name or value) is skipped and reported
- * through `onInvalid`, so one bad entry does not drop the rest.
- */
 export function applyResponseHeadersPolicyHeaders(
   res: HeaderWritable,
   policy: ResponseHeadersPolicyHeaders,

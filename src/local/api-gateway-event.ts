@@ -1,64 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import type { DiscoveredRoute } from './route-discovery.js';
 
-/**
- * HTTP request shape the event-builders consume. Decoupled from
- * `node:http`'s `IncomingMessage` so the builders are pure-functional and
- * unit-testable without a real socket.
- */
 export interface HttpRequestSnapshot {
-  /** HTTP method, uppercased (`GET` / `POST` / ...). */
   method: string;
-  /**
-   * Full URL path including query string, NOT decoded. Example:
-   * `/items/123?foo=bar%20baz&foo=baz`.
-   */
   rawUrl: string;
-  /**
-   * Headers as a key → array map (multiple values per name preserved).
-   * Header names should be passed in their on-wire case; the builders
-   * lowercase them per spec.
-   */
   headers: Record<string, string[]>;
-  /** Request body as a Buffer. Empty body → zero-length Buffer. */
   body: Buffer;
-  /** The remote socket address (`socket.remoteAddress`). May be undefined. */
   sourceIp?: string;
-  /**
-   * Verified client certificate, populated only when the server is
-   * running in mTLS mode (`https.createServer({requestCert: true,
-   * rejectUnauthorized: true, ...})`) AND the TLS handshake succeeded.
-   * Surfaced on the event under `requestContext.identity.clientCert`
-   * (REST v1) and `requestContext.authentication.clientCert` (HTTP v2)
-   * per AWS API Gateway's mutual-TLS event shape.
-   *
-   * Shape (matches AWS):
-   * ```
-   * {
-   *   clientCertPem: string,  // PEM-encoded certificate
-   *   subjectDN:     string,  // "CN=client,O=example,C=US"
-   *   issuerDN:      string,  // "CN=My CA,O=example,C=US"
-   *   serialNumber:  string,  // "01:23:45:..." (hex)
-   *   validity: { notBefore: string, notAfter: string },
-   * }
-   * ```
-   * The shape's exact key set is opaque to the event-builder — it is
-   * passed through verbatim. The http-server module owns the
-   * `PeerCertificate -> AWS shape` conversion via
-   * `peerCertificateToAws`.
-   */
   clientCert?: Record<string, unknown>;
 }
 
-/**
- * The matched route plus the path-parameter capture map produced by the
- * route-matcher. `matchedPath` is the literal request path that matched
- * (with placeholders substituted), used for `requestContext.http.path`.
- */
 export interface MatchedRouteContext {
   route: DiscoveredRoute;
   pathParameters: Record<string, string>;
-  /** The literal request path (e.g. `/items/123`) — not decoded. */
   matchedPath: string;
 }
 
@@ -68,27 +22,8 @@ const MOCK_DOMAIN_NAME = 'localhost';
 const MOCK_API_ID = 'local';
 
 /**
- * Build the HTTP API v2 / Function URL event payload.
- *
- * Spec: https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-develop-integrations-lambda.html#http-api-develop-integrations-lambda.proxy-format
- *
- * Key points (C4 / C5 / C11 / C14):
- *   - Header names are lowercased; duplicate-named headers are joined with
- *     `,` into a single string (NOT an array).
- *   - Cookies live in their own `cookies: string[]` field, separated from
- *     `headers` by splitting the `cookie` header on `; `.
- *   - `rawPath` / `rawQueryString` are NOT decoded.
- *   - `pathParameters` / `queryStringParameters` values ARE
- *     `decodeURIComponent`'d.
- *   - `stageVariables: null` (explicit null, not undefined).
- *   - `requestContext.authorizer: null` and `requestContext.authentication:
- *     null` (explicit nulls — `"authorizer" in event.requestContext` is a
- *     real check pattern in user code).
- *   - `body` is base64 when the content is binary; otherwise UTF-8.
- *     Heuristic: when the headers carry a textual content-type
- *     (`text/*`, `application/json`, `application/xml`, `application/javascript`,
- *     `application/x-www-form-urlencoded`, `application/graphql`), the body is
- *     UTF-8; otherwise base64. Mirrors what API Gateway emits.
+ * stageVariables, authorizer and authentication are explicit null, never omitted: user code checks
+ * them with `in`.
  */
 export function buildHttpApiV2Event(
   req: HttpRequestSnapshot,
@@ -117,9 +52,6 @@ export function buildHttpApiV2Event(
     headers,
     queryStringParameters,
     pathParameters: decodePathParameters(ctx.pathParameters),
-    // PR 8c: surface the route's resolved Stage Variables (or `null`
-    // for routes without a Stage — Function URLs, plus HTTP API routes
-    // when no Stage with matching variables was attached).
     stageVariables: ctx.route.stageVariables ?? null,
     requestContext: {
       accountId: MOCK_ACCOUNT_ID,
@@ -138,12 +70,6 @@ export function buildHttpApiV2Event(
       stage: ctx.route.stage,
       time: formatRequestTime(now),
       timeEpoch: now.getTime(),
-      // mTLS: when the server is in https + requestCert mode, the
-      // verified peer certificate lands under `authentication.clientCert`
-      // per AWS HTTP API's mTLS event shape. When not in mTLS mode,
-      // `authentication` stays explicit-null (the pre-PR behavior — user
-      // code that does `"authentication" in event.requestContext` keeps
-      // seeing the field).
       authentication: req.clientCert ? { clientCert: req.clientCert } : null,
       authorizer: null,
     },
@@ -153,23 +79,6 @@ export function buildHttpApiV2Event(
   return event;
 }
 
-/**
- * Build the REST v1 proxy event payload (the legacy shape used by
- * `AWS::ApiGateway::Method` integrations of type AWS_PROXY).
- *
- * Spec: https://docs.aws.amazon.com/apigateway/latest/developerguide/set-up-lambda-proxy-integrations.html#api-gateway-simple-proxy-for-lambda-input-format
- *
- * Differences from v2:
- *   - Header / query-string duplicates are kept in dedicated
- *     `multiValueHeaders` / `multiValueQueryStringParameters` arrays
- *     **alongside** the singular maps (the singular form keeps the LAST
- *     value, matching API Gateway behavior).
- *   - Cookies stay inline in the `cookie` header — there is no separate
- *     `cookies` array.
- *   - `requestContext` is REST-flavored (no `http` sub-object); identity
- *     and stage live at the top level of requestContext.
- *   - `pathParameters` may be `null` when there are none (matches AWS).
- */
 export function buildRestV1Event(
   req: HttpRequestSnapshot,
   ctx: MatchedRouteContext,
@@ -197,9 +106,6 @@ export function buildRestV1Event(
         ? multiValueQueryStringParameters
         : null,
     pathParameters: Object.keys(pathParams).length > 0 ? pathParams : null,
-    // PR 8c: surface the route's resolved Stage Variables (or `null`).
-    // REST v1 hardcoded `null` pre-PR; with `attachStageContext` the
-    // route now carries the deployed Stage's `Variables` map.
     stageVariables: ctx.route.stageVariables ?? null,
     requestContext: {
       accountId: MOCK_ACCOUNT_ID,
@@ -210,11 +116,6 @@ export function buildRestV1Event(
       identity: {
         sourceIp: req.sourceIp ?? '127.0.0.1',
         userAgent: headers['user-agent'] ?? '',
-        // mTLS: the verified peer certificate goes under
-        // `requestContext.identity.clientCert` per AWS REST v1's
-        // mutual-TLS event shape. Only surfaced when mTLS is active;
-        // otherwise the key is omitted (matches deployed REST v1
-        // behavior on non-mTLS APIs).
         ...(req.clientCert && { clientCert: req.clientCert }),
       },
       path: `/${ctx.route.stage}${ctx.matchedPath}`,
@@ -229,48 +130,16 @@ export function buildRestV1Event(
     body: req.body.length === 0 ? null : body,
     isBase64Encoded,
   };
-  // C11: rawPath isn't part of the v1 spec but we keep the rawQueryString
-  // line out — RestV1 doesn't expose it directly. Consumers wanting raw
-  // values can re-decode the singular maps.
   void rawPath;
   return event;
 }
 
-/**
- * Authorizer payload shapes the http-server may set on the event after
- * the authorizer pass succeeded. The shape is dispatched on `kind`:
- *
- *   - `'lambda-rest-v1'` — REST v1 Lambda authorizer. The `context` map
- *     and (optional) `principalId` go under `event.requestContext.authorizer`.
- *     Per the deployed shape, the `principalId` field is named `principalId`
- *     and the context fields land flat alongside it.
- *
- *   - `'lambda-http-v2'` — HTTP v2 Lambda authorizer. The same data goes
- *     under `event.requestContext.authorizer.lambda`.
- *
- *   - `'cognito-rest-v1'` — REST v1 Cognito authorizer. Claims land under
- *     `event.requestContext.authorizer.claims`.
- *
- *   - `'jwt-http-v2'` — HTTP v2 JWT authorizer. Claims land under
- *     `event.requestContext.authorizer.jwt.claims`; the `scopes` array
- *     mirrors AWS-deployed behavior (always present, may be empty).
- */
 export type AuthorizerEventOverlay =
   | { kind: 'lambda-rest-v1'; principalId?: string; context?: Record<string, unknown> }
   | { kind: 'lambda-http-v2'; principalId?: string; context?: Record<string, unknown> }
   | { kind: 'cognito-rest-v1'; claims: Record<string, unknown> }
   | { kind: 'jwt-http-v2'; claims: Record<string, unknown>; scopes?: string[] };
 
-/**
- * Mutate `event.requestContext.authorizer` (and `.authorizer.lambda` /
- * `.authorizer.jwt` for v2) per {@link AuthorizerEventOverlay}. The
- * default `null` value is replaced with an object — user code that
- * checks `"authorizer" in event.requestContext` continues to see a
- * truthy value.
- *
- * Pure-functional: takes an event, returns a new event with the
- * overlay applied. Does not mutate the input.
- */
 export function applyAuthorizerOverlay(
   event: Record<string, unknown>,
   overlay: AuthorizerEventOverlay
@@ -319,22 +188,12 @@ export function applyAuthorizerOverlay(
   };
 }
 
-/**
- * Split the request URL into `rawPath` (everything before `?`) and
- * `rawQueryString` (everything after, or `''`). Neither component is
- * decoded — that's the whole point of "raw" per the AWS spec.
- */
 function splitRawUrl(rawUrl: string): { rawPath: string; rawQueryString: string } {
   const q = rawUrl.indexOf('?');
   if (q === -1) return { rawPath: rawUrl, rawQueryString: '' };
   return { rawPath: rawUrl.slice(0, q), rawQueryString: rawUrl.slice(q + 1) };
 }
 
-/**
- * V2 header normalization (C14): lowercase every header name, comma-join
- * duplicate values into a single string, and split out the `cookie`
- * header into a `cookies` array (C5).
- */
 function normalizeHeadersV2(rawHeaders: Record<string, string[]>): {
   headers: Record<string, string>;
   cookies: string[];
@@ -344,8 +203,6 @@ function normalizeHeadersV2(rawHeaders: Record<string, string[]>): {
   for (const [name, values] of Object.entries(rawHeaders)) {
     const lower = name.toLowerCase();
     if (lower === 'cookie') {
-      // Spec: split the request `Cookie:` header on `;` (with optional
-      // surrounding whitespace) into individual `name=value` cookies.
       cookies = values
         .flatMap((v) => v.split(';'))
         .map((s) => s.trim())
@@ -357,11 +214,6 @@ function normalizeHeadersV2(rawHeaders: Record<string, string[]>): {
   return { headers, cookies };
 }
 
-/**
- * V1 header normalization: lowercase every name and produce BOTH the
- * singular map (last value wins per AWS behavior) and the multi-value
- * map (every value preserved).
- */
 function normalizeHeadersV1(rawHeaders: Record<string, string[]>): {
   singular: Record<string, string>;
   multi: Record<string, string[]>;
@@ -377,11 +229,6 @@ function normalizeHeadersV1(rawHeaders: Record<string, string[]>): {
   return { singular, multi };
 }
 
-/**
- * V2 query-string parsing (C11 / C14): names and values are
- * `decodeURIComponent`'d; duplicate-named pairs are comma-joined into a
- * single value.
- */
 function parseQueryStringV2(rawQueryString: string): Record<string, string> {
   if (rawQueryString.length === 0) return {};
   const out: Record<string, string[]> = {};
@@ -400,11 +247,6 @@ function parseQueryStringV2(rawQueryString: string): Record<string, string> {
   return result;
 }
 
-/**
- * V1 query-string parsing: same decoding rules, but produce BOTH a
- * singular (last-wins) map and a multi-value map, matching the v1 event
- * shape.
- */
 function parseQueryStringV1(rawQueryString: string): {
   singular: Record<string, string>;
   multi: Record<string, string[]>;
@@ -429,11 +271,6 @@ function parseQueryStringV1(rawQueryString: string): {
   return { singular, multi };
 }
 
-/**
- * Decode every value in a path-parameter map. Keys are always literal
- * names from the route pattern (no decoding needed); values come from the
- * URL and are `decodeURIComponent`'d per C11.
- */
 function decodePathParameters(pathParameters: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(pathParameters)) {
@@ -442,11 +279,6 @@ function decodePathParameters(pathParameters: Record<string, string>): Record<st
   return out;
 }
 
-/**
- * Decode a URL component, falling back to the raw value when
- * `decodeURIComponent` throws on an invalid escape sequence (`%ZZ`).
- * Mirrors API Gateway's lenient behavior.
- */
 function safeDecode(s: string): string {
   try {
     return decodeURIComponent(s);
@@ -455,13 +287,6 @@ function safeDecode(s: string): string {
   }
 }
 
-/**
- * Encode a Buffer as the event's `body` string + `isBase64Encoded` flag.
- *
- * Heuristic: textual content types pass through as UTF-8; everything else
- * is base64. The list of textual prefixes mirrors what real API Gateway
- * emits when the integration is a Lambda Proxy.
- */
 function encodeBody(body: Buffer, contentType: string): { body: string; isBase64Encoded: boolean } {
   if (body.length === 0) {
     return { body: '', isBase64Encoded: false };
@@ -481,22 +306,12 @@ const TEXT_PREFIXES = [
   'application/graphql',
 ];
 
-/**
- * Whether the given `Content-Type` value indicates textual data (so the
- * event body should be UTF-8 instead of base64).
- */
 function isTextualContentType(contentType: string): boolean {
   if (!contentType) return false;
   const lower = contentType.toLowerCase();
   return TEXT_PREFIXES.some((p) => lower.startsWith(p));
 }
 
-/**
- * Format a Date as the API Gateway request-time string
- * (`10/May/2026:12:00:00 +0000`). Always emits UTC — the local server is
- * not timezone-aware and consistency is more useful than developer-locale
- * accuracy.
- */
 function formatRequestTime(d: Date): string {
   const months = [
     'Jan',

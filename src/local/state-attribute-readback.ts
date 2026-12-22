@@ -1,42 +1,10 @@
-/**
- * `Fn::GetAtt` read-back for a state source that records no attributes
- * (go-to-k/cdk-local#1063).
- *
- * `--from-cfn-stack` builds every record from `ListStackResources`, which
- * returns physical IDs only, so `resolveGetAtt` (`state-resolver.ts`) finds
- * no attribute to substitute. {@link prefetchStateAttributes} closes that gap
- * for the values one command is about to substitute: it collects their
- * `Fn::GetAtt` reads, asks the provider's
- * {@link LocalStateProvider.resolveAttribute} for each attribute the record
- * did not capture, and returns a copy of the resource map with the answers
- * filled in. Every reader of a record's `attributes` (the substituter, the
- * ECS argv secret check, the credential classification) then sees them
- * exactly as it sees attributes a host's state recorded, so the existing
- * sync resolution runs unchanged and a secret-capable attribute is kept off
- * the `docker run` argv by the same type-based rule.
- *
- * A failed read leaves the attribute absent and records why
- * ({@link attributeReadbackFailure}); `resolveGetAtt` appends that cause to
- * its "attribute not captured" reason, so the existing warn-and-drop line
- * names it. Nothing here throws.
- *
- * The helpers that decide HOW a CloudFormation record is read back through
- * Cloud Control ({@link cloudControlIdentifierFor}, {@link attributeFromModel})
- * live here too, pure so they can be tested without an SDK.
- */
-
 import type { ResourceState } from '../types/state.js';
 import type { LocalStateProvider } from './local-state-provider.js';
 import { getAttReads } from './secret-attributes.js';
 import { displayIdent } from '../utils/ident-display.js';
 
-/** Why the read-back of each attribute of a record failed, by attribute. */
 const failures = new WeakMap<ResourceState, ReadonlyMap<string, string>>();
 
-/**
- * Why reading `attribute` of `record` back from the deployed resource failed,
- * or `undefined` when no read-back was attempted for it (or it succeeded).
- */
 export function attributeReadbackFailure(
   record: ResourceState,
   attribute: string
@@ -44,12 +12,6 @@ export function attributeReadbackFailure(
   return failures.get(record)?.get(attribute);
 }
 
-/**
- * The `[logicalId, attribute]` pairs of `values` that `resources` holds a
- * record for but whose attribute it did not capture, deduplicated.
- * `skip` filters a read out (the ECS argv path skips the secret-capable ones
- * it refuses anyway).
- */
 export function uncapturedGetAttReads(
   resources: Readonly<Record<string, ResourceState>>,
   values: readonly unknown[],
@@ -75,21 +37,8 @@ export function uncapturedGetAttReads(
 }
 
 /**
- * `resources` with every attribute `values` read through `Fn::GetAtt` that
- * the record did not capture read back through `provider.resolveAttribute`.
- *
- * - Returns `resources` itself (no AWS call) when the provider has no
- *   read-back or no such attribute is read.
- * - Attributes are read concurrently (at most {@link READBACK_CONCURRENCY}
- *   at once); the provider caches per resource, so several attributes of one
- *   resource cost one read.
- * - Touched records are copied, never mutated: the provider's own record map
- *   (and any other caller holding it) is left as it was.
- *
- * Exported through `cdk-local/internal` for a host's own commands (#1072).
- * Call it after `provider.load()` and before `provider.dispose()`, with that
- * load's `resources`, then substitute exactly `values` against the result;
- * keep the loaded map for any other reader whose output can be printed.
+ * Call between `provider.load()` and `dispose()`; use the result only to substitute `values`, and
+ * the loaded map for anything printable.
  */
 export async function prefetchStateAttributes(
   provider: Pick<LocalStateProvider, 'resolveAttribute'> | undefined,
@@ -114,9 +63,7 @@ export async function prefetchStateAttributes(
           result: await resolve(logicalId, record.resourceType, record.physicalId, attribute),
         };
       } catch (err) {
-        // The provider contract is never to throw; one that does still only
-        // costs this attribute. The message is not printed: it may be a
-        // credential-chain error (`credential-error.ts`).
+        // Do not print the error message: it may be a credential-chain error.
         return {
           logicalId,
           attribute,
@@ -163,14 +110,9 @@ export async function prefetchStateAttributes(
   return out;
 }
 
-/**
- * How many attribute reads run at once: enough to overlap the round trips of a
- * typical handful of resources, few enough that `DescribeType` /
- * `GetResource` (low per-account rate limits) are unlikely to throttle.
- */
+/** Keep low: `DescribeType` / `GetResource` have low per-account rate limits. */
 const READBACK_CONCURRENCY = 5;
 
-/** `items.map(fn)`, at most `limit` calls in flight, results in input order. */
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   limit: number,
@@ -190,17 +132,8 @@ async function mapWithConcurrency<T, R>(
 }
 
 /**
- * The Cloud Control identifier of a CloudFormation record, or why it cannot
- * be given. Cloud Control addresses a resource by its type schema's
- * `primaryIdentifier`; the CloudFormation physical ID is that identifier for
- * most types but not all, and a wrong identifier is never sent:
- *
- * - a type Cloud Control does not provision (`NON_PROVISIONABLE`) is skipped;
- * - a composite identifier (more than one field, joined with `|` in schema
- *   order) is skipped: the physical ID is at most one of its fields;
- * - a single `...Arn` field is skipped when the physical ID is not an ARN
- *   (an `AWS::Events::Rule` physical ID is its name, its identifier its ARN);
- * - a physical ID carrying `|` is skipped (it is itself a composite).
+ * A CloudFormation physical ID is not always Cloud Control's `primaryIdentifier`; never send a
+ * wrong one.
  */
 export function cloudControlIdentifierFor(
   resourceType: string,
@@ -236,12 +169,6 @@ export function cloudControlIdentifierFor(
   return { identifier: physicalId };
 }
 
-/**
- * The value of `attribute` in a Cloud Control resource model: the property of
- * that exact name, else the dotted path (`Endpoint.Address`) into nested
- * objects. `undefined` when the model does not hold it (a write-only
- * property, or an attribute named differently from its model property).
- */
 export function attributeFromModel(
   model: Readonly<Record<string, unknown>>,
   attribute: string

@@ -41,24 +41,17 @@ import { resolveWebFunctionTarget } from '../../local/web-function-resolver.js';
 import { webFunctionFidelityWarnings } from '../../local/web-function-service-config.js';
 import { WebFunctionServe, prepareWebFunctionServe } from './web-function-serve.js';
 
-/** Options for `cdkl start-web-function`. */
 export interface LocalStartWebFunctionOptions extends LambdaContainerEnvOptions {
   app?: string;
   output: string;
   context?: string[];
   verbose?: boolean;
   roleArn?: string;
-  /** `--revision <logicalId>`: serve this revision instead of the endpoint's pick. */
   revision?: string;
-  /** Host port (`--port`, default 0 = OS-assigned). */
   port: number;
-  /** Address the port is published on (`--host`, default 127.0.0.1). */
   host: string;
-  /** `--platform`; default: the runtime row's first architecture. */
   platform?: string;
-  /** `--no-pull` sets this false. */
   pull?: boolean;
-  /** Readiness deadline in ms (`--timeout`). */
   timeout: number;
 }
 
@@ -70,15 +63,6 @@ function parsePort(raw: string): number {
   return n;
 }
 
-/**
- * `cdkl start-web-function <target>` — serve an AWS Lambda Web Function from
- * the CDK app on a local port (issue #831). Resolves the target to ONE revision
- * (`web-function-resolver`), its code to a local artifact
- * (`web-function-artifact`, seam 1) and its runtime to an image + start command
- * (`web-function-runtime`, seam 2), builds the env through the same resolver
- * `cdkl invoke` uses, boots the server container and blocks until SIGINT /
- * SIGTERM.
- */
 async function localStartWebFunctionCommand(
   target: string | undefined,
   options: LocalStartWebFunctionOptions,
@@ -165,20 +149,15 @@ async function localStartWebFunctionCommand(
   });
   let shuttingDown = false;
 
-  // Armed before the first host-side effect (the extracted bundle), so ^C
-  // during the extraction or a long first pull still removes it.
+  // Arm before the bundle is extracted, so ^C during extraction or a long pull still removes it.
   const shutdown = async (signal: StopSignal): Promise<void> => {
     if (shuttingDown) {
-      // A second signal. Abandon ONLY while teardown waits on an in-flight
-      // `docker run` (which may never return). Once it is removing the
-      // container / bundle, finish: a double ^C reaches the whole process group,
-      // so exiting here would also cut short the `docker rm -f` child and leave
-      // a credential-bearing container running.
+      // Abandon on a second signal only while awaiting `docker run`; a double ^C also kills the
+      // `docker rm -f` child, leaking credentials.
       if (!serve.waitingOnRun) {
         logger.info(`Received ${signal} again; still removing the container, please wait...`);
         return;
       }
-      // The bundle is ours alone: remove it now, synchronously.
       serve.disposeArtifactNow();
       logger.warn(
         `Received ${signal} again; exiting without waiting for docker run to return. The ` +
@@ -199,7 +178,6 @@ async function localStartWebFunctionCommand(
 
   try {
     const address = await serve.start();
-    // A signal mid-start: its shutdown owns the teardown and the exit.
     if (!address) return await forever();
     logger.info(
       `Server listening on http://${formatAuthority(address.host, address.port)}  ` +
@@ -212,9 +190,6 @@ async function localStartWebFunctionCommand(
     throw err;
   }
 
-  // Serving. The `docker wait` child keeps the process alive; when the server
-  // exits on its own, fail loudly (non-zero) with its last output instead of
-  // exiting 0 with the container and the extracted bundle left behind.
   const exited = serve.exited;
   if (!exited) return await forever();
   const exitCode = await exited;
@@ -228,19 +203,10 @@ async function localStartWebFunctionCommand(
 
 export interface CreateLocalStartWebFunctionCommandOptions {
   extraStateProviders?: ExtraStateProviders;
-  /** Synthesizes the CDK app in place of the built-in toolkit-lib one. */
   synthesizer?: CdkAppSynthesizer;
-  /** Embed-time branding overrides for a host wrapping this factory. */
   embedConfig?: CdkLocalEmbedConfig;
 }
 
-/**
- * `cdkl start-web-function <target>` — serve an AWS Lambda Web Function
- * (`AWS::Lambda::WebFunction` / `WebFunctionRevision` / `WebFunctionEndpoint`)
- * on a local port: one revision's code in an arm64 container listening on
- * `AWS_LAMBDA_HTTP_ENDPOINT`, with its `ServiceConfig` environment and the same
- * credential / state-source resolution as `cdkl invoke`.
- */
 export function createLocalStartWebFunctionCommand(
   opts: CreateLocalStartWebFunctionCommandOptions = {}
 ): Command {
@@ -278,11 +244,6 @@ export function createLocalStartWebFunctionCommand(
   return cmd;
 }
 
-/**
- * Register the option block `cdkl start-web-function` adds on top of the
- * shared common / app / context helpers. Shared with any host CLI wrapping this
- * factory, so a new `start-web-function`-only flag lands here once. Chainable.
- */
 export function addStartWebFunctionSpecificOptions(cmd: Command): Command {
   addAwsEndpointOptions(cmd);
   return cmd

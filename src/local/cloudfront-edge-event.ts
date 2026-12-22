@@ -1,39 +1,11 @@
-/**
- * Lambda@Edge event translation for `cdkl start-cloudfront` (issue #400).
- *
- * A behavior's `LambdaFunctionAssociations` are real Lambda functions (Node /
- * Python) that CloudFront invokes at four points in the request pipeline —
- * `viewer-request`, `origin-request` (before the origin fetch), `origin-response`
- * (after), and `viewer-response`. cdk-local already runs Lambda code in a real
- * RIE container; this module is the wire format between the local HTTP pipeline
- * and the Lambda@Edge event/response contract.
- *
- * The event is `{ Records: [{ cf: { config, request, response? } }] }`. Headers
- * are the Lambda@Edge `{ "<lowercased>": [{ key, value }] }` multi-map. A
- * request-stage function returns either a (possibly modified) `request` to
- * continue to the origin, or a `response` to short-circuit; a response-stage
- * function returns a (possibly modified) `response`. Response `status` is a
- * STRING in this contract.
- *
- * Out of scope (matching the issue): the edge runtime size/timeout tiers, and
- * the `request.origin` mutation block (origin-request can rewrite the origin —
- * locally the origin is fixed by the resolved behavior, so an `origin` the
- * function sets is ignored). Body is surfaced for the request stages when the
- * association sets `IncludeBody` (base64), and a generated/!modified response
- * body is honored.
- */
-
-/** The Lambda@Edge header multi-map: lowercased name -> [{ key (original case), value }]. */
 export type EdgeHeaders = Record<string, Array<{ key: string; value: string }>>;
 
-/** The four Lambda@Edge association event types. */
 export type EdgeEventType =
   | 'viewer-request'
   | 'origin-request'
   | 'origin-response'
   | 'viewer-response';
 
-/** A Lambda@Edge `cf.request` object. */
 export interface EdgeRequest {
   clientIp: string;
   method: string;
@@ -48,7 +20,6 @@ export interface EdgeRequest {
   };
 }
 
-/** A Lambda@Edge `cf.response` object (`status` is a string in this contract). */
 export interface EdgeResponse {
   status: string;
   statusDescription?: string;
@@ -57,7 +28,6 @@ export interface EdgeResponse {
   bodyEncoding?: 'text' | 'base64';
 }
 
-/** `cf.config`. */
 export interface EdgeConfig {
   distributionDomainName: string;
   distributionId: string;
@@ -65,26 +35,21 @@ export interface EdgeConfig {
   requestId: string;
 }
 
-/** The full event handed to a Lambda@Edge function. */
 export interface EdgeEvent {
   Records: Array<{
     cf: { config: EdgeConfig; request: EdgeRequest; response?: EdgeResponse };
   }>;
 }
 
-/** The HTTP-side request snapshot the server threads through the edge pipeline. */
 export interface EdgeRequestInput {
   clientIp: string;
   method: string;
   uri: string;
   querystring: string;
-  /** Lowercased header name -> raw values (Node's `IncomingHttpHeaders` form, normalized). */
   headers: Record<string, string[]>;
-  /** Request body — included in the event only when the association sets IncludeBody. */
   body?: Buffer;
 }
 
-/** Convert a normalized HTTP header map into the Lambda@Edge multi-map. */
 export function httpHeadersToEdge(headers: Record<string, string[]>): EdgeHeaders {
   const out: EdgeHeaders = {};
   for (const [name, values] of Object.entries(headers)) {
@@ -94,12 +59,6 @@ export function httpHeadersToEdge(headers: Record<string, string[]>): EdgeHeader
   return out;
 }
 
-/**
- * Flatten a Lambda@Edge header multi-map into a single-valued `{ name: value }`
- * map (comma-joining duplicates), EXCEPT `set-cookie`, whose values are returned
- * separately so multiple cookies survive. Pseudo / read-only headers CloudFront
- * forbids a function from setting are dropped.
- */
 export function edgeHeadersToHttp(headers: EdgeHeaders): {
   headers: Record<string, string>;
   setCookies: string[];
@@ -120,10 +79,6 @@ export function edgeHeadersToHttp(headers: EdgeHeaders): {
   return { headers: out, setCookies };
 }
 
-/**
- * Headers a Lambda@Edge function is not allowed to add/modify on a response (a
- * subset CloudFront blackholes). We drop them rather than fail the response.
- */
 const READ_ONLY_RESPONSE_HEADERS = new Set([
   'connection',
   'content-length',
@@ -136,7 +91,6 @@ const READ_ONLY_RESPONSE_HEADERS = new Set([
   'upgrade',
 ]);
 
-/** Build the request-stage event (`viewer-request` / `origin-request`). */
 export function buildEdgeRequestEvent(args: {
   eventType: 'viewer-request' | 'origin-request';
   config: Omit<EdgeConfig, 'eventType'>;
@@ -155,7 +109,6 @@ export function buildEdgeRequestEvent(args: {
   };
 }
 
-/** Build the response-stage event (`origin-response` / `viewer-response`). */
 export function buildEdgeResponseEvent(args: {
   eventType: 'origin-response' | 'viewer-response';
   config: Omit<EdgeConfig, 'eventType'>;
@@ -199,13 +152,6 @@ function toEdgeRequest(input: EdgeRequestInput, includeBody: boolean): EdgeReque
   return request;
 }
 
-/**
- * Classify a request-stage handler's return value: a `status` field means the
- * function generated a response (short-circuit); otherwise it is the
- * (possibly-modified) request to continue with. A non-object / undefined return
- * continues with the unmodified request — defensive, matching how a function
- * that just inspects the request behaves.
- */
 export type EdgeRequestOutcome =
   | { kind: 'continue'; request: EdgeRequest }
   | { kind: 'response'; response: EdgeResponse };
@@ -222,13 +168,11 @@ export function interpretEdgeRequestResult(
   return { kind: 'continue', request: coerceEdgeRequest(obj, fallback) };
 }
 
-/** Interpret a response-stage handler's return value as the (modified) response. */
 export function interpretEdgeResponseResult(result: unknown, fallback: EdgeResponse): EdgeResponse {
   if (!result || typeof result !== 'object') return fallback;
   return coerceEdgeResponse(result as Record<string, unknown>, fallback);
 }
 
-/** The server-facing shape a generated / modified edge response collapses to. */
 export interface EdgeResponseResult {
   statusCode: number;
   headers: Record<string, string>;
@@ -236,7 +180,6 @@ export interface EdgeResponseResult {
   body: Buffer;
 }
 
-/** Collapse an {@link EdgeResponse} into the server's status / headers / body. */
 export function edgeResponseToResult(
   response: EdgeResponse,
   fallbackBody?: Buffer
@@ -260,11 +203,6 @@ export function edgeResponseToResult(
   };
 }
 
-/**
- * Server-facing request-stage orchestration: given a handler's raw return value
- * and the current request input, produce either the (modified) request to
- * continue with, or the generated response to short-circuit.
- */
 export function applyEdgeRequestResult(
   result: unknown,
   base: EdgeRequestInput
@@ -278,11 +216,6 @@ export function applyEdgeRequestResult(
   return { kind: 'continue', request: applyEdgeRequest(base, outcome.request) };
 }
 
-/**
- * Server-facing response-stage orchestration: apply a handler's modified
- * response over the current status / headers, keeping the origin body unless the
- * function replaced it.
- */
 export function applyEdgeResponseResult(
   result: unknown,
   base: { statusCode: number; headers: Record<string, string> },
@@ -295,7 +228,6 @@ export function applyEdgeResponseResult(
   return edgeResponseToResult(interpretEdgeResponseResult(result, fallback), originBody);
 }
 
-/** Apply a request-stage function's modified request back onto the server's request input. */
 export function applyEdgeRequest(base: EdgeRequestInput, request: EdgeRequest): EdgeRequestInput {
   const out: EdgeRequestInput = {
     clientIp: base.clientIp,
@@ -304,7 +236,6 @@ export function applyEdgeRequest(base: EdgeRequestInput, request: EdgeRequest): 
     querystring: typeof request.querystring === 'string' ? request.querystring : base.querystring,
     headers: edgeHeadersToRawMap(request.headers) ?? base.headers,
   };
-  // A function that set request.body.action === 'replace' rewrites the body.
   if (request.body && request.body.action === 'replace' && typeof request.body.data === 'string') {
     out.body =
       request.body.encoding === 'base64'
@@ -377,7 +308,6 @@ function coerceEdgeResponse(obj: Record<string, unknown>, fallback?: EdgeRespons
   return out;
 }
 
-/** Coerce an arbitrary value into the EdgeHeaders shape, tolerating a bare `{name: 'value'}` map. */
 function coerceEdgeHeaders(value: unknown): EdgeHeaders | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const out: EdgeHeaders = {};

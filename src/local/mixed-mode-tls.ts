@@ -1,35 +1,14 @@
-// Per-run TLS material for the AWS Emulator re-signing sidecar (mixed mode).
-//
-// The sidecar terminates TLS on `127.0.0.1:<port>` inside a workload's network
-// namespace, so it needs a server certificate the workload trusts. Each run
-// makes a fresh CA and one leaf certificate for `127.0.0.1` / `::1` /
-// `localhost`, both ECDSA P-256, built here with `node:crypto` alone (Node
-// can sign but not issue certificates, and requiring `openssl` on the host
-// would add a dependency the rest of the feature does not have).
-//
-// The CA's private key never leaves this function: it signs the leaf and is
-// dropped, so nothing can mint another certificate under the CA the workload
-// trusts. Only the CA certificate (public) and the leaf key pair are returned.
-//
-// The extensions are the ones strict verifiers require (Python 3.13's
-// VERIFY_X509_STRICT, OpenSSL's x509_strict): a critical basicConstraints and
-// keyUsage on both, subject and authority key identifiers, and a leaf with an
-// extendedKeyUsage of serverAuth and a subjectAltName.
+// Never return the CA private key. Keep the certificate extensions: strict verifiers (Python 3.13,
+// OpenSSL x509_strict) reject certificates without them.
 
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 
-/** The material {@link createMixedModeTlsMaterials} returns, all PEM. */
 export interface MixedModeTlsMaterials {
-  /** The per-run CA certificate: what the workload trusts. */
   caCertPem: string;
-  /** The sidecar's server certificate, for 127.0.0.1 / ::1 / localhost. */
   certPem: string;
-  /** The sidecar's private key (PKCS#8). Secret. */
   keyPem: string;
 }
-
-// --- DER encoding -----------------------------------------------------------
 
 function der(tag: number, content: Buffer): Buffer {
   const n = content.length;
@@ -101,10 +80,8 @@ function extension(id: string, critical: boolean, value: Buffer): Buffer {
   return seq(oid(id), ...(critical ? [bool(true)] : []), octets(value));
 }
 
-/** The SHA-1 of the subjectPublicKey BIT STRING contents (RFC 5280 4.2.1.2 method 1). */
 function keyIdentifier(spkiDer: Buffer): Buffer {
-  // SPKI = SEQ { AlgorithmIdentifier, BIT STRING }: the key is the last TLV.
-  // For P-256 the BIT STRING is 66 bytes (tag, len 0x42, unused 0x00, 65-byte point).
+  // P-256 only: the last 65 bytes of the SPKI are the public key point.
   const point = spkiDer.subarray(spkiDer.length - 65);
   return createHash('sha1').update(point).digest();
 }
@@ -144,18 +121,8 @@ function issue(spec: CertSpec): string {
   return `-----BEGIN CERTIFICATE-----\n${b64.replace(/\n$/, '')}\n-----END CERTIFICATE-----\n`;
 }
 
-/**
- * Make a fresh CA and a server certificate for `127.0.0.1` / `::1` /
- * `localhost` signed by it. Valid from an hour ago (clock skew between the
- * host and a container VM) for 30 days. The CA's private key is discarded
- * before this returns.
- *
- * Host-side use case: a host CLI that starts its own re-signing sidecar
- * (mixed mode) without going through `resolveWorkloadAwsWiring`.
- */
 export function createMixedModeTlsMaterials(
   now: Date = new Date(),
-  /** Test seam: the leaf's DNS names. Production uses `localhost` only. */
   leafDnsNames: readonly string[] = ['localhost']
 ): MixedModeTlsMaterials {
   const notBefore = new Date(now.getTime() - 60 * 60 * 1000);
@@ -176,12 +143,9 @@ export function createMixedModeTlsMaterials(
     notAfter,
     extensions: [
       extension(OID_BASIC_CONSTRAINTS, true, seq(bool(true), integer(Buffer.from([0])))),
-      // keyCertSign (bit 5) + cRLSign (bit 6): 0b0000_0110, 1 unused bit.
       extension(OID_KEY_USAGE, true, bits(Buffer.from([0x06]), 1)),
       extension(OID_SKI, false, octets(caKeyId)),
       extension(OID_AKI, false, aki(caKeyId)),
-      // Defence in depth: even a leaked CA could only vouch for loopback.
-      // permittedSubtrees [0]: 127.0.0.1/32, ::1/128, DNS localhost.
       extension(
         OID_NAME_CONSTRAINTS,
         true,
@@ -222,7 +186,6 @@ export function createMixedModeTlsMaterials(
     notAfter,
     extensions: [
       extension(OID_BASIC_CONSTRAINTS, true, seq()),
-      // digitalSignature (bit 0): 0b1000_0000, 7 unused bits.
       extension(OID_KEY_USAGE, true, bits(Buffer.from([0x80]), 7)),
       extension(OID_EKU, false, seq(oid(OID_SERVER_AUTH))),
       extension(OID_SAN, false, san),
@@ -242,21 +205,9 @@ const OID_PKCS7_DATA = '1.2.840.113549.1.7.1';
 const OID_CERT_BAG = '1.2.840.113549.1.12.10.1.3';
 const OID_X509_CERTIFICATE = '1.2.840.113549.1.9.22.1';
 const OID_FRIENDLY_NAME = '1.2.840.113549.1.9.20';
-/** The JDK's "trusted certificate entry" bag attribute (ORACLE_TrustedKeyUsage). */
 const OID_JDK_TRUSTED_KEY_USAGE = '2.16.840.1.113894.746875.1.1';
 const OID_ANY_EXTENDED_KEY_USAGE = '2.5.29.37.0';
 
-/**
- * A password-less PKCS#12 trust store (no MAC, certificates unencrypted)
- * holding each PEM certificate in `pems` as a JDK trusted-certificate entry,
- * aliased `<aliasPrefix>-<n>`. It is the same layout AWS Emulator writes for
- * its own `truststore.p12`, so every JVM that reads that file reads this one
- * (`-Djavax.net.ssl.trustStoreType=PKCS12`, no password). Certificates only:
- * a trust store holds no key.
- *
- * Host-side use case: a host CLI that mounts a Java trust store for a
- * workload it starts against the AWS Emulator sidecar.
- */
 export function buildJavaTrustStore(pems: readonly string[], aliasPrefix = 'cdk-local'): Buffer {
   const bags: Buffer[] = [];
   for (const pem of pems) {
@@ -266,7 +217,6 @@ export function buildJavaTrustStore(pems: readonly string[], aliasPrefix = 'cdk-
       const body = block.replace(/-----(BEGIN|END) CERTIFICATE-----/g, '').replace(/\s+/g, '');
       const certDer = Buffer.from(body, 'base64');
       const alias = `${aliasPrefix}-${bags.length}`;
-      // BMPString: UTF-16 big endian.
       const bmp = Buffer.from(alias, 'utf16le').swap16();
       bags.push(
         seq(

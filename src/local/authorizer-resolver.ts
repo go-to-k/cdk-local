@@ -11,73 +11,17 @@ import { pickRefLogicalId } from './intrinsic-utils.js';
 import { getEmbedConfig } from './embed-config.js';
 import { substituteAgainstState, type SubstitutionContext } from './state-resolver.js';
 
-/**
- * Authorizer detection for `cdkl start-api` (PR 8b of #224).
- *
- * The route-discovery layer now collects an optional {@link AuthorizerInfo}
- * for each route whose `AuthorizationType` references an authorizer
- * resource in the same stack. The HTTP server consults this map at
- * request time and gates the route forwarding on the authorizer's
- * verdict.
- *
- * Supported authorizer kinds:
- *   - **Lambda TOKEN** (REST v1 only) — `AWS::ApiGateway::Authorizer.Type === 'TOKEN'`.
- *     Identity is the single header named in `IdentitySource` (default
- *     `method.request.header.Authorization`).
- *   - **Lambda REQUEST** — REST v1 (`Type === 'REQUEST'`) and HTTP v2
- *     (`AWS::ApiGatewayV2::Authorizer.AuthorizerType === 'REQUEST'`).
- *     Identity is a comma-separated list of `method.request.header.X` /
- *     `method.request.querystring.X` selectors (REST v1) or a list of
- *     `$request.header.X` / `$request.querystring.X` selectors (HTTP v2).
- *   - **Cognito User Pool** — REST v1 (`Type === 'COGNITO_USER_POOLS'`)
- *     extracts the JWT from `Authorization: Bearer <token>`.
- *   - **JWT** — HTTP v2 (`AuthorizerType === 'JWT'`). The `JwtConfiguration`
- *     names the `Issuer` and `Audience` for verification.
- *
- * Out of scope (hard-errored at discovery):
- *   - REST v1 Custom authorizers with non-Lambda backing.
- *   - mTLS / VPC Lambda authorizers (the latter is not a separate kind —
- *     its Lambda is just a VPC-config Lambda; we warn at startup but do
- *     not block).
- *
- * Supported with signature-verification-only semantics:
- *   - REST v1 IAM authorizers (`AuthorizationType === 'AWS_IAM'`, #447):
- *     the local server verifies SigV4 signatures against the dev's local
- *     credentials but does NOT evaluate IAM resource / action / condition
- *     policies. See `src/local/sigv4-verify.ts`.
- */
-
-/**
- * A route auth setting (go-to-k/cdk-local#1011) that is either enforced with
- * its literal / state-resolved value, or still unresolved — an intrinsic that
- * no state source answered — in which case it is NOT enforced and
- * {@link warnUnenforcedRouteAuthSettings} warns for the route with `reason`.
- */
 export type RouteAuthSetting<T> =
   | { state: 'enforced'; value: T }
   | { state: 'unresolved'; stackName: string; raw: unknown; reason: string };
 
 export interface LambdaTokenAuthorizer {
   kind: 'lambda-token';
-  /** `AWS::ApiGateway::Authorizer` logical ID. */
   logicalId: string;
-  /** Lambda logical ID resolved from `AuthorizerUri`. */
   lambdaLogicalId: string;
-  /**
-   * The single header whose value is the token. AWS docs name this
-   * `IdentitySource`, e.g. `method.request.header.Authorization`. cdk-local
-   * stores the bare lowercased header name (`authorization`).
-   */
   tokenHeader: string;
-  /** TTL in seconds; 0 disables caching. Default 300, max 3600 (REST v1 cap). */
   resultTtlSeconds: number;
-  /**
-   * The authorizer's `IdentityValidationExpression`: a token header value
-   * that does not match it is answered 401 without invoking the Lambda,
-   * as the deployed API does. Absent when the authorizer declares none.
-   */
   identityValidation?: RouteAuthSetting<string>;
-  /** Diagnostic. */
   declaredAt: string;
 }
 
@@ -85,32 +29,19 @@ export interface LambdaRequestAuthorizer {
   kind: 'lambda-request';
   logicalId: string;
   lambdaLogicalId: string;
-  /** Identity-source selectors normalized to a stable shape. */
   identitySources: ReadonlyArray<IdentitySourceSelector>;
-  /** TTL in seconds; HTTP v2 stores this on the route, REST v1 on the authorizer. */
   resultTtlSeconds: number;
-  /** Discriminator: 'rest-v1' uses 401 on missing identity, 'http-v2' falls through. */
   apiVersion: 'v1' | 'v2';
   declaredAt: string;
 }
 
-/**
- * A single Cognito User Pool referenced by a REST v1
- * `AWS::ApiGateway::Authorizer.ProviderARNs[]` entry. cdk-local extracts the
- * `region` + `userPoolId` segments out of the ARN so the JWKS URL can be
- * built without an AWS API call.
- */
 export interface CognitoPoolRef {
-  /** Original ARN as declared in `ProviderARNs[]`. */
   userPoolArn: string;
-  /** Region parsed from the user pool ARN — used to build the JWKS URL. */
   region: string;
-  /** Pool id parsed from the ARN. */
   userPoolId: string;
   /**
-   * Set on the unreachable stand-in for an intrinsic `ProviderARNs[]` entry
-   * that did not resolve (#1010). When every pool is one, the verifier skips
-   * the `iss` match so JWKS pass-through admits every token, a real one too.
+   * Stand-in for an unresolved `ProviderARNs[]` entry; if every pool is one, `iss` is not matched
+   * and any token passes.
    */
   placeholder?: true;
 }
@@ -118,125 +49,42 @@ export interface CognitoPoolRef {
 export interface CognitoUserPoolAuthorizer {
   kind: 'cognito';
   logicalId: string;
-  /**
-   * Every Cognito user pool declared on the authorizer. CFn allows
-   * `ProviderARNs[]` to carry 1+ entries — multi-pool federation is a
-   * supported pattern for multi-tenant SaaS where each tenant has its
-   * own user pool but shares one API Gateway authorizer. At request
-   * time, the JWT's `iss` claim is matched against this list and the
-   * matching pool's JWKS is used for signature verification.
-   *
-   * The list is non-empty (discovery rejects an empty `ProviderARNs[]`).
-   */
   pools: ReadonlyArray<CognitoPoolRef>;
-  /**
-   * Backwards-compatible alias for `pools[0].userPoolArn`. Pre-PR the
-   * authorizer carried a single pool; this field is retained so any
-   * downstream consumer reading `userPoolArn` keeps working. New code
-   * should read {@link pools} instead.
-   */
   userPoolArn: string;
-  /** Backwards-compatible alias for `pools[0].region`. */
   region: string;
-  /** Backwards-compatible alias for `pools[0].userPoolId`. */
   userPoolId: string;
-  /**
-   * Set when a `ProviderARNs[]` entry is an intrinsic: CDK's
-   * `CognitoUserPoolsAuthorizer` always emits `Fn::GetAtt: [<Pool>, 'Arn']`.
-   * Route discovery runs before any state source loads, so the raw entries
-   * are recorded here (index-aligned with {@link pools}) and the intrinsic
-   * ones are served as an unreachable placeholder pool meanwhile;
-   * {@link resolveJwtAuthorizerIntrinsics} resolves them from state, or
-   * warns per route that JWKS pass-through applies.
-   */
+  /** Raw `ProviderARNs[]` entries, index-aligned with `pools`. */
   pending?: { stackName: string; providerArns: readonly unknown[] };
-  /**
-   * The REST v1 method's `AuthorizationScopes` (go-to-k/cdk-local#1011): the
-   * token's `scope` claim must carry at least one of them. Absent when the
-   * method declares none.
-   */
   scopes?: RouteAuthSetting<readonly string[]>;
   /**
-   * The authorizer's `IdentityValidationExpression` (#1011). On a
-   * COGNITO_USER_POOLS authorizer API Gateway matches it against the token's
-   * `aud` claim (measured: an access token, which has none, never matches).
+   * API Gateway matches a Cognito authorizer's `IdentityValidationExpression` against `aud`, which
+   * access tokens lack.
    */
   identityValidation?: RouteAuthSetting<string>;
-  // NOTE: there is intentionally no `audience` field on REST v1 Cognito
-  // authorizers. The audience that JWT verification would check (`aud`
-  // for ID tokens, `client_id` for access tokens) is the User Pool *App
-  // Client ID*. CDK / CFn's `AWS::ApiGateway::Authorizer` only carries
-  // the User Pool ARN(s) via `ProviderARNs`, not the client id, so
-  // there's no template-time data for cdk-local to surface here.
-  // `verifyCognitoJwt` therefore passes `expectedAudience: undefined`
-  // and falls back to issuer / signature / expiry checks only — matches
-  // the deployed REST v1 behavior. HTTP v2 JWT authorizers DO carry an
-  // explicit audience allowlist via `JwtConfiguration.Audience`; see
-  // {@link JwtAuthorizer.audience}.
+  // No audience check: the template lacks the app client id, and deployed REST v1 Cognito
+  // authorizers match this.
   declaredAt: string;
 }
 
 export interface JwtAuthorizer {
   kind: 'jwt';
   logicalId: string;
-  /** OIDC issuer URL (HTTP v2's `JwtConfiguration.Issuer`). */
   issuer: string;
-  /**
-   * Allowed audiences. JWT's `aud` claim must match one of these (or
-   * `client_id` for non-Cognito tokens that omit `aud`).
-   */
   audience: ReadonlyArray<string>;
-  /**
-   * For Cognito-issued JWTs the issuer URL embeds the user pool id and
-   * we can derive the JWKS URL automatically. Other issuers also expose
-   * `<issuer>/.well-known/jwks.json` so we use the same fetch path.
-   */
   region?: string;
   userPoolId?: string;
-  /**
-   * Set when the template's `Issuer` or an `Audience` entry is an intrinsic
-   * (#1001): `HttpUserPoolAuthorizer` always emits the issuer as a
-   * `Fn::Join` over `Ref AWS::Region` + `Ref <UserPool>` and the audience as
-   * `Ref <UserPoolClient>`. Route discovery runs before any state source
-   * loads, so it records the raw values here and serves the unreachable
-   * placeholder issuer meanwhile; {@link resolveJwtAuthorizerIntrinsics}
-   * resolves them from state, or warns that JWKS pass-through applies.
-   */
   pending?: { stackName: string; issuer: unknown; audience: readonly unknown[] };
-  /**
-   * The HTTP v2 route's `AuthorizationScopes` (go-to-k/cdk-local#1011): the
-   * token's `scope` claim must carry at least one of them. Absent when the
-   * route declares none.
-   */
   scopes?: RouteAuthSetting<readonly string[]>;
   declaredAt: string;
 }
 
-/**
- * REST v1 `AuthorizationType: 'AWS_IAM'` (closes #447).
- *
- * Unlike the other authorizer kinds, AWS_IAM has NO `AWS::ApiGateway::Authorizer`
- * resource in the template — the method's `AuthorizationType` is the only
- * signal. The local server verifies the request's SigV4 signature against
- * the dev's local credentials (see `src/local/sigv4-verify.ts`). IAM
- * policy evaluation (resource / action / condition) is intentionally not
- * emulated — that requires the deployed IAM data plane.
- */
 export interface IamAuthorizer {
   kind: 'iam';
-  /** Synthetic logical id — there is no real `AWS::ApiGateway::Authorizer` resource. */
   logicalId: 'AWS_IAM';
   declaredAt: string;
   /**
-   * Set only for Function URLs (`AWS::Lambda::Url`) fronted by a CloudFront
-   * Origin Access Control that signs origin requests. In production
-   * CloudFront re-signs the origin request with its own identity, so the
-   * END client never signs as the IAM principal and no local client
-   * signature can be verified. The HTTP server keeps SigV4 verification in
-   * warn-and-pass mode for these routes even under `--strict-sigv4`. Never
-   * set for REST v1 AWS_IAM (clients there genuinely sign with their own
-   * credentials, so `--strict-sigv4` applies to them). See
-   * {@link isFunctionUrlOacFronted}.
+   * Function URLs only. Relaxes `--strict-sigv4` for unavailable local credentials or a foreign
+   * access key id; a bad signature under the local key is still denied.
    */
   oacFronted?: boolean;
 }
@@ -254,13 +102,6 @@ export type IdentitySourceSelector =
   | { kind: 'context'; name: string }
   | { kind: 'stage-variable'; name: string };
 
-/**
- * Resolve an `AWS::ApiGateway::Authorizer` referenced by a REST v1 method
- * to its {@link AuthorizerInfo} record. Returns `undefined` when the
- * authorizer is intentionally unsupported (the caller treats this as
- * "no authorizer", which is wrong but produces a warn line — see
- * `route-discovery.ts`).
- */
 export function resolveRestV1Authorizer(
   authorizerLogicalId: string,
   template: CloudFormationTemplate,
@@ -329,12 +170,6 @@ export function resolveRestV1Authorizer(
         `${displayStackName(stackName)}/${displayIdent(authorizerLogicalId)}: COGNITO_USER_POOLS authorizer is missing ProviderARNs.`
       );
     }
-    // Walk every ProviderARNs[] entry — CFn allows 1+ for multi-pool
-    // federation (multi-tenant SaaS with one pool per tenant). A single
-    // malformed entry aborts the whole authorizer at discovery time so
-    // the user sees the exact offending index, not a mid-request failure
-    // for one tenant only. An intrinsic entry is served as a placeholder
-    // pool until state resolves it (`pending`).
     let anyIntrinsic = false;
     const pools: CognitoPoolRef[] = arns.map((entry, idx) => {
       const location = `${displayStackName(stackName)}/${displayIdent(authorizerLogicalId)}.ProviderARNs[${idx}]`;
@@ -365,29 +200,13 @@ export function resolveRestV1Authorizer(
     };
   }
 
-  // Unknown Type — surface a structured error that the route-discovery
-  // layer wraps with offending route info. Note: AWS_IAM is detected at
-  // the Method level (`AuthorizationType: 'AWS_IAM'`), not here — CDK
-  // does not emit a companion `AWS::ApiGateway::Authorizer` resource
-  // for IAM. mTLS lives on the `AWS::ApiGateway::DomainName` /
-  // `AWS::ApiGatewayV2::DomainName` resource via `MutualTlsAuthentication`,
-  // also not via Authorizer; cdk-local supports it via the `--mtls-truststore`
-  // / `--mtls-cert` / `--mtls-key` CLI flags on `cdkl start-api`,
-  // and the TLS handshake itself enforces the client-cert trust check,
-  // orthogonal to (and composable with) TOKEN / REQUEST / COGNITO_USER_POOLS
-  // authorizers.
   throw new RouteDiscoveryError(
     `${displayStackName(stackName)}/${displayIdent(authorizerLogicalId)}: AWS::ApiGateway::Authorizer.Type ${displayIdent(stringifyValue(type))} is not supported by ${getEmbedConfig().cliName} start-api (only TOKEN / REQUEST / COGNITO_USER_POOLS are accepted at the Authorizer resource).`
   );
 }
 
-/**
- * Resolve an `AWS::ApiGatewayV2::Authorizer`. HTTP v2 has only `REQUEST`
- * and `JWT`; everything else is unsupported.
- */
 export function resolveHttpApiAuthorizer(
   authorizerLogicalId: string,
-  /** The route's raw `AuthorizationScopes`, enforced on a JWT authorizer (#1011). */
   routeAuthorizationScopes: unknown,
   template: CloudFormationTemplate,
   stackName: string,
@@ -440,7 +259,6 @@ export function resolveHttpApiAuthorizer(
     const audienceIsIntrinsic = rawAudience.some(isIntrinsicObject);
     const scopes = parseScopesSetting(routeAuthorizationScopes, stackName);
     if (issuerIsIntrinsic || audienceIsIntrinsic) {
-      // Served as the unreachable placeholder until state resolves it.
       return {
         ...buildJwtAuthorizer(
           authorizerLogicalId,
@@ -468,68 +286,20 @@ export function resolveHttpApiAuthorizer(
   );
 }
 
-/**
- * Thrown by {@link resolveLambdaArn} when the authorizer's
- * `AuthorizerUri` intrinsic does not resolve to a same-template Lambda
- * (cross-stack reference, imported Lambda, hand-rolled `Fn::Sub` outside
- * the invoke-ARN wrapper).
- *
- * Caught by {@link attachAuthorizers} and converted into a per-route
- * `unsupported` flag — symmetric with how `route-discovery.ts` handles
- * an unresolvable `IntegrationUri`. The route appears in the route
- * table as `[501 Not Implemented]` and returns HTTP 501 + the
- * `reason` at request time. The alternative ("attach no authorizer,
- * leave route normal") would be **unsafe** — it would let a request
- * hit a user-protected route without any auth check just because the
- * authorizer Lambda lives in another stack.
- *
- * Private to this module: `attachAuthorizers` is the only legitimate
- * consumer.
- */
 class AuthorizerLambdaUnresolvableError extends RouteDiscoveryError {
-  // Extends RouteDiscoveryError so existing tests that catch the
-  // generic `RouteDiscoveryError` (e.g. direct calls to
-  // `resolveHttpApiAuthorizer` that bypass `attachAuthorizers`) keep
-  // working unchanged. `attachAuthorizers` matches on the more
-  // specific subclass first so the deferred-501 path takes priority
-  // over the generic catch.
   readonly reason: string;
   constructor(reason: string) {
     super(reason);
     this.reason = reason;
     this.name = 'AuthorizerLambdaUnresolvableError';
-    // The parent's constructor calls setPrototypeOf back to
-    // RouteDiscoveryError.prototype (a well-known transpile-target
-    // workaround for `extends Error`); re-apply ours so
-    // `instanceof AuthorizerLambdaUnresolvableError` works in
-    // `attachAuthorizers`'s catch.
+    // The parent constructor resets the prototype; re-apply so `instanceof` works.
     Object.setPrototypeOf(this, AuthorizerLambdaUnresolvableError.prototype);
   }
 }
 
-/**
- * Resolve a Lambda ARN intrinsic to its logical ID. Delegates to the
- * shared `resolveLambdaArnIntrinsic` in `intrinsic-lambda-arn.ts`
- * (extracted in issue #286 Gaps 3 / 4); accepts `Ref` /
- * `Fn::GetAtt: [..., 'Arn']` / the REST v1 invoke-ARN `Fn::Join` wrapper
- * (now also used by CDK 2.x's `HttpLambdaAuthorizer` for HTTP API v2 —
- * verified via real `cdk synth` 2026-05-12) / the `Fn::Sub` invoke-ARN
- * wrapper (both 1-arg and 2-arg forms).
- *
- * On an unresolvable intrinsic throws {@link AuthorizerLambdaUnresolvableError}
- * (caught by `attachAuthorizers` and converted into a per-route
- * deferred-501) instead of the generic `RouteDiscoveryError`, so
- * `cdkl start-api` can boot against an app with a cross-stack
- * authorizer Lambda — symmetric with the route-level `IntegrationUri`
- * unresolvable case (issue #431).
- */
-// `location` here, in `parseCognitoUserPoolArn` and in `pickStringFromArn` is a
-// DISPLAY string its caller built from already-rendered parts (#761), never a key.
 function resolveLambdaArn(value: unknown, location: string): string {
   const outcome = resolveLambdaArnShared(value);
   if (outcome.kind === 'resolved' && outcome.streaming === true) {
-    // The 2021-11-15 response-streaming wrapper (#922) is an integration
-    // URI; API Gateway invokes authorizers with the plain Invoke API.
     throw new AuthorizerLambdaUnresolvableError(
       `${location}: the response-streaming Lambda URI ('2021-11-15/functions/<fn>/response-streaming-invocations') is only valid on a REST API Lambda proxy integration, not on an authorizer (got ${shortJson(value)}).`
     );
@@ -540,11 +310,6 @@ function resolveLambdaArn(value: unknown, location: string): string {
   );
 }
 
-/**
- * REST v1 IdentitySource for TOKEN authorizers must be exactly one
- * `method.request.header.<HeaderName>` reference. Returns the bare
- * lowercased header name.
- */
 function parseRestV1HeaderSelector(
   identitySource: string,
   stackName: string,
@@ -559,16 +324,6 @@ function parseRestV1HeaderSelector(
   return m[1]!.toLowerCase();
 }
 
-/**
- * REST v1 IdentitySource for REQUEST authorizers is a comma-separated
- * list of selectors. Examples:
- *   - `method.request.header.X-Api-Key`
- *   - `method.request.querystring.token`
- *   - `context.identity.sourceIp` (rare)
- *   - `stageVariables.foo` (rare)
- *
- * Whitespace around commas is tolerated. Empty input returns `[]`.
- */
 function parseRestV1IdentitySources(raw: string): IdentitySourceSelector[] {
   const out: IdentitySourceSelector[] = [];
   for (const tokenRaw of raw.split(',')) {
@@ -594,17 +349,11 @@ function parseRestV1IdentitySources(raw: string): IdentitySourceSelector[] {
       out.push({ kind: 'stage-variable', name: stageMatch[1]! });
       continue;
     }
-    // Unknown form — keep it as a header selector defensively (matches
-    // upstream's tolerant parsing); the cache key still hashes it.
     out.push({ kind: 'header', name: token.toLowerCase() });
   }
   return out;
 }
 
-/**
- * HTTP v2 IdentitySource is an array of `$request.header.X` /
- * `$request.querystring.X` selectors (CDK emits a list).
- */
 function parseHttpV2IdentitySources(raw: unknown): IdentitySourceSelector[] {
   if (!Array.isArray(raw)) return [];
   const out: IdentitySourceSelector[] = [];
@@ -625,11 +374,6 @@ function parseHttpV2IdentitySources(raw: unknown): IdentitySourceSelector[] {
   return out;
 }
 
-/**
- * Parse a Cognito User Pool ARN
- * `arn:aws:cognito-idp:<region>:<account>:userpool/<region>_<id>`
- * into its region and pool id.
- */
 function parseCognitoUserPoolArn(
   arn: string,
   location: string
@@ -643,13 +387,6 @@ function parseCognitoUserPoolArn(
   return { region: m[1]!, userPoolId: m[2]! };
 }
 
-/**
- * Detect Cognito-issued JWT issuer URLs and pluck the region + pool id
- * out for the JWKS fetcher. Issuer URLs look like
- * `https://cognito-idp.<region>.amazonaws.com/<userPoolId>` — non-Cognito
- * URLs return undefined and the JWKS fetcher uses the OIDC discovery
- * convention (`<issuer>/.well-known/jwks.json`) instead.
- */
 function parseCognitoIssuer(issuer: string): { region: string; userPoolId: string } | undefined {
   const m = /^https:\/\/cognito-idp\.([a-z0-9-]+)\.amazonaws\.com\/([^/]+)\/?$/.exec(issuer);
   if (!m) return undefined;
@@ -662,12 +399,6 @@ function isIntrinsicObject(value: unknown): boolean {
 
 const NO_STATE_REASON = 'no state source is loaded for the stack';
 
-/**
- * Read a route's `AuthorizationScopes` (#1011). A list of literal strings is
- * enforced; one carrying an intrinsic (CDK's `OAuthScope.resourceServer`
- * emits `Fn::Join` over `Ref <ResourceServer>`) waits for state. An empty
- * list declares nothing.
- */
 function parseScopesSetting(
   raw: unknown,
   stackName: string
@@ -682,10 +413,6 @@ function parseScopesSetting(
   return { state: 'unresolved', stackName, raw, reason: NO_STATE_REASON };
 }
 
-/**
- * Read a TOKEN authorizer's `IdentityValidationExpression` (#1011). A literal
- * pattern is enforced once it compiles; an intrinsic waits for state.
- */
 function parseIdentityValidationSetting(
   raw: unknown,
   stackName: string
@@ -703,8 +430,6 @@ function identityValidationFromString(
   try {
     compileIdentityValidation(pattern);
   } catch (err) {
-    // The engine's message echoes the pattern; keep only its verdict, so the
-    // warning carries one rendered copy of the template value.
     const detail = (err instanceof Error ? err.message : String(err)).replace(
       /^Invalid regular expression: \/.*\/[a-z]*: /s,
       ''
@@ -722,13 +447,8 @@ function identityValidationFromString(
 const compiledIdentityValidation = new Map<string, RegExp>();
 
 /**
- * Compile an `IdentityValidationExpression`. API Gateway evaluates it as a
- * Java regular expression against the WHOLE value (measured), so the pattern
- * is anchored at both ends. It is compiled on its own first, so a pattern
- * that would unbalance the anchoring group (`a)|(b`) throws instead of
- * losing an anchor, and with the `u` flag, so Java-only syntax JavaScript
- * would otherwise read differently (`\p{Alnum}`, `\A`, `\Z`) throws into the
- * "cannot evaluate" warning rather than enforcing a different pattern.
+ * Java regex over the WHOLE value. Compile unanchored first so `a)|(b` cannot drop an anchor; `u`
+ * makes Java-only syntax throw.
  */
 export function compileIdentityValidation(pattern: string): RegExp {
   let re = compiledIdentityValidation.get(pattern);
@@ -740,14 +460,6 @@ export function compileIdentityValidation(pattern: string): RegExp {
   return re;
 }
 
-/**
- * Whether a token's scope claims carry at least one of the route's
- * `AuthorizationScopes` (#1011) — the any-of rule API Gateway applies for
- * both a REST v1 Cognito authorizer and an HTTP v2 JWT authorizer. Each
- * claim value is an OAuth space-separated string or a string array; an HTTP
- * v2 JWT authorizer reads `scope` or `scp` (AWS docs), a Cognito token
- * carries `scope` only.
- */
 export function tokenHasAnyScope(
   scopeClaims: readonly unknown[],
   scopes: readonly string[]
@@ -760,25 +472,11 @@ export function tokenHasAnyScope(
   return scopes.some((s) => granted.has(s));
 }
 
-/**
- * The issuer an HTTP v2 JWT authorizer is served with while its template
- * issuer is an unresolved intrinsic: a Cognito-shaped URL naming a pool that
- * does not exist, so the JWKS fetch fails into the documented pass-through
- * mode — the same placeholder the REST v1 `Fn::GetAtt` ARN case uses. Also
- * the issuer of a `start-alb` authenticate-* guard that cannot be resolved
- * (#1004).
- */
+/** Names a nonexistent pool so the JWKS fetch fails into pass-through mode. */
 export function jwtPlaceholderIssuer(logicalId: string): string {
   return `https://cognito-idp.us-east-1.amazonaws.com/us-east-1_${getEmbedConfig().binaryName}placeholder${logicalId}`;
 }
 
-/**
- * The pool a REST v1 `COGNITO_USER_POOLS` authorizer is served with while a
- * `ProviderARNs[]` entry is an unresolved intrinsic: a pool id that does not
- * exist, so the JWKS fetch fails into the documented pass-through mode. The
- * id is namespaced with the authorizer's logical id so a warning greps back
- * to it.
- */
 function cognitoPlaceholderPool(logicalId: string): CognitoPoolRef {
   const userPoolId = `us-east-1_${getEmbedConfig().binaryName}placeholder${logicalId}`;
   return {
@@ -812,13 +510,8 @@ const COGNITO_USERPOOL_TYPE = 'AWS::Cognito::UserPool';
 const COGNITO_USERPOOL_ID = /^([a-z]{2}(?:-[a-z]+)+-\d+)_[0-9A-Za-z]+$/;
 
 /**
- * The deployed ARN behind `Fn::GetAtt: [<UserPool>, 'Arn']` when the state
- * record carries no `Arn` attribute (the `--from-cfn-stack` provider records
- * physical ids only): a Cognito user pool's physical id is its pool id, whose
- * `<region>_` prefix names the region. Only the region and the pool id are
- * read back out of the ARN, so the account falls back to a filler.
- * `undefined` when the value is not that shape or the record cannot derive
- * it; the caller then substitutes against state as usual.
+ * cfn state has no `Arn`; a user pool's physical id is its pool id. Only region and pool id are
+ * read back, so the account is filler.
  */
 export function userPoolArnFromState(
   raw: unknown,
@@ -835,7 +528,7 @@ export function userPoolArnFromState(
   if (logicalId === undefined) return undefined;
   const record = context.resources[logicalId];
   if (!record || record.resourceType !== COGNITO_USERPOOL_TYPE) return undefined;
-  if (record.attributes?.['Arn'] !== undefined) return undefined; // the substituter reads it
+  if (record.attributes?.['Arn'] !== undefined) return undefined;
   const match = COGNITO_USERPOOL_ID.exec(record.physicalId);
   if (!match) return undefined;
   const partition = context.pseudoParameters?.partition ?? 'aws';
@@ -843,7 +536,6 @@ export function userPoolArnFromState(
   return `arn:${partition}:cognito-idp:${match[1]}:${account}:userpool/${record.physicalId}`;
 }
 
-/** A route as a warning names it: its method and path. */
 export function describeRouteForWarning(route: { method: string; pathPattern: string }): string {
   return `route ${displayIdent(route.method)} ${displayIdent(route.pathPattern)}`;
 }
@@ -854,10 +546,6 @@ function buildJwtAuthorizer(
   audience: ReadonlyArray<string>,
   declaredAt: string
 ): JwtAuthorizer {
-  // Cognito-issued JWTs encode the user pool id in the issuer URL; we
-  // detect that shape so the JWKS fetcher can use the canonical
-  // `cognito-idp.<region>.amazonaws.com/<userPoolId>/.well-known/jwks.json`
-  // URL even when the user-supplied issuer omits the trailing slash.
   const cognito = parseCognitoIssuer(issuer);
   return {
     kind: 'jwt',
@@ -869,30 +557,6 @@ function buildJwtAuthorizer(
   };
 }
 
-/**
- * Resolve every authorizer whose template settings are intrinsics against the
- * routed stack's state, once a state source has loaded. `contextFor` returns
- * the stack's substitution context, or `undefined` when it has no state.
- *
- * HTTP v2 JWT (`Issuer` / `Audience`, #1001):
- * - Issuer and every audience entry resolve: the authorizer verifies exactly
- *   as one with literal values would.
- * - Issuer resolves, an audience entry does not: signature, issuer and expiry
- *   are verified and the audience is NOT checked (warned), which is stricter
- *   than pass-through and never rejects a token the deployed API accepts.
- * - Issuer does not resolve (no state source, or no record): the placeholder
- *   stays, so JWKS pass-through admits every token (warned).
- *
- * REST v1 `COGNITO_USER_POOLS` (`ProviderARNs[]`, go-to-k/cdk-local#1010):
- * every intrinsic entry that resolves to a user pool ARN is verified against
- * that pool's real JWKS; one that does not stays the placeholder pool
- * (warned) — with a single pool, JWKS pass-through admits every token.
- *
- * Every warning names the route it applies to and the unresolved setting, so
- * nothing a route declares goes unenforced without a word. `warned` dedups
- * them; a caller re-running this on every `--watch` reload passes one set
- * that outlives the reloads.
- */
 export function resolveJwtAuthorizerIntrinsics(
   routes: readonly RouteWithAuth[],
   contextFor: (stackName: string) => SubstitutionContext | undefined,
@@ -930,8 +594,6 @@ export function resolveJwtAuthorizerIntrinsics(
 
     if (auth.kind === 'cognito') {
       const providerArns = auth.pending.providerArns;
-      // Resolve every intrinsic entry first; the warning's effect depends on
-      // whether any real pool is left.
       const outcomes = auth.pools.map((pool, idx) => {
         const raw = providerArns[idx];
         if (!isIntrinsicObject(raw)) return { pool, real: true as const };
@@ -959,8 +621,8 @@ export function resolveJwtAuthorizerIntrinsics(
       const realPools = outcomes.filter((o) => o.real).map((o) => o.pool);
       for (const o of outcomes) {
         if (o.real) continue;
-        // With a real pool beside it, the placeholder is DROPPED: its issuer is
-        // predictable, so keeping it would admit any token naming it.
+        // Drop the placeholder beside a real pool: its issuer is predictable, so it would admit
+        // any token naming it.
         const effect =
           realPools.length > 0
             ? `a token from that pool is rejected on ${routeLabel} (the other pools are verified for real)`
@@ -971,8 +633,7 @@ export function resolveJwtAuthorizerIntrinsics(
         );
       }
       const allResolved = realPools.length === auth.pools.length;
-      // `pending` stays only while the pools are still index-aligned with it
-      // (nothing resolved), so a re-run resolves the same entries again.
+      // Keep `pending` only while nothing resolved: it must stay index-aligned with `pools`.
       return {
         ...entry,
         authorizer: {
@@ -1002,7 +663,6 @@ export function resolveJwtAuthorizerIntrinsics(
     const unresolvedAudience: number[] = [];
     let firstReason: string | undefined;
     audience.forEach((value, idx) => {
-      // A non-string literal is dropped, as on the all-literal path.
       if (typeof value !== 'string' && !isIntrinsicObject(value)) return;
       const r = resolveString(value);
       if ('value' in r) {
@@ -1035,14 +695,7 @@ export function resolveJwtAuthorizerIntrinsics(
   return routes.map((entry) => resolveRouteAuthSettings(resolveIssuerAndPools(entry), contextFor));
 }
 
-/**
- * Resolve a route's intrinsic `AuthorizationScopes` and a TOKEN authorizer's
- * intrinsic `IdentityValidationExpression` (#1011) against state. A setting
- * that resolves is enforced; one that does not keeps its reason, and
- * {@link warnUnenforcedRouteAuthSettings} warns for the route. Scopes resolve
- * all-or-nothing: enforcing only the resolved entries would reject a token
- * carrying just an unresolved one, which the deployed API accepts.
- */
+/** Scopes resolve all-or-nothing: a partial list would reject tokens the deployed API accepts. */
 function resolveRouteAuthSettings(
   entry: RouteWithAuth,
   contextFor: (stackName: string) => SubstitutionContext | undefined
@@ -1074,7 +727,6 @@ function resolveIdentityValidationFromState(
   setting: Extract<RouteAuthSetting<string>, { state: 'unresolved' }>,
   context: SubstitutionContext | undefined
 ): RouteAuthSetting<string> {
-  // A literal that did not compile stays as it is: state cannot change it.
   if (typeof setting.raw === 'string' || !context) return setting;
   const result = substituteAgainstState(setting.raw, context);
   if (result.kind === 'literal' && typeof result.value === 'string' && result.value.length > 0) {
@@ -1096,8 +748,6 @@ function resolveScopesFromState(
     reason,
   });
   if (!Array.isArray(setting.raw)) {
-    // The whole list is one intrinsic (a `Fn::Split`, a list parameter); the
-    // state substituter answers scalars only.
     return unresolved(
       isIntrinsicObject(setting.raw) ? 'the list itself is an intrinsic' : 'it is not a list'
     );
@@ -1118,20 +768,6 @@ function resolveScopesFromState(
   return { state: 'enforced', value };
 }
 
-/**
- * Warn, once per route, about every auth setting a served route declares that
- * `start-api` does not enforce locally (go-to-k/cdk-local#1010), so no setting
- * is dropped silently:
- *
- * - REST v1 method `ApiKeyRequired`: API keys live in the deployed API.
- * - REST v1 method / HTTP v2 route `AuthorizationScopes` on an authorizer kind
- *   that does not check them, or that stayed an unresolved intrinsic (#1011).
- * - REST v1 TOKEN / COGNITO_USER_POOLS authorizer `IdentityValidationExpression` that stayed an
- *   unresolved intrinsic or is not a pattern the local server can evaluate.
- * - REST v1 `AWS::ApiGateway::RestApi.Policy` (a resource policy).
- *
- * The route is still served. `warned` dedups across `--watch` reloads.
- */
 export function warnUnenforcedRouteAuthSettings(
   stacks: readonly StackInfo[],
   routes: readonly RouteWithAuth[],
@@ -1176,7 +812,6 @@ export function warnUnenforcedRouteAuthSettings(
     }
     const scopes = props['AuthorizationScopes'];
     if (scopes !== undefined && (!Array.isArray(scopes) || scopes.length > 0)) {
-      // Enforced on the authorizer kind API Gateway checks them for (#1011).
       const enforcing =
         (isRest && authorizer?.kind === 'cognito') || (isHttp && authorizer?.kind === 'jwt');
       if (!enforcing) {
@@ -1223,39 +858,16 @@ export function warnUnenforcedRouteAuthSettings(
   }
 }
 
-/**
- * Parse and clamp a TTL value to `[0, max]` with a default fallback.
- * The TTL field is optional — undefined / non-number / negative → default.
- */
 function parseTtl(raw: unknown, fallback: number, max: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return fallback;
   return Math.min(Math.trunc(raw), max);
 }
 
-/**
- * Stable cache key for a `(authorizer, identity)` pair. Used by
- * {@link AuthorizerCache}; declared here so the resolver and the cache
- * agree on the hash semantics.
- *
- * For TOKEN authorizers the identity-hash is the token itself. For
- * REQUEST authorizers we concatenate every identity-source selector's
- * resolved value with `\u0000` as the separator — control chars cannot
- * appear in HTTP header values so collision-by-substring is impossible.
- */
+/** Not collision-free: a decoded query value can contain the NUL separator. */
 export function buildIdentityHash(parts: ReadonlyArray<string | undefined>): string {
   return parts.map((p) => p ?? '').join('\u0000');
 }
 
-/**
- * Walk every stack and route, attaching an {@link AuthorizerInfo} to each
- * route whose `AuthorizationType` references one. Routes without an
- * authorizer keep `authorizer: undefined`. Routes that reference an
- * intentionally-unsupported authorizer kind (IAM, etc.) hard-fail via
- * {@link RouteDiscoveryError}.
- *
- * **Pure-functional** — does not mutate `routes`. Returns a parallel
- * array of `{route, authorizer}` records that the http-server consumes.
- */
 export interface RouteWithAuth {
   route: import('./route-discovery.js').DiscoveredRoute;
   authorizer?: AuthorizerInfo;
@@ -1265,7 +877,6 @@ export function attachAuthorizers(
   stacks: readonly StackInfo[],
   routes: readonly import('./route-discovery.js').DiscoveredRoute[]
 ): RouteWithAuth[] {
-  // Build a per-stack lookup so we don't re-scan stacks per route.
   const stackByRoute = new Map<string, StackInfo>();
   for (const stack of stacks) {
     const prefix = `${stack.stackName}/`;
@@ -1278,21 +889,12 @@ export function attachAuthorizers(
   const errors: string[] = [];
 
   for (const route of routes) {
-    // Skip deferred-error / mockCors routes — neither reaches the
-    // authorizer pass at request time (the http-server short-circuits
-    // before it). Service-integration routes DO get the authorizer
-    // attached (closes #502): the http-server runs the authorizer
-    // pass before dispatching to the SDK adapter, so an auth-protected
-    // SQS / EventBridge / etc. route rejects unauthenticated requests
-    // the same way Lambda routes do.
     if (route.unsupported || route.mockCors) {
       out.push({ route });
       continue;
     }
     const stack = stackByRoute.get(route.declaredAt);
     if (!stack) {
-      // This shouldn't happen — every route's declaredAt has a stack
-      // prefix — but defensive: pass the route through with no authorizer.
       out.push({ route });
       continue;
     }
@@ -1300,15 +902,8 @@ export function attachAuthorizers(
       const authorizer = detectAuthorizer(route, stack);
       out.push({ route, ...(authorizer && { authorizer }) });
     } catch (err) {
-      // Authorizer Lambda Arn unresolvable (cross-stack / imported /
-      // unsupported intrinsic shape): flip the route to `unsupported`
-      // with the resolver's reason instead of aborting boot. Mirrors
-      // route-discovery.ts's treatment of an unresolvable
-      // `IntegrationUri` so authorizer-protected routes degrade to
-      // HTTP 501 + reason at request time rather than blocking every
-      // other route on the API (issue #431). The alternative — leave
-      // the route normal with no authorizer attached — would silently
-      // expose a user-protected route, so we err on the safe side.
+      // Never leave the route without its authorizer: that exposes a protected route. Serve 501
+      // instead.
       if (err instanceof AuthorizerLambdaUnresolvableError) {
         out.push({
           route: {
@@ -1333,16 +928,10 @@ export function attachAuthorizers(
   return out;
 }
 
-/**
- * Detect the authorizer (if any) attached to a discovered route.
- * Walks the original CFn resource for the route in `stack.template`.
- */
 function detectAuthorizer(
   route: import('./route-discovery.js').DiscoveredRoute,
   stack: StackInfo
 ): AuthorizerInfo | undefined {
-  // declaredAt looks like `<stackName>/<logicalId>` — peel the logical id
-  // back out so we can find the originating CFn resource.
   const slash = route.declaredAt.indexOf('/');
   if (slash < 0) return undefined;
   const logicalId = route.declaredAt.slice(slash + 1);
@@ -1361,19 +950,6 @@ function detectAuthorizer(
   return undefined;
 }
 
-/**
- * Function URL (`AWS::Lambda::Url`) authorizer detection (issue #621).
- *
- * `AuthType: 'AWS_IAM'` uses the same SigV4 mechanism REST v1 ships
- * (PR #447), so we route through the same `IamAuthorizer` descriptor and
- * let the HTTP server's existing `if (authorizer.kind === 'iam')`
- * request-time branch run `verifySigV4`. Like REST v1 AWS_IAM, no IAM
- * policy emulation — signature verification only.
- *
- * `AuthType: 'NONE'` (and any non-AWS_IAM AuthType that
- * `route-discovery.ts` already flipped to `unsupported`) returns
- * `undefined` so the route runs without an authorizer pass.
- */
 function detectFunctionUrlAuthorizer(
   urlResource: TemplateResource,
   urlLogicalId: string,
@@ -1386,9 +962,6 @@ function detectFunctionUrlAuthorizer(
     kind: 'iam',
     logicalId: 'AWS_IAM',
     declaredAt: `${stack.stackName}/${urlLogicalId}`,
-    // OAC-fronted Function URLs are signed by CloudFront in production; the
-    // local server never sees that signature, so relax verification rather
-    // than denying every request. See `isFunctionUrlOacFronted`.
     ...(isFunctionUrlOacFronted(stack.template, urlLogicalId) && { oacFronted: true }),
   };
 }
@@ -1402,9 +975,6 @@ function detectRestV1Authorizer(
   const authType = props['AuthorizationType'];
   if (authType === undefined || authType === 'NONE') return undefined;
 
-  // AWS_IAM has no companion `AWS::ApiGateway::Authorizer` resource —
-  // the AuthorizationType alone is the signal. SigV4 signatures are
-  // verified at request time by `src/local/sigv4-verify.ts` (#447).
   if (authType === 'AWS_IAM') {
     return {
       kind: 'iam',
@@ -1416,7 +986,6 @@ function detectRestV1Authorizer(
   const authorizerId = props['AuthorizerId'];
   const refLogicalId = pickRefLogicalId(authorizerId);
 
-  // CUSTOM / COGNITO_USER_POOLS / etc. all need an AuthorizerId Ref.
   if (!refLogicalId) {
     throw new RouteDiscoveryError(
       `${displayStackName(stack.stackName)}/${displayIdent(methodLogicalId)}: AuthorizationType=${displayIdent(stringifyValue(authType))} but AuthorizerId is missing or not a {Ref:...}.`
@@ -1429,8 +998,7 @@ function detectRestV1Authorizer(
     stack.stackName,
     `${stack.stackName}/${methodLogicalId}`
   );
-  // A method's AuthorizationScopes apply to a COGNITO_USER_POOLS authorizer
-  // only (#1011); for the others the deployed API ignores them.
+  // The deployed API ignores `AuthorizationScopes` for non-Cognito REST v1 authorizers.
   if (authorizer.kind === 'cognito') {
     const scopes = parseScopesSetting(props['AuthorizationScopes'], stack.stackName);
     if (scopes) return { ...authorizer, scopes };

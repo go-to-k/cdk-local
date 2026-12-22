@@ -1,33 +1,3 @@
-/**
- * Whether a value `--from-cfn-stack`'s cross-stack resolver serves for an
- * `Fn::ImportValue` holds a secret of the PRODUCER stack (go-to-k/cdkd#6339).
- *
- * The ECS post-pass keeps a judged value off the `docker run` argv
- * (`cross-stack-secret-check.ts`). cdkd judges from its own state; here the
- * producer is read from CloudFormation instead, in the region the exports were
- * listed in:
- *
- * - `ListExports` names the export's `ExportingStackId`;
- * - `ListStackResources` (paginated) of that stack and of every nested stack
- *   under it gives physical ids: an `AWS::AppSync::ApiKey`'s is its ARN, which
- *   ends in the key, so the key is a needle wherever it was exported from;
- * - `DescribeStacks` maps the export to its `OutputKey`, and `GetTemplate`
- *   gives that output's `Value`, which is traced: a `Ref` to a `NoEcho`
- *   parameter, or a `Fn::GetAtt` of an attribute that is (by type) or is named
- *   (by name) a secret, makes the output's value a needle; a
- *   `Fn::GetAtt <NestedStack>.Outputs.<Name>` is traced into the nested
- *   template, and an `Fn::ImportValue` into the stack that exports it
- *   (re-exports), transitively.
- *
- * Fail closed: a stack that cannot be read, a template that is not JSON, an
- * `Fn::ImportValue` whose name is computed, or a walk past the depth bound
- * makes the verdict `unreadable`; an export the producer no longer declares
- * is `stale`. Not judged (CloudFormation records no value to read):
- * a secret the producer received as a plain (not `NoEcho`) parameter, a key
- * the producer transforms (`Fn::Base64`, `Fn::Select` of `Fn::Split`). A
- * nested stack's parameter is traced back to what its parent passes it.
- * Every `Fn::If` branch is traced: a conservative false positive.
- */
 import {
   DescribeStacksCommand,
   GetTemplateCommand,
@@ -42,41 +12,24 @@ import {
   isSecretValuedAttribute,
 } from './secret-attributes.js';
 
-/** One `ListExports` entry. */
 export interface CfnExportEntry {
   value: string;
   exportingStackId?: string | undefined;
 }
 
 /**
- * Shortest physical-id segment or TYPED secret matched INSIDE a longer value;
- * a shorter one only whole. cdkd's floor.
+ * Shortest physical-id segment or typed secret matched inside a longer value; a shorter one
+ * matches only whole. Mirrors cdkd's floor.
  */
 const SEGMENT_SUBSTRING_FLOOR = 4;
-/** Shortest value a NAME heuristic counts as a secret, matched whole. cdkd's floor. */
 const NAMED_LEAF_EXACT_FLOOR = 8;
-/** Shortest name-judged value matched INSIDE a longer served value. cdkd's floor. */
 const NAMED_LEAF_FLOOR = 16;
-/** A backstop on the nested and re-export walks, far past any real tree. cdkd's bound. */
 const MAX_DEPTH = 32;
-/**
- * A backstop on how many stacks one judgement walks (nested and re-export
- * sources together), so an endpoint listing thousands of nested stacks
- * cannot drive thousands of reads.
- */
 const MAX_STACKS = 256;
 
-/** An AppSync ARN, its resource path in group 1. */
 const APPSYNC_ARN = /^arn:[^:]+:appsync:[^:]*:[^:]*:(.+)$/;
-/** An ApiKey ARN's resource path, the key in group 2 (CloudFormation writes `apikeys/`). */
 const APPSYNC_APIKEY_PATH = /^apis\/([^/|]+)\/apikeys?\/([^/|]+)$/;
 
-/**
- * The segment of `physicalId` that is a bearer credential, or `undefined`
- * when the type declares none: an `AWS::AppSync::ApiKey`'s key (the ARN's
- * last segment, or the second half of `<apiId>|<keyId>`). An ApiKey id in
- * neither form is secret WHOLE. cdkd's `secretPhysicalIdSegment`.
- */
 export function secretPhysicalIdSegment(
   resourceType: unknown,
   physicalId: unknown
@@ -90,33 +43,26 @@ export function secretPhysicalIdSegment(
   return path ? path[2] : physicalId;
 }
 
-/** Whether `value` is `needle`, or holds it and the needle reaches `floor`. */
 function holds(value: string, needle: string, floor: number): boolean {
   return value === needle || (needle.length >= floor && value.includes(needle));
 }
 
-/** A value that is plaintext, not empty, the mask or a reference. */
 const isPlaintext = (v: string): boolean => v !== '' && v !== '***' && !v.includes('{{resolve:');
 
-/** What one export's producer tree says about the values it serves. */
 interface Summary {
   segments: Set<string>;
   typed: Set<string>;
   named: Set<string>;
-  /** Why something the verdict depends on could not be read (first one). */
   opaque: string | undefined;
-  /** The producer no longer declares the export the value was served for. */
   stale: boolean;
 }
 
-/** Per-judgement walk state: each stack and export is walked once. */
 interface Walk {
   summary: Summary;
   stacks: Set<string>;
   exports: Set<string>;
 }
 
-/** A read of one stack's part, memoized per judge. */
 type Read<T> = { ok: T } | { error: string };
 
 type StackResources = {
@@ -127,15 +73,12 @@ type StackResources = {
 type StackOutputs = { OutputKey?: string; OutputValue?: string; ExportName?: string }[];
 type Template = Record<string, unknown>;
 
-/** The stack being traced: its id and template. */
 interface TraceStack {
   stackId: string;
   template: Template;
   /**
-   * For a nested stack: what its parent passes each of its `Parameters`
-   * (the parent's `AWS::CloudFormation::Stack` `Properties.Parameters`), and
-   * the parent itself. CDK passes a parent's `NoEcho` parameter down as a
-   * plain `String` one, so a nested `Ref` is traced back through it.
+   * CDK passes a parent's `NoEcho` parameter down as a plain `String`, so nested `Ref`s are traced
+   * through the parent.
    */
   parent?: { stack: TraceStack; bindings: Record<string, unknown> } | undefined;
 }
@@ -143,10 +86,6 @@ interface TraceStack {
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
 
-/**
- * Judges `Fn::ImportValue` values against their producer stacks. One per
- * resolver: every stack read is memoized, and so is each export's summary.
- */
 export class CfnProducerSecretJudge {
   private readonly client: CloudFormationClient;
   private readonly listResources: (
@@ -164,7 +103,6 @@ export class CfnProducerSecretJudge {
     client: CloudFormationClient,
     exports: () => Promise<Map<string, CfnExportEntry> | undefined>,
     label: string,
-    /** The paginated `ListStackResources` walk (`fetchAllStackResources`). */
     listResources: (client: CloudFormationClient, stackId: string) => Promise<StackResources>
   ) {
     this.client = client;
@@ -173,7 +111,6 @@ export class CfnProducerSecretJudge {
     this.label = label;
   }
 
-  /** The verdict on `served`, the value `ListExports` gave for `exportName`. */
   public async judgeExport(
     exportName: string,
     served: string
@@ -202,12 +139,10 @@ export class CfnProducerSecretJudge {
     return walk.summary;
   }
 
-  /** Mark the walk unjudgeable, keeping the first reason. */
   private static opaque(walk: Walk, why: string): void {
     walk.summary.opaque ??= why;
   }
 
-  /** Walk export `name`: its producer's tree, and the output it serves. */
   private async addExport(name: string, walk: Walk, depth: number, top: boolean): Promise<void> {
     if (walk.exports.has(name)) return;
     walk.exports.add(name);
@@ -265,7 +200,6 @@ export class CfnProducerSecretJudge {
     );
   }
 
-  /** The physical-id needles of `stackId` and every nested stack under it. */
   private async addTree(stackId: string, walk: Walk, depth: number): Promise<void> {
     if (walk.stacks.has(stackId)) return;
     if (walk.stacks.size >= MAX_STACKS) {
@@ -294,7 +228,6 @@ export class CfnProducerSecretJudge {
     }
   }
 
-  /** Trace output `key` of `stack`, whose deployed value is `value`. */
   private async traceOutput(
     stack: TraceStack,
     key: string,
@@ -314,12 +247,6 @@ export class CfnProducerSecretJudge {
     await this.trace(def['Value'], stack, value, walk, depth, new Set());
   }
 
-  /**
-   * Walk an output's template `node`: each secret source it reads makes the
-   * output's deployed `value` a needle. `shadowed` are `Fn::Sub` variable
-   * names in scope, which a `${Name}` placeholder reads instead of a
-   * parameter or resource.
-   */
   private async trace(
     node: unknown,
     stack: TraceStack,
@@ -385,7 +312,6 @@ export class CfnProducerSecretJudge {
     }
   }
 
-  /** A `Ref` (or `${Name}`): a `NoEcho` parameter makes `value` a needle. */
   private async readRef(
     name: string,
     stack: TraceStack,
@@ -401,14 +327,12 @@ export class CfnProducerSecretJudge {
       walk.summary.typed.add(value);
       return;
     }
-    // A nested stack's parameter: trace what the parent passes it.
     const parent = stack.parent;
     if (parent !== undefined && Object.hasOwn(parent.bindings, name)) {
       await this.trace(parent.bindings[name], parent.stack, value, walk, depth, new Set());
     }
   }
 
-  /** A `Fn::GetAtt`: a secret attribute makes `value` a needle; a nested output is traced. */
   private async readGetAtt(
     logicalId: string,
     attribute: string,
@@ -421,9 +345,8 @@ export class CfnProducerSecretJudge {
     const res =
       isRecord(resources) && Object.hasOwn(resources, logicalId) ? resources[logicalId] : undefined;
     const type = isRecord(res) ? res['Type'] : undefined;
-    // A nested stack's output is decided by tracing it, never by its name:
-    // CDK names a re-exported reference `Outputs.<Path>DbSecret<hash>Ref`, an
-    // ARN, which the name rule would call a secret (cdkd's #6333).
+    // Trace nested outputs, never judge them by name: CDK names a re-exported ARN
+    // `...Secret...Ref`.
     if (type === 'AWS::CloudFormation::Stack' && attribute.startsWith('Outputs.')) {
       await this.traceNestedOutput(
         stack,
@@ -435,8 +358,7 @@ export class CfnProducerSecretJudge {
       return;
     }
     if (!isPlaintext(value)) return;
-    // A custom resource can return anything (an `AwsCustomResource` reading a
-    // SecureString): the same class the same-stack argv rule refuses.
+    // A custom resource can return anything, including a SecureString.
     if (isSecretValuedAttribute(type, attribute) || isCustomResourceType(type)) {
       walk.summary.typed.add(value);
     } else if (isSecretAttributeName(attribute) && value.length >= NAMED_LEAF_EXACT_FLOOR) {
@@ -444,7 +366,6 @@ export class CfnProducerSecretJudge {
     }
   }
 
-  /** Trace output `key` of the nested stack `logicalId` of `stack`. */
   private async traceNestedOutput(
     stack: TraceStack,
     logicalId: string,
@@ -504,7 +425,6 @@ export class CfnProducerSecretJudge {
     );
   }
 
-  /** Memoized read of `stackId`'s part, with the reason a failure is shown with. */
   private memo<T>(
     cache: Map<string, Promise<Read<T>>>,
     stackId: string,
@@ -518,9 +438,6 @@ export class CfnProducerSecretJudge {
         .then(
           (ok): Read<T> => ({ ok }),
           (err: unknown): Read<T> => {
-            // Rendered ONCE: a modeled service exception's message is kept
-            // (it names the missing permission or the throttle), anything
-            // else is withheld to `debug` by the helper itself.
             const why =
               err instanceof UnjudgeableStackError
                 ? err.message
@@ -561,17 +478,14 @@ export class CfnProducerSecretJudge {
       } catch {
         parsed = undefined;
       }
-      // A YAML template is not read: no YAML parser ships with the CLI.
       if (!isRecord(parsed)) throw new UnjudgeableStackError('the template is not a JSON object');
       return parsed;
     });
   }
 }
 
-/** A stack read that succeeded with nothing to judge; its message is shown. */
 class UnjudgeableStackError extends Error {}
 
-/** `[logicalId, attribute]` of a literal `Fn::GetAtt`, either form. */
 function getAttOf(node: unknown): [string, string] | undefined {
   if (Array.isArray(node) && typeof node[0] === 'string' && typeof node[1] === 'string') {
     return [node[0], node[1]];
@@ -583,7 +497,6 @@ function getAttOf(node: unknown): [string, string] | undefined {
   return undefined;
 }
 
-/** The verdict `summary` gives `served`. */
 function verdictOf(summary: Summary, served: string): CrossStackJudgement | undefined {
   for (const s of summary.segments) {
     if (holds(served, s, SEGMENT_SUBSTRING_FLOOR)) return { verdict: 'secret' };

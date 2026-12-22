@@ -1,32 +1,3 @@
-/**
- * The studio web UI, embedded as a string so it ships inside the
- * `cdk-local` npm package (decision D9) with no asset-copy build step —
- * `tsdown` bundles this module like any other source file. Served by
- * the studio HTTP server (`startStudioServer`) at `GET /`.
- *
- * 3-pane shell (decision D6), framework-free vanilla JS (decision D7):
- *   - left   = target list (from `GET /api/targets`); a Lambda or AgentCore
- *     runtime row opens its [Invoke] composer on click (no row button -- an
- *     invoke needs a composed payload), each API a [Start] / [Stop]
- *     serve control with a `running ● :port` indicator (slice C1), plus a
- *     selected-highlight.
- *   - center = the WORKSPACE for the selected target: for a Lambda or an
- *     AgentCore runtime, an event composer (textarea + Invoke button) with
- *     the latest run's Request / Response / Logs shown below; for an API, a
- *     Start/Stop control with the served endpoints + streaming logs. A served
- *     API Gateway WebSocket API additionally gets a WebSocket console
- *     (connect / send frame / received-frame log) wired straight to its ws://
- *     endpoint (issue #303).
- *   - right  = the timeline (history) of every invocation AND every
- *     captured serve request (slice C2); clicking a Lambda row reloads
- *     it into the composer, clicking a captured request row opens a
- *     read-only Request / Response detail.
- *
- * The center workspace is deliberately adjacent to the left target list
- * (short eye-travel: pick a target -> compose right next to it), and is
- * the primary surface — the timeline is secondary history.
- */
-
 import { buildFlagCatalog } from './studio-option-catalog.js';
 import { OPTION_SPECS } from './studio-option-specs.js';
 
@@ -2696,24 +2667,12 @@ const STUDIO_SCRIPT = `
   wireSession();
 `;
 
-/**
- * Render the full studio HTML document. `appLabel` is shown in the
- * header (the CDK app / stack context); `cliName` brands the title for
- * host CLIs that rebrand `cdkl`.
- */
 export function renderStudioHtml(appLabel: string, cliName: string): string {
   const safeApp = escapeHtml(appLabel);
   const safeCli = escapeHtml(cliName);
-  // Header title. The default `cdkl` binary brands as the friendlier product
-  // name "CDK Local Studio"; a host CLI that rebrands `cdkl` keeps its own
-  // "<cliName> studio" so the embed stays on-brand for the host.
   const brand = cliName === 'cdkl' ? 'CDK Local Studio' : `${safeCli} studio`;
-  // The per-target option descriptors, serialized for the embedded UI to
-  // render controls from. `<` is escaped so a value can never close the
-  // surrounding <script> tag.
+  // Escape `<` so a value cannot close the surrounding <script> tag.
   const optionSpecsJson = JSON.stringify(OPTION_SPECS).replace(/</g, '\\u003c');
-  // The auto-derived full flag catalog per runnable kind — the "All options"
-  // section renders it as a read-only reference beside the raw extra-args input.
   const flagCatalogJson = JSON.stringify(buildFlagCatalog()).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="en">
@@ -2762,7 +2721,6 @@ export function renderStudioHtml(appLabel: string, cliName: string): string {
 </html>`;
 }
 
-/** Minimal HTML-escape for the few interpolated text values. */
 function escapeHtml(s: string): string {
   return s
     .replace(/&/g, '&amp;')

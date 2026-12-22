@@ -1,25 +1,6 @@
 /**
- * The AWS Emulator side of a state read, when the stack's emulator copy may
- * have been deployed by more than one tool (go-to-k/cdk-local#1054): the
- * state-source flag names how the REAL-AWS copy was deployed, and the
- * emulator copy is found by asking every candidate source — AWS Emulator's
- * CloudFormation and, when the host opted in (`withSideAwareStateProvider`),
- * the host's own state built for the emulator side.
- *
- * Every `load` asks every candidate, so a copy deployed after an earlier read
- * (an `--watch` reload reuses the provider) is still caught. Exactly one has
- * the stack: it is read, with one info line per stack and source for the
- * command. Several have it: the read is refused, naming how each copy was
- * deployed. None has it: one warning names every candidate's reason, and
- * `getLastLoadError` returns the same text.
- *
- * Every method other than `load` answers for the candidate the latest
- * successful `load` read (before one, the first candidate that can be built):
- * a provider serves one stack (the dispatcher builds one per stack, and a
- * nested stack's parent gets its own), and the deployed-function env, role
- * ARNs, SSM template parameters and cross-stack exports belong to the
- * deployment that stack was read from. The provider is a plain writable
- * object: `withNestedStackParameters` replaces two of its methods.
+ * Every load asks every candidate. The provider must stay a writable object:
+ * withNestedStackParameters replaces two of its methods.
  */
 
 import { getLogger } from '../utils/logger.js';
@@ -29,28 +10,14 @@ import type { LocalStateProvider, LocalStateRecord } from './local-state-provide
 import type { ResolvedSsmParameters } from './ssm-parameter-resolver.js';
 import type { CrossStackResolver } from './state-resolver.js';
 
-/**
- * Which copy of a stack a side-aware host provider reads: the one deployed to
- * real AWS, or the one deployed into AWS Emulator.
- */
 export type StateProviderSide = 'real' | 'emulator';
 
-/** One source the emulator copy of a stack may be recorded in. */
 export interface EmulatorStateCandidate {
-  /** The flag naming the source's format, for the info line and errors. */
   flag: string;
-  /** How a user removes this copy from AWS Emulator, for the refusal. */
   destroyHint?: string | undefined;
-  /**
-   * Builds the provider on the first read, once it succeeds. A throw (no
-   * region for CloudFormation, say) leaves the candidate out of that read; the
-   * reason joins the warning a read that found nothing prints, and the next
-   * read tries again.
-   */
   create: () => LocalStateProvider | Promise<LocalStateProvider>;
 }
 
-/** Thrown when more than one candidate has the stack's emulator copy. */
 export class AmbiguousEmulatorStateError extends Error {
   constructor(message: string) {
     super(message);
@@ -61,56 +28,39 @@ export class AmbiguousEmulatorStateError extends Error {
 interface Candidate extends EmulatorStateCandidate {
   built?: Promise<LocalStateProvider | undefined> | undefined;
   provider?: LocalStateProvider;
-  /** Why the provider could not be built. */
   skipped?: string | undefined;
 }
 
 /**
- * A failure's text for a line a third party may read: an error `trusted`
- * accepts (the dispatcher's own configuration error, by class) verbatim,
- * anything else through the AWS-failure policy (a modeled service message
- * kept, any other text withheld at warn and logged at debug).
+ * Only trusted errors are printed verbatim; other error text may be unsafe and goes through the
+ * AWS-failure policy.
  */
 function describeFailure(flag: string, err: unknown, trusted: (err: unknown) => boolean): string {
   if (err instanceof Error && trusted(err)) return flattenToOneLine(err.message);
   return describeAwsFailureForWarn(err, `${flag} state source`);
 }
 
-/** Options of {@link createEmulatorStateDetector}. */
 export interface EmulatorStateDetectorOptions {
-  /** Errors whose message is the caller's own, safe to print verbatim. */
   isTrustedError?: (err: unknown) => boolean;
   /**
-   * Leave the miss to the caller: the mixed-mode merge prints one warning
-   * quoting `getLastLoadError` when it reports the stack at all, and calls
-   * {@link warnDeferredEmulatorMiss} when it does not, so exactly one warning
-   * prints either way.
+   * With quietMiss the caller must report the miss or call warnDeferredEmulatorMiss, so exactly
+   * one warning prints.
    */
   quietMiss?: boolean;
 }
 
-/** A quiet detector's own miss warning, for the merge to print when it reports nothing. */
 const deferredMisses = new WeakMap<LocalStateProvider, (stackName: string) => boolean>();
 
-/**
- * Print `provider`'s miss warning for `stackName` if it is a quiet detector
- * that missed the stack and the caller reported nothing itself. Returns
- * whether a warning printed: `false` for any other provider (a host's own, a
- * plain CloudFormation one), which reports its own misses.
- */
 export function warnDeferredEmulatorMiss(provider: LocalStateProvider, stackName: string): boolean {
   return deferredMisses.get(provider)?.(stackName) ?? false;
 }
 
-/** Stacks and sources announced in this process: one line each per command. */
 const announced = new Set<string>();
 
-/** Test hook: forget what {@link createEmulatorStateDetector} announced. */
 export function resetEmulatorStateAnnouncements(): void {
   announced.clear();
 }
 
-/** See the module comment. `label` starts its warnings. */
 export function createEmulatorStateDetector(
   candidates: readonly EmulatorStateCandidate[],
   label: string,
@@ -124,17 +74,16 @@ export function createEmulatorStateDetector(
     if (disposed) throw new Error('AWS Emulator state detector used after dispose()');
   };
   const instance = (c: Candidate): Promise<LocalStateProvider | undefined> => {
-    // Run after the assignment, so a failure can clear it for the next read.
+    // The callback runs after the ??= assignment, so a failure can clear c.built for the next
+    // read.
     c.built ??= Promise.resolve().then(async () => {
       try {
         const built = await c.create();
-        // Disposed while it was being built: nothing will dispose it later.
         if (disposed) built.dispose();
         else c.provider = built;
         c.skipped = undefined;
       } catch (err) {
         c.skipped = describeFailure(c.flag, err, trusted);
-        // Built again on the next read: a reload may find it buildable.
         c.built = undefined;
       }
       return c.provider;
@@ -144,7 +93,6 @@ export function createEmulatorStateDetector(
   let current: Candidate | undefined;
   let missReason: string | undefined;
   const warnedMiss = new Set<string>();
-  // The latest miss per stack, held for the merge under `quietMiss`.
   const lastMiss = new Map<string, string>();
   const warnMiss = (stackName: string, reason: string): void => {
     if (warnedMiss.has(stackName)) return;

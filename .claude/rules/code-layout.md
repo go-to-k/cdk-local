@@ -79,8 +79,8 @@ embed-config (host-CLI branding), ssm-parameter-resolver.
 - **layer-tree-copy** — `copyLayerTreeLastWins`, the ONE layer-merge copy both
   `invoke` and `start-api` call: an explicit walk recursing only into real
   directories, copying files one at a time, recreating symlinks with their own
-  target strings, last layer winning. Its doc comment records why
-  `verbatimSymlinks: true` and a recursive `readdirSync` were wrong.
+  target strings, last layer winning. Never a recursive
+  `cpSync` or `readdirSync`: they rewrite, follow or write through symlinks.
 - **reload-queue** — `createReloadQueue` / `stopWatchReloads`, the ONE reload
   serializer every `--watch` runner uses (ECS emulator, `start-api`,
   `start-agentcore`, `invoke-agentcore`, `start-cloudfront`); never chain

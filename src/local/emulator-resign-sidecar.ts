@@ -1,88 +1,10 @@
-// The AWS Emulator re-signing sidecar (mixed mode, go-to-k/cdkd#6150).
-//
-// In mixed mode (`--aws-emulator` plus a `"real-aws"` exception in
-// `--env-vars`) a workload container holds the developer's REAL AWS identity,
-// and every service WITHOUT an exception still goes to AWS Emulator: the
-// container's global `AWS_ENDPOINT_URL` points here. Those requests arrive
-// signed with real keys,
-// which the emulator never issued. This sidecar receives them instead,
-// throws the signature away, and signs each request again with the
-// emulator's own keys before forwarding it, so the emulator keeps its
-// signature checking and never sees a real-key signature.
-//
-// It runs inside the loopback forwarder's container (same image, same
-// namespaces; `loopback-forwarder.ts`), as extra code in front of the
-// forwarder's `node -e` script, and only when a workload needs it:
-//
-//   workload --TLS--> 127.0.0.1:<resign port> (this sidecar, per-run CA)
-//            --TLS--> 127.0.0.1:<emulator port> (the TCP forwarder) --> host
-//
-// The upstream TLS is verified against the emulator's CA only (plus the
-// public roots for a non-loopback emulator). Real-AWS traffic never reaches
-// it: each excepted service has its own `AWS_ENDPOINT_URL_<SERVICE>`, the real
-// endpoint, which the SDKs prefer over the global one.
-//
-// What it does to a request:
-//   - SigV4 (`AWS4-HMAC-SHA256`, header or presigned query) and SigV4a
-//     (`AWS4-ECDSA-P256-SHA256`): the service and region come from the
-//     original credential scope (SigV4a: `X-Amz-Region-Set`, else the
-//     the host region, else `us-east-1`). Every signing header and presign parameter is
-//     dropped, including the real `X-Amz-Security-Token`, and the request is
-//     signed again with header auth.
-//   - S3 `aws-chunked` bodies (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, its
-//     `-TRAILER` form, `STREAMING-UNSIGNED-PAYLOAD-TRAILER` and the ECDSA
-//     variants) are decoded into a plain body; trailing checksums become
-//     ordinary signed headers. The body is buffered to compute its hash, up to
-//     a cap: past it the sidecar answers 413 with a message that names the
-//     cap and multipart upload.
-//   - A request with no signature at all is forwarded unsigned.
-//
-// It never logs a header, a body, a key or a signature.
-//
-// SQS queue URLs (go-to-k/cdk-local#910): AWS Emulator before 1.0.580 answers `CreateQueue`,
-// `GetQueueUrl`, `ListQueues` and `ListDeadLetterSourceQueues` with real-shaped
-// URLs (`https://sqs.<region>.amazonaws.com/<account>/<queue>`), and the AWS
-// SDK for JavaScript v3 sends an SQS request to its QueueUrl's host, which
-// would take it out of the emulator. The sidecar rewrites those URLs (JSON and
-// query/XML protocol, the URL fields only, never a message body) to its own
-// `https://127.0.0.1:<port>`, so the SDK's next call stays local.
-//
-// Full emulator mode runs the same server as a PASSTHROUGH (`passthrough` in
-// the config), as the workload's SQS endpoint only, and only for an emulator
-// whose queue URLs are not local already (go-to-k/cdk-local#935): the workload already
-// signs with the emulator's keys, so the request goes upstream unchanged and
-// streams, and only the SQS responses above are rewritten. The config then
-// holds no keys.
-//
-// The script is plain CommonJS for the container's Node.js (no TypeScript, no
-// template literals, so the `${` of this module's own template never
-// appears in it; the one substitution is the queue URL pattern, shared with
-// `aws-emulator-sqs-routing.ts`). Unit tests load {@link RESIGN_SIDECAR_CORE} as-is through
-// `new Function`, so the tested code is the shipped code.
+// Never log a header, body, key or signature. The script is plain CommonJS with no template
+// literals or `${`.
 
 import { REAL_SQS_QUEUE_URL } from './aws-emulator-sqs-routing.js';
 
-/**
- * The largest request body the sidecar re-signs: 100 MiB.
- *
- * Re-signing needs the whole body (SigV4 signs its SHA-256), so the sidecar
- * holds it in memory. 100 MiB is where AWS itself recommends multipart
- * upload for S3, and every AWS SDK's managed uploader (boto3 `upload_file`,
- * `@aws-sdk/lib-storage`, the Java transfer manager) switches to multipart
- * well below it (5-8 MiB parts by default), so a request over it only comes
- * from a single `PutObject` of a large blob. Every other service's request
- * bodies are far smaller. The cap bounds the sidecar's memory per request.
- */
 export const MIXED_MODE_RESIGN_BODY_CAP_BYTES = 100 * 1024 * 1024;
 
-/**
- * Pure helpers: SigV4 signing, `aws-chunked` decoding, request preparation
- * and the SQS queue URL rewrite. No I/O. Defines `prepareResign`,
- * `signRequest`, `decodeAwsChunked`, `canonicalPath`, `canonicalQuery`,
- * `splitQuery`, `parseAuthScope`, `isAwsChunked`, `upstreamHeaders`,
- * `tooLargeByHeaders`, `passthroughHeaders`, `localQueueUrl`, `isSqsRequest`,
- * `sqsResponseMayCarryQueueUrl` and `rewriteSqsQueueUrls`.
- */
 export const RESIGN_SIDECAR_CORE = String.raw`
 var crypto=require('crypto');
 function sha256hex(b){return crypto.createHash('sha256').update(b).digest('hex');}
@@ -279,12 +201,6 @@ function rewriteSqsQueueUrls(text,contentType,origin){
 }
 `;
 
-/**
- * The server half: `startResigner(configPath)` reads the 0600 config file
- * the host mounted, listens with TLS on `127.0.0.1:<port>`, and forwards each
- * prepared request to the emulator over verified TLS. Resolves
- * `{ port }` once listening, else `{ error }`.
- */
 export const RESIGN_SIDECAR_SERVER = String.raw`
 function startResigner(cfgPath){return new Promise(function(done){
   var fs=require('fs'),https=require('https'),http=require('http'),tls=require('tls'),net=require('net'),zlib=require('zlib');
@@ -420,36 +336,17 @@ function startResigner(cfgPath){return new Promise(function(done){
 });}
 `;
 
-/** The full sidecar code, prepended to the forwarder script when a workload needs it. */
 export const RESIGN_SIDECAR_SCRIPT = RESIGN_SIDECAR_CORE + RESIGN_SIDECAR_SERVER;
 
-/**
- * What the host writes (JSON, mode 0600) for the sidecar to read: its TLS key
- * pair, the emulator's keys (mixed mode), the upstream URL and CA, the port
- * and the cap. Holds secrets; mounted read-only, removed with the wiring.
- */
+/** Holds secrets: written mode 0600, mounted read-only, removed with the wiring. */
 export interface ResignSidecarConfig {
-  /** The port the sidecar listens on, inside the workload's namespace. */
   port: number;
-  /** The emulator URL the sidecar forwards to (`https://127.0.0.1:9297`). */
   upstream: string;
-  /** The emulator's CA (PEM), trusted for the upstream TLS. */
   upstreamCaPem?: string;
-  /** The sidecar's server certificate and key (PEM). */
   certPem: string;
   keyPem: string;
-  /**
-   * The emulator's keys: every forwarded request is signed with these (mixed
-   * mode). Absent with {@link passthrough}.
-   */
   credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
-  /**
-   * Full emulator mode: forward each request unchanged (no re-signing, no
-   * body cap) and only rewrite SQS queue URLs in the responses.
-   */
   passthrough?: boolean;
-  /** Fallback region for a SigV4a request with no single region (the host's `AWS_REGION`, else `us-east-1`). */
   region?: string;
-  /** {@link MIXED_MODE_RESIGN_BODY_CAP_BYTES} unless a test lowers it. */
   capBytes: number;
 }

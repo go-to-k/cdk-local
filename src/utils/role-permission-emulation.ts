@@ -5,61 +5,26 @@ import { workloadClientConfig, workloadStsClientConfig } from './workload-identi
 import { getAwsEndpointOverride } from './aws-proxy.js';
 import { describeRejectedRoleArn, isIamRoleArn } from './role-arn.js';
 
-/**
- * Emulating an execution role's permissions when the real `AssumeRole` of it
- * is refused (go-to-k/cdk-local#929).
- *
- * A role CDK creates trusts only its service principal, so `--assume-role`
- * (and `--assume-task-role`) is refused with AccessDenied unless the developer
- * edits the trust policy. Instead of the command's old outcome (an error, or
- * the developer's own, usually broader, credentials), this reads the role's
- * inline and attached managed policies and obtains credentials for the CALLER
- * with those policies as SESSION POLICIES. The effective permissions are then
- * the intersection of the caller's and the role's, so a permission the role
- * lacks fails locally.
- *
- * Credential source:
- *   - `--emulate-role-via <arn>` given: `sts:AssumeRole` of that role (one the
- *     caller CAN assume), with the session policies.
- *   - otherwise, an IAM user caller: `sts:GetFederationToken` with the session
- *     policies.
- *   - otherwise (IAM Identity Center, a role session, root): no emulation.
- *
- * Every "cannot emulate" outcome warns and returns `undefined`; the call site
- * then does what a refused assume did before this existed.
- */
-
-/** The STS-issued credentials an emulation returns. */
 export interface EmulatedRoleCredentials {
   accessKeyId: string;
   secretAccessKey: string;
   sessionToken: string;
 }
 
-/** STS caps the plaintext of the inline and managed session policies together. */
+/** STS caps the plaintext of inline and managed session policies together. */
 export const SESSION_POLICY_MAX_CHARS = 2048;
-/** STS accepts at most this many managed session policy ARNs. */
 export const SESSION_POLICY_MAX_ARNS = 10;
 
-/**
- * Applied when the role has no policies at all. Without a session policy,
- * `AssumeRole` would grant the via role's FULL permissions (and
- * `GetFederationToken` would grant nothing usable), while the role being
- * emulated grants nothing.
- */
+/** With no session policy, AssumeRole grants the via role's FULL permissions. */
 const DENY_ALL_POLICY =
   '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}';
 
-/** The role's policies, as IAM returned them. */
 export interface RolePolicies {
-  /** Each inline policy's document, parsed. */
   inline: unknown[];
-  /** The attached managed policies' ARNs. */
   managedArns: string[];
   /**
-   * The role's permissions boundary ARN, if any. Session policies are a UNION
-   * among themselves, so a boundary cannot be added as one: emulating such a
-   * role would allow what its boundary denies, and is refused instead.
+   * Session policies are a union, so a boundary cannot be added as one; a role with a boundary
+   * must be refused.
    */
   permissionsBoundaryArn?: string | undefined;
 }
@@ -68,18 +33,6 @@ export type SessionPolicyPlan =
   | { ok: true; policy: string; policyArns: string[] }
   | { ok: false; reason: string };
 
-/**
- * Turn the role's policies into STS session-policy parameters: the inline
- * policies combined into ONE minified document (STS takes a single `Policy`),
- * the managed policies passed by ARN. `Sid`s are dropped: they do not affect
- * evaluation, two inline policies may reuse one, and they cost characters
- * against the limit.
- *
- * Refused (with the reason the warning prints) when the inline documents do
- * not share one `Version` (combining them would change how policy variables
- * evaluate), when there are more than {@link SESSION_POLICY_MAX_ARNS} managed
- * policies, or when the plaintext exceeds {@link SESSION_POLICY_MAX_CHARS}.
- */
 export function buildSessionPolicy(policies: RolePolicies): SessionPolicyPlan {
   const { inline, managedArns } = policies;
   if (managedArns.length > SESSION_POLICY_MAX_ARNS) {
@@ -116,9 +69,8 @@ export function buildSessionPolicy(policies: RolePolicies): SessionPolicyPlan {
   const [version] = [...versions];
   let policy: string;
   if (statements.length === 0) {
-    // No inline statement grants nothing. An empty `Statement` would be
-    // refused, and NO session policy with no managed ARN either means "no
-    // session policy" — the via role's full permissions — so deny all.
+    // An empty Statement is refused, and no session policy at all means full permissions, so deny
+    // all.
     policy = managedArns.length === 0 ? DENY_ALL_POLICY : '';
   } else {
     policy = JSON.stringify({
@@ -136,34 +88,21 @@ export function buildSessionPolicy(policies: RolePolicies): SessionPolicyPlan {
   return { ok: true, policy, policyArns: managedArns };
 }
 
-/** An IAM user's ARN (`arn:<partition>:iam::<account>:user/<path/name>`). */
 export function isIamUserArn(arn: string | undefined): boolean {
   return arn !== undefined && /^arn:[^:]+:iam::\d{12}:user\//.test(arn);
 }
 
-/**
- * The refusal `AssumeRole` answers when the trust policy does not allow the
- * caller. By NAME only: a bare 403 is also `InvalidClientTokenId`,
- * `SignatureDoesNotMatch` or `ExpiredToken` — broken caller credentials, which
- * emulation cannot help and must not hide.
- */
+/** Match by name only: a bare 403 also means broken caller credentials, which must not be hidden. */
 export function isAssumeRoleAccessDenied(err: unknown): boolean {
   return (err as { name?: unknown } | null)?.name === 'AccessDenied';
 }
 
-/** The last path segment of a role ARN: IAM's `RoleName`. */
 function roleNameOf(roleArn: string): string {
   const resource = roleArn.split(':').slice(5).join(':');
   return resource.slice(resource.lastIndexOf('/') + 1);
 }
 
-/**
- * The approximation notice prints once per role per process: `invoke-agentcore`
- * assumes one role up to three times in a run, `start-api` once per Lambda that
- * shares it, and `--watch` again on every reload.
- */
 const noticedRoles = new Set<string>();
-/** The "cannot emulate" warning, likewise once per role per process. */
 const failedRoles = new Set<string>();
 
 /** @internal — test-only: forget which roles were already warned about. */
@@ -173,31 +112,15 @@ export function __resetRoleEmulationWarnings(): void {
 }
 
 export interface EmulateRoleArgs {
-  /** The execution role whose `AssumeRole` was refused. */
   roleArn: string;
-  /** The region the refused hop used. */
   region: string | undefined;
-  /** The `--profile` the refused hop was signed with. */
   profile: string | undefined;
-  /** `--emulate-role-via <arn>`: a role the caller can assume. */
   emulateRoleVia?: string | undefined;
-  /** The flag the warnings name, e.g. `--assume-role`. */
   flag: string;
-  /** The `RoleSessionName` middle part, as the refused hop's (`start-service`, ...). */
   sessionNameSuffix: string;
 }
 
-/**
- * When `err` is the AccessDenied a refused `AssumeRole(args.roleArn)` threw,
- * emulate the role's permissions (see the module doc). Returns the
- * credentials, or `undefined` when `err` is anything else or emulation is not
- * possible (after a once-per-role warning naming why).
- *
- * Never throws: the caller keeps the ORIGINAL refusal when this returns
- * `undefined`, so an unexpected failure here must not replace it. Nothing
- * secret is printed: the credentials never reach a message, and AWS failures
- * are rendered through `describeAwsFailureForWarn`.
- */
+/** Must never throw (the caller keeps the original refusal); never print credentials. */
 export async function emulateRoleAfterDeniedAssume(
   err: unknown,
   args: EmulateRoleArgs
@@ -218,12 +141,8 @@ export async function emulateRoleAfterDeniedAssume(
 
 async function emulate(args: EmulateRoleArgs): Promise<EmulatedRoleCredentials | undefined> {
   const logger = getLogger();
-  // Both ARNs passed `isIamRoleArn` (printable ASCII, bounded) before they got
-  // here; flattened anyway, as every role-ARN log site in this repo is.
   const shownRole = flattenToOneLine(args.roleArn);
   const cannot = (reason: string): undefined => {
-    // Once per role AND reason: a later attempt that fails differently
-    // (`--watch`, AgentCore's three hops) still says why.
     const key = `${args.roleArn}\0${reason}`;
     if (failedRoles.has(key)) return undefined;
     failedRoles.add(key);
@@ -233,13 +152,6 @@ async function emulate(args: EmulateRoleArgs): Promise<EmulatedRoleCredentials |
     return undefined;
   };
 
-  // AWS Emulator (go-to-k/cdk-local#951): its own `emulator` user is allowed
-  // everything WITHOUT any IAM policy, so a GetFederationToken session (the
-  // user's policies intersected with the role's) is allowed nothing, and every
-  // call the workload makes would be denied. The endpoint override is what
-  // sends this module's STS client to the emulator (`workloadStsClientConfig`);
-  // in mixed mode it is unset and the hops stay on real AWS. Checked before
-  // any STS call.
   if (args.emulateRoleVia === undefined && getAwsEndpointOverride() !== undefined) {
     return cannot(
       "in AWS Emulator a sts:GetFederationToken session is allowed nothing (the emulator's own user has no " +
@@ -251,9 +163,6 @@ async function emulate(args: EmulateRoleArgs): Promise<EmulatedRoleCredentials |
 
   const { STSClient, GetCallerIdentityCommand, GetFederationTokenCommand, AssumeRoleCommand } =
     await import('@aws-sdk/client-sts');
-  // The same config as the refused hop (`assumeRoleCredentials`): the same
-  // identity (`--profile`, caller mode) and the same route (`--aws-emulator`,
-  // mixed mode), so IAM / STS reach real AWS only when the refused hop did.
   const sts = new STSClient(
     workloadStsClientConfig({ region: args.region, profile: args.profile })
   );
@@ -264,14 +173,12 @@ async function emulate(args: EmulateRoleArgs): Promise<EmulatedRoleCredentials |
     } catch (idErr) {
       return cannot(describeAwsFailureForWarn(idErr, 'STS GetCallerIdentity'));
     }
-    // IAM is read by role NAME in the caller's account, so a role in another
-    // account would read a same-named role of the caller's instead.
+    // IAM is read by role name in the caller's account: another account's role would resolve to a
+    // same-named one.
     const roleAccount = args.roleArn.split(':')[4];
     if (roleAccount === undefined || roleAccount !== callerArn?.split(':')[4]) {
       return cannot("the role is not in your credentials' account, so its policies cannot be read");
     }
-    // GUARDED SEND (issue #607): the via ARN is shape-checked at the command's
-    // entry, but this send guards itself like every other `AssumeRole` send.
     if (args.emulateRoleVia !== undefined && !isIamRoleArn(args.emulateRoleVia)) {
       return cannot(
         `--emulate-role-via is not a well-formed IAM role ARN: ${describeRejectedRoleArn(args.emulateRoleVia)}`
@@ -325,7 +232,7 @@ async function emulate(args: EmulateRoleArgs): Promise<EmulatedRoleCredentials |
         via = 'sts:GetFederationToken';
         response = await sts.send(
           new GetFederationTokenCommand({
-            // 2-32 characters of [\w+=,.@-].
+            // Federated user Name: 2-32 characters of [\w+=,.@-].
             Name: `${prefix.replace(/[^\w+=,.@-]/g, '-')}-${Date.now()}`.slice(-32),
             DurationSeconds: 3600,
             ...sessionPolicies,
@@ -334,16 +241,12 @@ async function emulate(args: EmulateRoleArgs): Promise<EmulatedRoleCredentials |
       }
     } catch (stsErr) {
       const stsName = (stsErr as { name?: unknown } | null)?.name;
-      // The SDK names the modeled error `PackedPolicyTooLargeException`; the
-      // wire code `PackedPolicyTooLarge` is accepted too.
       if (stsName === 'PackedPolicyTooLargeException' || stsName === 'PackedPolicyTooLarge') {
         return cannot(
           "the role's policies are larger than STS accepts as session policies (PackedPolicyTooLarge)"
         );
       }
       const rendered = describeAwsFailureForWarn(stsErr, 'STS session-policy credentials');
-      // Temporary IAM-user credentials (GetSessionToken / MFA) still have a
-      // `user/` ARN, but STS refuses GetFederationToken for them.
       return cannot(
         args.emulateRoleVia === undefined
           ? `${rendered}. Temporary IAM user credentials (GetSessionToken / MFA) cannot call sts:GetFederationToken; pass --emulate-role-via <arn> naming a role you can assume instead`
@@ -376,11 +279,6 @@ async function emulate(args: EmulateRoleArgs): Promise<EmulatedRoleCredentials |
   }
 }
 
-/**
- * The role's inline policy documents and attached managed policy ARNs
- * (`iam:ListRolePolicies` / `iam:GetRolePolicy` / `iam:ListAttachedRolePolicies`,
- * every page), read by the caller on the refused hop's route.
- */
 export async function readRolePolicies(args: {
   roleArn: string;
   region: string | undefined;
@@ -419,8 +317,7 @@ export async function readRolePolicies(args: {
       try {
         doc = JSON.parse(decodeURIComponent(got.PolicyDocument ?? '{}'));
       } catch {
-        // Fixed text: a SyntaxError's message quotes part of the document,
-        // which would reach the --verbose debug line.
+        // Fixed text: a SyntaxError message quotes part of the policy document.
         throw new Error('an inline policy document of the role is not valid JSON');
       }
       inline.push(doc);

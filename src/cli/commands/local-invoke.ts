@@ -134,7 +134,6 @@ import {
   type ProfileCredentialsFile,
 } from './local-profile-credentials-file.js';
 import type { StackState } from '../../types/state.js';
-/** The loaded record as a role hint: real AWS unread carries the emulator's roles. */
 type RoleHintState = StackState & {
   realSideUnread?: boolean;
   realSideLogicalIds?: readonly string[];
@@ -151,88 +150,25 @@ interface LocalInvokeOptions {
   event?: string;
   eventStdin?: boolean;
   envVars?: string;
-  /**
-   * Commander maps `--no-pull` to `pull: boolean` (default `true`). When
-   * the user passes `--no-pull` the value flips to `false` and we skip
-   * `docker pull`.
-   */
   pull: boolean;
-  /**
-   * Commander maps `--no-build` to `build: boolean` (default `true`).
-   * When the user passes `--no-build` the value flips to `false` and we
-   * skip `docker build` on the IMAGE local-build path.
-   */
   build: boolean;
   debugPort?: string;
   containerHost: string;
-  /**
-   * Optional Lambda execution role to assume before invoking. Commander's
-   * `[arn]` syntax maps to `string | boolean` here:
-   *   - flag absent → `undefined` (pass dev creds through; SAM-compatible default)
-   *   - `--assume-role` (bare) → `true` (auto-resolve from state if a host extension is active)
-   *   - `--assume-role <arn>` → `'<arn>'` (explicit ARN; precedence wins)
-   *   - `--no-assume-role` → `false` (explicit opt-out)
-   */
   assumeRole?: string | boolean;
-  /**
-   * `--emulate-role-via <arn>`: when the role flag's AssumeRole is refused with
-   * AccessDenied, emulate the role's permissions by assuming THIS role with the
-   * execution role's policies as session policies (go-to-k/cdk-local#929).
-   */
   emulateRoleVia?: string;
-  /**
-   * Issue #448: explicit role to `sts:AssumeRole` into before calling
-   * `lambda:GetLayerVersion` for every literal-ARN entry in a Lambda's
-   * `Properties.Layers`.
-   */
   layerRoleArn?: string;
-  /**
-   * Optional role ARN passed to `pullEcrImage` when the IMAGE ECR-pull
-   * path fires.
-   */
   ecrRoleArn?: string;
-  /**
-   * Issue #606: alternative state source for CDK apps deployed via the
-   * upstream CDK CLI (`cdk deploy` → CloudFormation). Reads the named
-   * CFn stack via `ListStackResources` to populate physical IDs.
-   * Commander maps:
-   *   - flag absent → `undefined`
-   *   - `--from-cfn-stack` (bare) → `true` (use the resolved stack name)
-   *   - `--from-cfn-stack <name>` → `'<name>'`
-   */
   fromCfnStack?: string | boolean;
-  /**
-   * Region of the state record to read. Drives the CFn client's region
-   * when `--from-cfn-stack` is set.
-   */
   stackRegion?: string;
-  /**
-   * Issue #291: machine-readable response channel. When set, the raw RIE
-   * response payload is written to this file (in addition to stdout) so a
-   * programmatic caller (e.g. `cdkl studio`'s dispatcher) recovers the
-   * response from the file instead of parsing it out of stdout, where it
-   * interleaves with synth progress + streamed container logs.
-   */
   responseFile?: string;
-  /** Host-injected extra state-source flag fields. */
   [key: string]: unknown;
 }
 
-/**
- * Factory options for {@link createLocalInvokeCommand}.
- */
 export interface CreateLocalInvokeCommandOptions {
   extraStateProviders?: ExtraStateProviders;
-  /** Embed-time branding overrides for a host wrapping this factory. */
   embedConfig?: CdkLocalEmbedConfig;
 }
 
-/**
- * `cdkl invoke <target>` — run a Lambda function locally inside a
- * Docker container that bundles the AWS Lambda Runtime Interface
- * Emulator (RIE). Modeled on `sam local invoke` but reusing cdk-local's
- * synthesis / asset / construct-path plumbing.
- */
 async function localInvokeCommand(
   target: string | undefined,
   options: LocalInvokeOptions,
@@ -248,22 +184,12 @@ async function localInvokeCommand(
   let stopLogs: (() => void) | undefined;
   let sigintHandler: (() => void) | undefined;
   let sigtermHandler: (() => void) | undefined;
-  // Synthesized AWS shared credentials file (one INI section) bind-mounted
-  // into the container so handlers using `fromIni({ profile })` explicitly
-  // resolve to the same creds. Disposed in the shared `cleanup` single-flight.
   let profileCredsFile: ProfileCredentialsFile | undefined;
 
-  /**
-   * Unified cleanup for both the success / failure unwind path AND the
-   * SIGINT / SIGTERM handler.
-   */
-  // #972: the `docker run` in flight when a signal lands (its id is not
-  // known yet) and a refusal of any run after the shutdown began.
   const startGuard = createContainerStartGuard({ cancelledCode: 'LOCAL_INVOKE_CANCELLED' });
 
   const cleanup = singleFlight(
     async (): Promise<void> => {
-      // Before the first await: no run may start once this has looked.
       const pendingContainer = startGuard.stop();
       if (stopLogs) {
         try {
@@ -347,11 +273,6 @@ async function localInvokeCommand(
     }
   );
 
-  // #972: armed BEFORE synth / build / `docker run`, so a signal anywhere
-  // removes whatever this run already started (a signal before any container
-  // exists still exits 130 / 143). #970: SIGTERM (`kill`, `timeout`, an IDE
-  // stop, a CI cancel) runs the same cleanup as SIGINT. A second signal waits
-  // for the cleanup, a third force-exits.
   const onSignal = createShutdownSignalHandler({
     cleanup,
     stoppingMessage: (signal) => `Received ${signal}, removing the Lambda container...`,
@@ -378,22 +299,10 @@ async function localInvokeCommand(
 
     await ensureDockerAvailable();
 
-    // When `--profile <p>` is set, resolve the profile to a concrete
-    // credential set ONCE up-front so it can be overlaid onto the Lambda
-    // container's env after `forwardAwsEnv`.
     const profileCredentials = options.profile
       ? await resolveProfileCredentials(options.profile)
       : undefined;
 
-    // Synthesize an AWS shared credentials file with the resolved creds
-    // under `[<options.profile>]` so handler code that uses
-    // `fromIni({ profile: '<options.profile>' })` explicitly (instead of
-    // the default credential chain) resolves to the same creds locally.
-    // Mounted read-only into the container at the path pointed to by
-    // `AWS_SHARED_CREDENTIALS_FILE` (set below). The default-chain path
-    // (most handlers) keeps working through the existing env-var
-    // injection; this file is the additive layer for the explicit-
-    // profile case. Disposed in the shared `cleanup` single-flight above.
     if (options.profile && profileCredentials) {
       profileCredsFile = await writeProfileCredentialsFile(options.profile, profileCredentials);
     }
@@ -441,10 +350,6 @@ async function localInvokeCommand(
 
     imagePlan = await resolveImagePlan(lambda, options);
 
-    // Resolve the container env (declared env vars + `--from-cfn-stack` state
-    // substitution + `--assume-role` / shell creds + region) via the shared
-    // helper that `start-cloudfront` / `start-alb`'s Lambda paths also use
-    // (issue #380), so a direct invoke and a CDN-/ALB-fronted invoke agree.
     const containerEnv = await resolveLambdaContainerEnv(
       lambda,
       options,
@@ -452,26 +357,18 @@ async function localInvokeCommand(
       extraStateProviders
     );
     const dockerEnv = containerEnv.env;
-    // Not in AWS Emulator mixed mode with the emulator's IAM record: the bare
-    // flag cannot use the role the hint would name (go-to-k/cdk-local#951).
     if (
       options.assumeRole === undefined &&
       containerEnv.stateForRoleHint &&
       !stateRoleRecordIsEmulatorSide(containerEnv.stateForRoleHint.realSideUnread)
     ) {
-      // Legacy hint path: surface the deployed role ARN so they can re-run
-      // with `--assume-role`.
       suggestAssumeRoleFromState(containerEnv.stateForRoleHint, lambda.logicalId);
     }
-    // Point the container's SDK chain at the bind-mounted profile credentials
-    // file (invoke-specific) so `fromIni({ profile })` inside the handler
-    // resolves to the same creds. Only when no assume-role creds were applied.
     if (!containerEnv.assumeRoleApplied && profileCredsFile) {
       dockerEnv['AWS_SHARED_CREDENTIALS_FILE'] = profileCredsFile.containerPath;
       dockerEnv['AWS_PROFILE'] = profileCredsFile.profileName;
     }
 
-    // Read the event payload. Default to {} (matches SAM).
     const event = await readEvent(options);
 
     let debugPort: number | undefined;
@@ -480,8 +377,6 @@ async function localInvokeCommand(
       if (!Number.isInteger(debugPort) || debugPort <= 0 || debugPort > 65535) {
         throw new Error(`--debug-port must be an integer in 1..65535, got '${options.debugPort}'`);
       }
-      // `--inspect-brk` + the lifted function timeout, so the RIE does not
-      // reset the runtime before a debugger attaches (go-to-k/cdk-local#948).
       applyDebuggerEnv(dockerEnv, debugPort);
       logger.info(debugTimeoutNotice('--debug-port'));
       if (lambda.kind === 'image') {
@@ -501,12 +396,7 @@ async function localInvokeCommand(
       );
     }
     logger.info(`Starting container (image=${imagePlan.image}, port=${hostPort})...`);
-    // Append the profile credentials file bind-mount to the existing
-    // extraMounts (which
-    // already carry the /opt layer mount when present). Read-only — the
-    // container has no business writing to its credentials file; a
-    // writable mount would let a compromised handler tamper with the
-    // host-side temp file.
+    // Mount read-only, so a compromised handler cannot tamper with the host credentials file.
     const extraMountsWithProfile = profileCredsFile
       ? [
           ...(imagePlan.extraMounts ?? []),
@@ -517,13 +407,9 @@ async function localInvokeCommand(
           },
         ]
       : imagePlan.extraMounts;
-    // Let the Lambda container reach a server on the host (an
-    // `AWS_ENDPOINT_URL_*` local endpoint / tunneled VPC resource) via
-    // `host.docker.internal`.
     const hostGatewayExtraHosts = await resolveHostGatewayExtraHosts();
-    // `cdkl-`-prefixed so a container left by a force-exit is found by the
-    // `docker ps --filter name=cdkl-` the force-exit line names, and so a
-    // shutdown whose `docker run` child died can still remove it (#972).
+    // Keep the resource-name prefix: force-exit cleanup and signal shutdown find the container by
+    // name.
     const containerName = `${getEmbedConfig().resourceNamePrefix}-invoke-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
     const runPlan = imagePlan;
     containerId = await startGuard.run(
@@ -557,20 +443,12 @@ async function localInvokeCommand(
     const invokeTimeoutMs = rieInvokeTimeoutMs(lambda.timeoutSec, debugPort !== undefined);
     const result = await invokeRie(containerHost, hostPort, event, invokeTimeoutMs);
 
-    // Settle a few hundred ms so logs fully flush before we tear down.
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
     process.stdout.write(`${result.raw}\n`);
-    // Issue #291: also write the raw response to the machine-readable channel
-    // so a programmatic caller reads it from the file instead of guessing the
-    // last JSON-parseable stdout line (where a handler's own trailing
-    // `console.log(JSON)` could be mistaken for the response).
     if (options.responseFile) {
       writeFileSync(options.responseFile, result.raw);
     }
   } finally {
-    // Keep the handlers installed until the cleanup has finished, so a signal
-    // during a non-signal exit's cleanup joins it instead of hitting the
-    // default handler mid-teardown.
     await cleanup();
     if (sigintHandler) process.off('SIGINT', sigintHandler);
     if (sigtermHandler) process.off('SIGTERM', sigtermHandler);
@@ -617,8 +495,6 @@ async function resolveZipImagePlan(
     );
     codeDir = inlineTmpDir;
   } else {
-    // A `.zip`-packaged asset is extracted to a temp dir for the bind-mount;
-    // an already-unzipped asset dir passes through (no tmpDir to clean up).
     const materialized = materializeAssetCodeDir(codeDir);
     codeDir = materialized.dir;
     assetTmpDir = materialized.tmpDir;
@@ -626,11 +502,6 @@ async function resolveZipImagePlan(
 
   const image = resolveRuntimeImage(lambda.runtime);
 
-  // Run the base image at the Lambda's declared architecture (emulated when the
-  // host arch differs). A `provided.*` `bootstrap` compiled for one arch fails
-  // to exec on the other ("exec format error"); even managed runtimes can carry
-  // arch-specific native deps. The IMAGE path already pins the platform — the
-  // ZIP path must too.
   const platform = architectureToPlatform(lambda.architecture);
 
   await pullImage(image, options.pull === false, platform);
@@ -641,8 +512,6 @@ async function resolveZipImagePlan(
     lambdaWorkload(lambda)
   );
 
-  // provided.al2 / provided.al2023 require the deployment package at
-  // /var/runtime; every other runtime expects /var/task.
   const containerCodePath = resolveRuntimeCodeMountPath(lambda.runtime);
 
   const tmpfs = resolveTmpfsForLambda(lambda);
@@ -662,39 +531,8 @@ async function resolveZipImagePlan(
 }
 
 /**
- * Render an STS AssumeRole failure into the one line a warn may print.
- *
- * The single home for the policy that used to be copy-pasted as a ternary at
- * four relay sites (one here, three in `local-invoke-agentcore.ts`). Both
- * branches matter and neither is the obvious one:
- *
- * - `AssumeRoleFailure` carries a detail `assumeRoleCredentials` ALREADY
- *   rendered through the policy, so it is taken verbatim. Re-rendering it here
- *   would hand `describeAwsFailureForWarn` a plain `Error` -- cdk-local's own,
- *   so no `$fault` -- and WITHHOLD text that was already sanitized, which is
- *   how `ExpiredTokenException: ...` briefly became
- *   `Error; 138-character message withheld` (issue #579 review round 4).
- * - Anything else is a raw SDK error and goes through
- *   `describeAwsFailureForWarn`, which keeps a modeled service exception's
- *   message and withholds everything else -- credential-chain failures above
- *   all, which can carry a `credential_process` command line.
- *
- * `op` is the label `describeAwsFailureForWarn` puts on the `debug` line it
- * emits when it withholds a message -- NOT on the returned string, which is the
- * clamped class plus a character count and carries no operation. Callers pass
- * `'STS AssumeRole'` or a qualified variant such as
- * `'STS AssumeRole (--sigv4 signing)'`, and that qualification is the whole
- * reason the label is a parameter rather than a constant in here.
- *
- * This is deliberately a ONE-EXPRESSION function, and that is a hard
- * constraint rather than a style preference:
- * `tests/unit/cli/sts-error-relay-source-fence.test.ts` only accepts a NAMED
- * RENDERER whose body carries the full policy shape, does not `warn` itself,
- * and closes within `RENDERER_BODY_MAX_LINES`. A longer body, or one that
- * warned, would stop being collected and every site delegating to it would be
- * reported as an unguarded relay. Before issue #644 the fence could not model
- * indirection at all, so these four sites had to stay inline; it can now, and
- * this is the refactor that was waiting on it.
+ * Do not re-render AssumeRoleFailure.detail (it would be withheld); the STS relay source fence
+ * needs this body short and warn-free.
  */
 export function assumeRoleDetail(err: unknown, op: string): string {
   return err instanceof AssumeRoleFailure ? err.detail : describeAwsFailureForWarn(err, op);
@@ -759,16 +597,9 @@ export function materializeLambdaLayers(layers: { logicalId: string; assetPath: 
   );
   try {
     for (const layer of layers) {
-      // Merged in template order with AWS's "last layer wins" semantic, mode
-      // bits (`+x`) preserved and symlinks kept VERBATIM — the contract, and
-      // the ways a bare `cpSync` breaks it, are written once on
-      // `copyLayerTreeLastWins` (issue #727); `local-start-api.ts`'s merge
-      // is the same call.
       copyLayerTreeLastWins(layer.assetPath, tmpDir);
     }
   } catch (error) {
-    // A merge that throws mid-loop has nobody to hand the tmpdir to — the
-    // caller never sees it, so it would sit in the OS tmp root forever.
     rmSync(tmpDir, { recursive: true, force: true });
     throw error;
   }
@@ -807,7 +638,6 @@ export async function resolveContainerImagePlan(
     );
     imageRef = await pullEcrImage(lambda.imageUri, {
       skipPull: options.pull === false,
-      // The variant `docker run --platform` runs (#1038).
       platform,
       ...(options.region !== undefined && { region: options.region }),
       ...(options.ecrRoleArn !== undefined && { ecrRoleArn: options.ecrRoleArn }),
@@ -818,10 +648,6 @@ export async function resolveContainerImagePlan(
 
   const tmpfs = resolveTmpfsForLambda(lambda);
 
-  // Issue #867: run the image under a mounted Lambda RIE so an image on a
-  // non-AWS base (no emulator of its own) still answers the invoke endpoint.
-  // `undefined` keeps the image's own shape (already an RIE, or no binary).
-  // Container Lambdas take no layers, so this is the only extra mount.
   const rie = await resolveRieWrap({
     image: imageRef,
     platform,
@@ -853,7 +679,6 @@ async function resolveLocalBuildPlan(lambda: ResolvedImageLambda): Promise<
   | {
       asset: { source: import('../../types/assets.js').DockerImageAssetSource };
       cdkOutDir: string;
-      /** The containment bound for `source.directory` (go-to-k/cdk-local#745). */
       assetOutdir: string;
     }
   | undefined
@@ -885,26 +710,13 @@ export function envHasCrossStackIntrinsic(
   templateEnv: Record<string, unknown> | undefined
 ): boolean {
   if (!templateEnv) return false;
-  // At any depth: a cross-stack token embedded in a longer string synthesizes
-  // as `Fn::Join` over an `Fn::ImportValue` (issue #962).
   return Object.values(templateEnv).some(containsCrossStackIntrinsic);
 }
 
-/**
- * Build the AWS pseudo-parameter bag (`${AWS::AccountId}` / `${AWS::Region}` /
- * partition / URL suffix) that `cdkl invoke`'s env-var substitution consumes.
- *
- * Exported so the issue #570 site-level test can drive the STS failure branch
- * with a mocked STS client -- the same reason `resolveLambdaContainerEnv`
- * below is exported. A helper being correct says nothing about whether a
- * given site actually routes through it.
- */
 export async function resolvePseudoParametersForInvoke(
   stackRegion: string | undefined,
   options: { region?: string; profile?: string; fromCfnStack?: string | boolean },
-  /** The owning stack's physical name; fills `AWS::StackName` (issue #979). */
   stackName?: string,
-  /** The account fills a role ARN assumed in real AWS (#1054): the real caller's. */
   forRole = false
 ): Promise<PseudoParameters | undefined> {
   const logger = getLogger();
@@ -922,11 +734,6 @@ export async function resolvePseudoParametersForInvoke(
   let accountId: string | undefined;
   try {
     const { STSClient, GetCallerIdentityCommand } = await import('@aws-sdk/client-sts');
-    // Thread `--profile` so the resolved account is the profile's account,
-    // not whatever the default credential chain points at (issue #245).
-    // Under `workloadIdentity: 'caller'` the lookup runs as the `--role-arn`
-    // role, except under `--from-cfn-stack` (read as the caller, so the stack's
-    // account is the caller's).
     const sts = new STSClient(
       accountLookupStsClientConfig({
         region,
@@ -942,10 +749,6 @@ export async function resolvePseudoParametersForInvoke(
       sts.destroy();
     }
   } catch (err) {
-    // Issue #570: never interpolate the SDK error's `message` into this
-    // default-level line -- see `describeAwsFailureForWarn` in
-    // `src/local/credential-error.ts` for which half of it prints here and
-    // which is withheld to `debug`.
     logger.warn(
       `Resolver needs \${AWS::AccountId} but STS GetCallerIdentity failed: ${describeAwsFailureForWarn(err, 'STS GetCallerIdentity')}. ` +
         'Substitution will be skipped; affected env entries will be dropped with per-key warnings.'
@@ -975,7 +778,6 @@ function getTemplateEnv(resource: {
   return vars as Record<string, unknown>;
 }
 
-/** The {@link AwsEmulatorWorkload} of a Lambda function: its logical ID and `aws:cdk:path`. */
 function lambdaWorkload(lambda: ResolvedLambda): AwsEmulatorWorkload {
   return { logicalId: lambda.logicalId, cdkPath: readCdkPathOrUndefined(lambda.resource) };
 }
@@ -1057,8 +859,6 @@ function forwardAwsEnv(
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
   }
-  // Caller mode (go-to-k/cdk-local#783): the copied triple is the --role-arn role; hand the
-  // container the caller's instead. Before any --profile / --assume-role injection, which still wins.
   return applyWorkloadEnvCredentials(env);
 }
 
@@ -1078,7 +878,6 @@ export function applyProfileCredentialsOverlay(
   }
 }
 
-/** The `--profile`-resolved static credentials, as {@link resolveProfileCredentials} returns. */
 export interface ResolvedProfileCredentials {
   accessKeyId: string;
   secretAccessKey: string;
@@ -1086,79 +885,30 @@ export interface ResolvedProfileCredentials {
   region?: string;
 }
 
-/** Options for {@link resolveLambdaContainerEnv} — the state-source + assume-role + env-vars surface. */
 export interface LambdaContainerEnvOptions extends LocalStateSourceOptions {
-  /** `--assume-role` form (true=bare, string=ARN, undefined=off). */
   assumeRole?: string | boolean;
-  /**
-   * `--emulate-role-via <arn>`: when the role flag's AssumeRole is refused with
-   * AccessDenied, emulate the role's permissions by assuming THIS role with the
-   * execution role's policies as session policies (go-to-k/cdk-local#929).
-   */
   emulateRoleVia?: string;
-  /** `--env-vars` SAM-shape override file path. */
   envVars?: string;
   /**
-   * `false` skips the two `lambda:GetFunctionConfiguration` fallbacks — the
-   * deployed-env fill for an unresolved env var and the bare
-   * `--assume-role` execution-role lookup. For a caller whose resource is
-   * NOT an `AWS::Lambda::Function` (`start-web-function`'s revision), whose
-   * physical id that API cannot answer for. Default `true`.
+   * `false` skips the GetFunctionConfiguration fallbacks, for resources that are not
+   * AWS::Lambda::Function. Default true.
    */
   deployedFunctionLookups?: boolean;
 }
 
-/** The fully resolved container environment for a Lambda. */
 export interface LambdaContainerEnvResult {
-  /**
-   * The container env map: `AWS_LAMBDA_*` runtime vars + the function's
-   * resolved declared env vars + AWS credentials + a fallback `AWS_REGION`.
-   * Does NOT include the `AWS_SHARED_CREDENTIALS_FILE` / `AWS_PROFILE` pointer
-   * to a bind-mounted profile credentials file — that mount is the caller's
-   * (only `cdkl invoke` materializes it today).
-   */
   env: Record<string, string>;
-  /**
-   * Env keys whose values are decrypted SecureStrings — the caller passes
-   * these to `runDetached`'s `sensitiveEnvKeys` so they stay off the
-   * `docker run` argv.
-   */
   sensitiveEnvKeys: string[];
-  /**
-   * The loaded deployed state (a synthetic {@link StackState}) when a
-   * state-source flag resolved one — so the caller can surface the
-   * assume-role suggestion hint. `undefined` when no state was loaded.
-   */
   stateForRoleHint?: RoleHintState;
-  /** Whether an `--assume-role` STS assume succeeded (creds are in `env`). */
   assumeRoleApplied: boolean;
 }
 
-/**
- * Resolve the full container environment for a Lambda: its declared env vars
- * (literal + `--env-vars` overrides + intrinsic values substituted against a
- * `--from-cfn-stack` deployed stack — SSM / cross-stack / deployed-env
- * fallback included), the `AWS_LAMBDA_*` runtime vars, and AWS credentials
- * (an `--assume-role` STS assume, else the dev shell's forwarded creds + a
- * `--profile` overlay), plus a fallback `AWS_REGION`.
- *
- * This is the single source of truth shared by `cdkl invoke` AND the
- * front-door Lambda boot path (`start-cloudfront`'s Function URL origin,
- * `start-alb`'s Lambda targets — issue #380), so a CDN- / ALB-fronted Lambda
- * reaches the same deployed resources as a direct `cdkl invoke`. The caller
- * layers any command-specific concerns (a `--profile` credentials-file
- * bind-mount, `--debug-port`) on top of `env`.
- */
 export async function resolveLambdaContainerEnv(
   lambda: ResolvedLambda,
   options: LambdaContainerEnvOptions,
   profileCredentials: ResolvedProfileCredentials | undefined,
   extraStateProviders?: ExtraStateProviders
 ): Promise<LambdaContainerEnvResult> {
-  // One resolver per container env, shared by the cross-stack boundary and
-  // the final env pass so each (reference, region) is fetched once (#784).
-  // Mixed mode: this function's own exceptions route its `{{resolve:...}}`
-  // fetches, as they route its runtime calls.
   const dynamicRefs = new DynamicReferenceResolver({
     ...(options.profile !== undefined && { profile: options.profile }),
     workload: lambdaWorkload(lambda),
@@ -1191,16 +941,12 @@ async function resolveLambdaContainerEnvWith(
   const declaredEnv = getTemplateEnv(lambda.resource);
   const overrides = readEnvOverridesFile(options.envVars);
   const lambdaCdkPath = readCdkPathOrUndefined(lambda.resource);
-  // Keys an `--env-vars` override replaces never reach state substitution, so
-  // an override also skips a cross-stack dynamic-reference lookup (#784).
   const overriddenKeys = keysOverriddenBy(
     declaredEnv,
     (env) => resolveEnvVars(lambda.logicalId, lambdaCdkPath, env, overrides).resolved
   );
   let templateEnv = declaredEnv && withoutKeys(declaredEnv, overriddenKeys);
   let stateForRoleHint: RoleHintState | undefined;
-  // Pick the right LocalStateProvider for the supplied flags. Returns
-  // `undefined` when no state-source flag is set.
   const stateProvider = createLocalStateProvider(
     options,
     lambda.stack.stackName,
@@ -1252,9 +998,6 @@ async function resolveLambdaContainerEnvWith(
           const resolver = await stateProvider.buildCrossStackResolver(loaded.region);
           if (resolver) subContext.crossStackResolver = resolver;
         }
-        // `Fn::GetAtt`s the record did not capture, read back from the
-        // deployed resources (go-to-k/cdk-local#1063) before the deployed-env
-        // fallback below: the template's expression, not the deployed copy.
         if (templateEnv) {
           subContext.resources = await prefetchStateAttributes(
             stateProvider,
@@ -1283,11 +1026,9 @@ async function resolveLambdaContainerEnvWith(
             unresolved = fb.stillUnresolved;
             for (const key of fb.filled) {
               resolvedKeys.push(key);
-              // Deploy-time-resolved: already plaintext, never re-scanned.
+              // Deploy-time-resolved values are plaintext; never re-scan them for dynamic
+              // references.
               plaintextKeys.add(key);
-              // CloudFormation resolved this value at deploy time; keep it off
-              // the `docker run` argv when the template says it may be a
-              // secret (#784, `deployedFillMayBeSecret`).
               if (deployedFillMayBeSecret(declaredEnv?.[key], lambda.stack.template)) {
                 deployedSecretKeys.push(key);
               }
@@ -1327,10 +1068,6 @@ async function resolveLambdaContainerEnvWith(
     if (hint) logger.warn(hint);
   }
 
-  // CloudFormation dynamic references (`{{resolve:...}}`), resolved against
-  // the region of the stack that owns the env (issue #784). Keys already
-  // holding plaintext (a decrypted SecureString, a deployed-env fill) and
-  // keys a `--env-vars` override replaced are left as they are.
   for (const key of stateAudit?.sensitiveKeys ?? []) plaintextKeys.add(key);
   for (const key of keysNotFromTemplate(templateEnv, envResult.resolved)) plaintextKeys.add(key);
   const dynamic = await resolveDynamicReferencesInEnv(envResult.resolved, {
@@ -1348,9 +1085,6 @@ async function resolveLambdaContainerEnvWith(
 
   let resolvedAssumeRoleArn: string | undefined;
   try {
-    // A resource the GetFunctionConfiguration fallback cannot answer for (a web
-    // function revision) resolves a bare --assume-role from its TEMPLATE role
-    // reference against the loaded state instead.
     const fromTemplate =
       options.assumeRole === true &&
       options.deployedFunctionLookups === false &&
@@ -1389,10 +1123,6 @@ async function resolveLambdaContainerEnvWith(
     AWS_LAMBDA_LOG_STREAM_NAME: 'local',
     ...dynamic.env,
   };
-  // The region the container runs in, which is also the `--assume-role` STS
-  // hop's region: `--region`, the host variables, `--stack-region` or the
-  // stack's own region, the loaded state record's, then the profile's (the
-  // default profile without `--profile`), as on ECS (go-to-k/cdk-local#926).
   const containerRegion = await resolveContainerRegion({
     region: options.region,
     stackRegion: options.stackRegion ?? lambda.stack.region,
@@ -1415,27 +1145,8 @@ async function resolveLambdaContainerEnvWith(
       dockerEnv['AWS_SESSION_TOKEN'] = creds.sessionToken;
       assumeSucceeded = true;
     } catch (err) {
-      // Issue #570: not on the issue's list of six, but the same class --
-      // `assumeRoleCredentials` resolves the credential chain and then calls
-      // STS, so both populations land here. See `describeAwsFailureForWarn`
-      // in `src/local/credential-error.ts`.
-      //
-      // `resolvedAssumeRoleArn` KEEPS printing. It is the developer's own
-      // `--assume-role` value or an ARN read from their own deployed stack
-      // state, and an ARN is a public identifier -- the same call issue #555
-      // made for the access-key-id it left quoted. It is also load-bearing
-      // for `tests/integration/local-studio/verify.sh`, which proves
-      // `--assume-role` threaded from the CLI to the spawned child by
-      // finding the ARN in the studio log ring.
-      //
-      // It is FLATTENED all the same. The bare `--assume-role` form resolves
-      // the ARN from a live `GetFunctionConfiguration` response, so under this
-      // file's own hijacked-endpoint model it is wire-derived text sitting on
-      // the very line the helper beside it just made forge-proof. On a real
-      // ARN the call is a no-op, so the integ grep is unaffected.
-      //
-      // The pre-rendered / raw split, and why re-rendering a pre-rendered
-      // detail is wrong, now live once in `assumeRoleDetail` above.
+      // The ARN must stay in this warning (local-studio integ test greps it); flatten it, as it
+      // can be wire-derived.
       const reason = assumeRoleDetail(err, 'STS AssumeRole');
       logger.warn(
         `--assume-role: STS AssumeRole(${flattenToOneLine(resolvedAssumeRoleArn)}) failed: ${reason}. ` +
@@ -1452,8 +1163,7 @@ async function resolveLambdaContainerEnvWith(
       warnWorkloadCredentialsStripped();
     }
   }
-  // On both credential arms, after the forwarded host variables: `--region`
-  // outranks a shell `AWS_REGION` (go-to-k/cdk-local#926).
+  // Must run after host variables are forwarded, so `--region` outranks a shell AWS_REGION.
   setContainerRegion(dockerEnv, containerRegion);
 
   return {
@@ -1479,19 +1189,6 @@ function materializeInlineCode(handler: string, source: string, fileExtension: s
   return dir;
 }
 
-/**
- * Suggest `--assume-role` when the deployed function's execution role is
- * known and the user did not ask for it.
- *
- * Exported for the issue #570 ARN-flatten test. This is the MOST reachable of
- * the sites that print a wire-derived ARN: its caller is guarded on
- * `options.assumeRole === undefined`, so it fires on a plain
- * `cdkl invoke --from-cfn-stack <fn>` with no role flag at all. The ARN comes
- * from the same `resolveExecutionRoleArnFromState` whose other readers are
- * flattened, `info` is a default level, and `cdkl studio` splits an invoke
- * child's stdout on `\n` and emits every line as its own ring entry -- so an
- * unflattened newline here is two entries, the second entirely attacker-chosen.
- */
 export function suggestAssumeRoleFromState(state: StackState, logicalId: string): void {
   const logger = getLogger();
   const roleArn = resolveExecutionRoleArnFromState(state, logicalId);
@@ -1503,13 +1200,6 @@ export function suggestAssumeRoleFromState(state: StackState, logicalId: string)
   }
 }
 
-/**
- * The warning a bare `--assume-role` prints instead of reading the execution
- * role from the state record in AWS Emulator mixed mode when IAM is not a
- * `"real-aws"` exception (go-to-k/cdk-local#951): the role is assumed in real
- * AWS there, and the record's roles are the emulator's. `pin` is the flag form
- * that names the ARN explicitly. Mirrors the ECS commands' warning.
- */
 export function mixedModeEmulatorRoleWarning(pin: string): string {
   return (
     '--assume-role: in AWS Emulator mixed mode the execution role is assumed in real AWS, but the ' +
@@ -1519,25 +1209,6 @@ export function mixedModeEmulatorRoleWarning(pin: string): string {
   );
 }
 
-/**
- * Resolve the role ARN to assume for a Lambda invoke, honoring the three
- * `--assume-role` forms:
- *
- *   - `--assume-role <arn>` (explicit) → return `<arn>`.
- *   - `--assume-role` (bare, no value) → resolve from CFn state first;
- *     if that misses, fall back to
- *     `stateProvider.resolveLambdaExecutionRoleArn(<physicalId>)`
- *     (a `lambda:GetFunctionConfiguration` call) so a sibling-stack
- *     execution role still resolves (issue #181 — `ListStackResources`
- *     returns the role's name, not its ARN, so `attributes.Arn` is
- *     empty on the CFn state map and the state-only lookup misses).
- *   - `--assume-role` absent → return undefined (no assume).
- *
- * Logs the resolution path (info on success, warn on miss) so the user
- * can tell why the container did or did not get assumed-role creds.
- *
- * Exported for unit testing.
- */
 export async function resolveAssumeRoleArnForLambda(
   assumeRole: string | boolean | undefined,
   stateForRoleHint: RoleHintState | undefined,
@@ -1551,7 +1222,6 @@ export async function resolveAssumeRoleArnForLambda(
   if (assumeRole !== true) {
     return undefined;
   }
-  // Bare --assume-role from here on.
   if (!stateForRoleHint) {
     logger.warn(
       '--assume-role passed without an ARN, but no state was loaded. ' +
@@ -1560,9 +1230,7 @@ export async function resolveAssumeRoleArnForLambda(
     );
     return undefined;
   }
-  // Mixed mode: the record's roles are the emulator's, and the role is
-  // assumed in real AWS (go-to-k/cdk-local#951), so the record is not read;
-  // the real-AWS lookup below still runs.
+  // Never assume an emulator-side role in real AWS.
   const recordIsEmulatorSide = stateRoleRecordIsEmulatorSide(stateForRoleHint.realSideUnread);
   const fromState = recordIsEmulatorSide
     ? undefined
@@ -1575,38 +1243,14 @@ export async function resolveAssumeRoleArnForLambda(
   }
   const fnPhysicalId = stateForRoleHint.resources[lambdaLogicalId]?.physicalId;
   if (stateProvider?.resolveLambdaExecutionRoleArn && fnPhysicalId) {
-    // Issue #181 fallback: state-only lookup misses for sibling-stack
-    // exec roles because `ListStackResources` returns the role's name,
-    // not its ARN. The function's deploy-time `Configuration.Role`
-    // carries the full ARN.
     const liveArn = await stateProvider.resolveLambdaExecutionRoleArn(fnPhysicalId);
-    // Issue #607: shape-checked HERE and not only inside cdk-local's own
-    // provider, because `LocalStateProvider` is an INTERFACE a host CLI may
-    // implement — `stateProvider` is whatever the caller passed, so the
-    // check inside `CfnLocalStateProvider` covers only cdk-local's own
-    // implementation. The send is bounded at the choke point regardless; this
-    // is what keeps a host provider's bad value off the `info` line below and
-    // names where it came from.
+    // Shape-check here too: stateProvider may be a host CLI's own implementation.
     if (liveArn !== undefined && !isIamRoleArn(liveArn)) {
       logger.warn(
         `--assume-role: GetFunctionConfiguration for ${displayIdent(lambdaLogicalId)} produced a value that is not a well-formed IAM role ARN: ${describeRejectedRoleArn(liveArn)}. Ignoring it.`
       );
     } else if (liveArn) {
-      // Issue #570: FLATTENED, and this site is the reason the failure warns
-      // below are not enough on their own. `liveArn` is the deployed
-      // `Configuration.Role` straight off a `GetFunctionConfiguration`
-      // response, and `info` is a DEFAULT level that `cdkl studio` mirrors
-      // into an HTTP-served log ring. This fires on SUCCESS, so it is strictly
-      // more reachable than the failure path.
-      //
-      // Issue #607 CLOSED the other half. `liveArn` is no longer merely
-      // `startsWith('arn:')`: `resolveLambdaExecutionRoleArn` now shape- and
-      // length-checks it with `isIamRoleArn` at the resolution point, which is
-      // where the bound had to go — the same value is SENT as
-      // `AssumeRoleCommand.RoleArn`, so a cap at this log line would have
-      // bounded only what gets printed. The flatten here is now
-      // belt-and-braces rather than the only thing standing between a hostile
-      // endpoint and this line.
+      // Flatten: the ARN is wire-derived and info logs are mirrored into studio's HTTP-served log.
       logger.info(
         `--assume-role: auto-resolved execution role from GetFunctionConfiguration: ${flattenToOneLine(liveArn)}`
       );
@@ -1624,32 +1268,7 @@ export async function resolveAssumeRoleArnForLambda(
   return undefined;
 }
 
-/**
- * Pull a resource's execution-role ARN out of deployed stack state.
- *
- * Both reads below are WIRE-derived — `properties` / `observedProperties` and
- * the referenced role's cached `Arn` attribute all come from a
- * CloudFormation-backed state record — and the value is handed to
- * `AssumeRoleCommand.RoleArn`, so each is shape-checked with
- * {@link isIamRoleArn} rather than the `startsWith('arn:')` it used to carry
- * (issue #607).
- *
- * A value that is PRESENT and rejected warns, because a caller that gets
- * `undefined` cannot distinguish "state names no role" from "state names
- * something that is not a role ARN", and the second is a real misconfiguration
- * a user needs to see. Rejection still returns `undefined`, so the existing
- * fallback order (state -> live `GetFunctionConfiguration` -> shell
- * credentials) is unchanged.
- *
- * The warns are worded WITHOUT a `--assume-role:` prefix on purpose. An
- * earlier revision carried one, on the belief that every caller ends in that
- * flag's "could not resolve the execution role ARN" line. It does not:
- * {@link suggestAssumeRoleFromState} calls this function on a plain
- * `cdkl invoke --from-cfn-stack` with NO role flag at all (its caller is
- * guarded on `options.assumeRole === undefined`) and is silent on a miss — so
- * the prefix named a flag the user had not passed, on the one path where the
- * whole point is to SUGGEST it.
- */
+/** Warnings here omit an `--assume-role:` prefix: this also runs when that flag was not passed. */
 export function resolveExecutionRoleArnFromState(
   state: Pick<StackState, 'resources'> & { realSideLogicalIds?: readonly string[] | undefined },
   logicalId: string,
@@ -1661,9 +1280,6 @@ export function resolveExecutionRoleArnFromState(
   const logger = getLogger();
   const roleRef = lambda.properties?.[roleProperty] ?? lambda.observedProperties?.[roleProperty];
   if (typeof roleRef === 'string') {
-    // AWS Emulator mixed mode: the role is assumed in real AWS, so a literal
-    // on a record PROVABLY read from the emulator copy names the emulator's
-    // role. Left to the provider's real-AWS lookup (go-to-k/cdk-local#1054).
     if (stateRecordIsEmulatorCopy(state, logicalId)) return undefined;
     if (isIamRoleArn(roleRef)) {
       return roleRef;
@@ -1676,21 +1292,14 @@ export function resolveExecutionRoleArnFromState(
   if (typeof roleRef === 'object' && roleRef !== null) {
     const refLogicalId = pickReferencedLogicalId(roleRef as Record<string, unknown>);
     if (refLogicalId) {
-      // The role's record kept from the emulator copy (the real stack lacks it,
-      // or IAM is not excepted) names the emulator's role.
       if (stateRecordIsEmulatorCopy(state, refLogicalId)) return undefined;
       const roleResource = state.resources[refLogicalId];
       const cached = roleResource?.attributes?.['Arn'];
       if (isIamRoleArn(cached)) {
         return cached;
       }
-      // An EMPTY `Arn` is not a misconfiguration — it is the documented
-      // sibling-stack shape (see issue #181 in this function's caller's
-      // JSDoc: `ListStackResources` returns the role's NAME, so the state map
-      // carries an empty `Arn` and the live `GetFunctionConfiguration`
-      // fallback is what resolves it). Warning on it would put a line on the
-      // normal success path. `cached !== undefined` did exactly that, because
-      // `''` passes it.
+      // An empty cached Arn is normal for sibling-stack roles (the live lookup resolves it), so do
+      // not warn.
       if (typeof cached === 'string' && cached.length > 0) {
         logger.warn(
           `The cached Arn attribute of ${displayIdent(refLogicalId)} is not a well-formed IAM role ARN: ${describeRejectedRoleArn(cached)}. Ignoring it.`
@@ -1701,16 +1310,6 @@ export function resolveExecutionRoleArnFromState(
   return undefined;
 }
 
-/**
- * Resolve an execution role from the TEMPLATE's role value against deployed
- * state, without a Lambda API call: a literal role ARN as written; a `Ref` /
- * `Fn::GetAtt` to a same-stack `AWS::IAM::Role` through the state's cached
- * `Arn` attribute, or a physical id that already is an ARN, or — the
- * `--from-cfn-stack` shape, where `ListStackResources` gives the role NAME —
- * `arn:<partition>:iam::<account>:role<Path><name>` with the role's literal
- * `Path` (default `/`) and the caller's account. Every result is shape-checked
- * with {@link isIamRoleArn}; anything else is `undefined`.
- */
 export async function resolveTemplateRoleArnFromState(
   templateRole: unknown,
   state: Pick<StackState, 'resources'> & { realSideLogicalIds?: readonly string[] | undefined },
@@ -1725,7 +1324,6 @@ export async function resolveTemplateRoleArnFromState(
   if (ref === undefined) return undefined;
   const roleResource = template.Resources?.[ref];
   if (roleResource?.Type !== 'AWS::IAM::Role') return undefined;
-  // A role record kept from the emulator copy names the emulator's role (#1054).
   if (stateRecordIsEmulatorCopy(state, ref)) return undefined;
   const deployed = state.resources[ref];
   if (!deployed) return undefined;
@@ -1781,20 +1379,6 @@ export function createLocalInvokeCommand(opts: CreateLocalInvokeCommandOptions =
   return invoke;
 }
 
-/**
- * Register the option block that `cdkl invoke` adds on top of the shared
- * common / app / context option helpers. Shared between `cdkl invoke` and
- * any host CLI (e.g. cdkd's `local invoke`) that wraps the single-shot
- * RIE-backed Lambda runner, so adding or renaming an `invoke`-only flag
- * here propagates to every embedder without duplicate `.addOption(...)`
- * blocks.
- *
- * Calling order only affects `--help` presentation (Commander parses
- * insertion-order-independent). The host-CLI convention is host-specific
- * options first, then this helper, then the shared common / app / context
- * options — host flags / invoke flags / common flags grouped in three
- * `--help` clusters. Chainable: returns `cmd`.
- */
 export function addInvokeSpecificOptions(cmd: Command): Command {
   addAwsEndpointOptions(cmd);
   return cmd

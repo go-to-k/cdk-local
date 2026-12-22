@@ -14,30 +14,10 @@ import {
 import { deployedFillMayBeSecret } from './dynamic-reference-resolver.js';
 import { prefetchStateAttributes } from './state-attribute-readback.js';
 
-/** The clause `resolveGetAtt` puts before a read-back failure's cause. */
 const READBACK_FAILED = 'reading it from the deployed resource failed: ';
 
-/** How a state record spells a value it withheld (a NoEcho attribute). */
 const STATE_SECRET_MASK = '***';
 
-/**
- * State-source support for a CDK nested stack's `StackInfo`
- * (`expandNestedStacks`, go-to-k/cdk-local#986).
- *
- * A nested template reads a parent value through a template PARAMETER: CDK
- * puts `{ Ref: ParentBucket }` in the parent's `AWS::CloudFormation::Stack`
- * `Parameters`, and the child's environment says `{ Ref: referencetoParentBucketRef }`.
- * The child's own state record knows nothing of that value, so
- * {@link withNestedStackParameters} resolves each parameter against the
- * PARENT's state (recursively, for a parent that is itself nested) and adds
- * the values to what `resolveTemplateSsmParameters` returns, which is where
- * every command already reads its template parameters from.
- */
-
-/**
- * The `AWS::CloudFormation::Stack` logical IDs from the top-level stack down
- * to `stack`, and that top-level stack. Empty for a top-level stack.
- */
 export function nestedStackChain(
   stack: StackInfo,
   lookup: (stackName: string) => StackInfo | undefined
@@ -53,15 +33,8 @@ export function nestedStackChain(
   return { root, path };
 }
 
-/**
- * Whether a parent value would carry a secret into the child's parameter:
- * a credential-looking or secret-valued attribute, any custom-resource
- * attribute (a handler may return a secret), a nested stack's output, an
- * AppSync API key, or a dynamic reference. The value is still resolved; it
- * is only kept off the `docker run` argv, as such a value is everywhere else.
- */
+/** Secret-bearing values are still resolved but must be kept off the `docker run` argv. */
 function carriesSecret(value: unknown, resources: Record<string, TemplateResource>): boolean {
-  // A `{{resolve:...}}` string is `deployedFillMayBeSecret`'s to judge.
   if (typeof value === 'string') return false;
   if (Array.isArray(value)) return value.some((v) => carriesSecret(v, resources));
   if (typeof value !== 'object' || value === null) return false;
@@ -85,11 +58,6 @@ function carriesSecret(value: unknown, resources: Record<string, TemplateResourc
   return Object.values(obj).some((v) => carriesSecret(v, resources));
 }
 
-/**
- * Resolve `stack`'s nested-stack parameters against its parent's state.
- * A parameter that does not resolve is left out with one warning naming it,
- * so the env var reading it is dropped with the usual message.
- */
 export async function resolveNestedStackParameters(
   stack: StackInfo,
   parent: StackInfo,
@@ -101,8 +69,6 @@ export async function resolveNestedStackParameters(
   const loaded = await parentProvider.load(parent.stackName, parent.region);
   if (!loaded) return out;
   const context: SubstitutionContext = {
-    // A parent `Fn::GetAtt` handed down (`queue.queueArn`) the parent's record
-    // did not capture, read back (go-to-k/cdk-local#1063).
     resources: await prefetchStateAttributes(
       parentProvider,
       loaded.resources,
@@ -119,8 +85,6 @@ export async function resolveNestedStackParameters(
   }
   const parentResources = parent.template.Resources ?? {};
   const unresolved: string[] = [];
-  // Why a parent attribute could not be read back (AccessDenied, ...), per
-  // parameter: named in the warning, as a directly read value's drop names it.
   const readbackCauses: string[] = [];
   for (const [name, value] of Object.entries(origin.parameters)) {
     let consumedSensitive = false;
@@ -138,18 +102,13 @@ export async function resolveNestedStackParameters(
       }
       continue;
     }
-    // A value the state records masked (a NoEcho custom-resource attribute)
-    // is not the value; drop it like an unresolved one rather than hand the
-    // mask down as if it were.
     if (result.value === STATE_SECRET_MASK) {
       unresolved.push(name);
       continue;
     }
     const sensitive = consumedSensitive || carriesSecret(value, parentResources);
-    // A `{{resolve:...}}` built from a sensitive value would reach the child
-    // as its token (the child skips a sensitive value's dynamic-reference
-    // pass): dropped like an unresolved one, as `resolveWithSensitivity` does
-    // for a value substituted directly (go-to-k/cdk-local#1063).
+    // A `{{resolve:...}}` built from a sensitive value would reach the child as an unresolved
+    // token, so drop it.
     if (sensitiveBuiltReference(value, result, sensitive)) {
       unresolved.push(name);
       continue;
@@ -175,12 +134,8 @@ export async function resolveNestedStackParameters(
 }
 
 /**
- * Make `provider` (built for the nested stack `stackName`) also answer the
- * nested stack's parameters from `resolveTemplateSsmParameters`. The stack is
- * picked by the TEMPLATE the caller passes, so two clones sharing a physical
- * name stay apart and a `--watch` reload's new template gets its own values.
- * `parentProvider` builds a provider for a parent stack; one is created per
- * parent name on first use and disposed with `provider`.
+ * Pick the stack by TEMPLATE, not name: clones can share a physical name, and reloads bring new
+ * templates.
  */
 export function withNestedStackParameters(
   provider: LocalStateProvider,
@@ -212,8 +167,6 @@ export function withNestedStackParameters(
     }
     const nested = await pending;
     return {
-      // A value the child resolved itself (an SSM-typed parameter of its own)
-      // wins over one handed down; CDK never declares both for one name.
       values: { ...nested.values, ...ownResult.values },
       secureStringLogicalIds: [
         ...new Set([...nested.secureStringLogicalIds, ...ownResult.secureStringLogicalIds]),

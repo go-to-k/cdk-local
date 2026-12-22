@@ -19,69 +19,16 @@ import { displayToolOutput } from '../utils/ident-display.js';
 
 const execFileAsync = promisify(execFile);
 
-/**
- * Docker network + AWS-published metadata-endpoints sidecar lifecycle for
- * `cdkl run-task`. The sidecar (a small Go binary maintained by
- * awslabs) is started at `169.254.170.2` on the per-task docker network so
- * containers can hit `http://169.254.170.2/v4/<container-id>` for task
- * metadata AND `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/creds` for IAM
- * task-role credentials (the sidecar is handed the already-assumed role's
- * credentials, so its `/creds` route serves exactly those; issue #853).
- * cdk-local does NOT re-implement the sidecar
- * — pulling the AWS-published image keeps cdk-local in lock-step with whatever
- * ECS-Agent fidelity AWS chooses to provide.
- */
-
-/** AWS-published sidecar image (latest tag). amd64 is the only image AWS ships. */
 export const METADATA_ENDPOINT_IMAGE = 'amazon/amazon-ecs-local-container-endpoints:latest-amd64';
 
-/**
- * Default well-known IP for the ECS local-container-endpoints sidecar —
- * matches the documented AWS task-metadata endpoint address. Containers
- * inject `ECS_CONTAINER_METADATA_URI_V4=http://169.254.170.2/v4/<id>`
- * to reach it. `cdkl run-task` keeps this verbatim; `cdk-local
- * start-service` creates ONE shared network at CLI startup (design
- * § 5 Option A) — the shared sidecar lives at `169.254.171.2` (see
- * `SHARED_SVC_SUBNET_OCTET` below), one octet up so the two CLI
- * variants can run on the same host without bridge-pool collision. That
- * octet is a preference: a concurrent run moves to the next free /24.
- */
 export const METADATA_ENDPOINT_IP = '169.254.170.2';
 
-/**
- * Subnet octet of the AWS-documented `169.254.170.0/24`. Pinned whenever a
- * task role is in effect: every AWS SDK resolves
- * `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` against the fixed host
- * `169.254.170.2`, and over plain http the SDKs refuse a `FULL_URI` on any
- * other link-local address — so task-role credentials work only from a
- * sidecar at exactly that IP (issues #850 / #854). One task-role run per
- * host can hold it at a time.
- */
+/** SDKs read relative credential URIs only from 169.254.170.2, so a task role requires this /24. */
 export const TASK_ROLE_SUBNET_OCTET = 170;
 
-/**
- * Path of the sidecar's credentials route that serves the credentials the
- * sidecar was STARTED with. cdk-local hands the sidecar the already-assumed
- * task-role credentials, so this is the task role. `/role/<name>` and
- * `/role-arn/<arn>` would make the sidecar call `sts:AssumeRole` again with
- * those credentials (denied), and the url-encoded `/role/<arn>` form is not
- * routed at all (404, issue #853).
- */
+/** Use `/creds`: `/role*` routes re-assume the role (denied) or 404. */
 export const TASK_ROLE_CREDENTIALS_PATH = '/creds';
 
-/**
- * Pure-functional subnet derivation. `cdkl run-task` uses the
- * default subnet (octet 170); `cdkl start-service` uses a SINGLE
- * shared network that prefers `SHARED_SVC_SUBNET_OCTET = 171`
- * (one octet up from run-task so the two CLI variants can coexist on
- * the same host) and walks on to the next free /24 when a concurrent
- * run holds it.
- *
- * `subnetOctet` is the second-from-last byte of the network: 170 →
- * 169.254.170.0/24 (default), 171 → 169.254.171.0/24, etc. Valid
- * range is 1..254 — exported here so callers keep the CIDR /
- * sidecar-IP derivation in one place.
- */
 export function buildEndpointSubnet(subnetOctet: number): {
   cidr: string;
   sidecarIp: string;
@@ -98,104 +45,32 @@ export function buildEndpointSubnet(subnetOctet: number): {
 }
 
 export interface TaskNetwork {
-  /** Generated docker network name (`<prefix>-task-<rand>` or `<prefix>-svc-<rand>` for shared). */
   networkName: string;
-  /** Container id of the metadata-endpoints sidecar. Cleaned up at teardown. */
   sidecarContainerId: string;
-  /**
-   * Resolved sidecar IP for THIS network instance. `cdkl run-task`
-   * sees 169.254.170.2 (the default); `cdkl start-service` shares
-   * a single network across every service in the run at
-   * `169.254.171.2`, or `.2` of the next free /24 when a concurrent run
-   * holds that one. Containers' `ECS_CONTAINER_METADATA_URI_V4` is
-   * derived from this so each replica's containers hit the right
-   * sidecar regardless of which network they joined.
-   */
   sidecarIp: string;
-  /**
-   * When true, the network + sidecar are owned by the caller (the CLI
-   * created them once and reuses across every task / replica boot in
-   * the run) and `cleanupEcsRun()` MUST NOT teardown — only the caller
-   * tears down at the end of the CLI lifecycle. When false / undefined,
-   * the task runner owns the lifecycle (the pre-existing
-   * `cdkl run-task` shape: one network per task, torn down
-   * with the task).
-   */
   ownedByCaller?: boolean;
-  /**
-   * ARN of the task role whose credentials this network's sidecar serves at
-   * {@link TASK_ROLE_CREDENTIALS_PATH}. Set by
-   * {@link serveTaskRoleFromSharedSidecar} on the shared `start-service` /
-   * `start-alb` network; one sidecar holds one credential set, so a second,
-   * different role is refused.
-   */
   taskRoleArn?: string;
 }
 
 export interface CreateTaskNetworkOptions {
-  /**
-   * Docker network name prefix. Default `cdkl`; the runner injects
-   * the CLI's `--cluster <name>`. The full name is `<prefix>-task-<rand>`.
-   */
   prefix?: string;
-  /**
-   * When set, the sidecar receives `AWS_ACCESS_KEY_ID` /
-   * `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` env vars so its
-   * `/creds` endpoint serves these creds to the user
-   * containers. When unset, the sidecar falls back to its default
-   * credential chain (typically empty — the user containers will get
-   * 4xx from the credentials endpoint, mimicking IAM-misconfigured prod).
-   */
   credentials?: {
     accessKeyId: string;
     secretAccessKey: string;
     sessionToken?: string;
   };
-  /** `--cluster <name>` value. Forwarded to the sidecar's `CLUSTER` env. */
   cluster?: string;
-  /** Skip `docker pull <sidecar>`. */
   skipPull?: boolean;
-  /**
-   * Optional second-from-last octet of the link-local /24 subnet
-   * (1..254). Default 170 (the AWS-documented metadata-endpoint subnet),
-   * which is pinned — the shape a task role needs. An explicit value is
-   * the FIRST candidate only: when
-   * that /24 is taken the create walks {@link fallbackSubnetOctets}, and
-   * the returned `sidecarIp` follows the /24 it got.
-   */
   subnetOctet?: number;
 }
 
-/**
- * PREFERRED subnet octet for the shared-service docker network used by
- * `cdkl start-service` / `start-alb`. One octet up from `cdkl run-task`'s
- * default (170 → 171) so the two CLI variants can run on the same host
- * without docker rejecting the second `--subnet`. It is the FIRST
- * candidate, not a fixed address: when another process already owns
- * `169.254.171.0/24` (a concurrent `start-service` / `start-alb`, issue
- * #849), `createSharedSvcNetwork` walks {@link fallbackSubnetOctets} and
- * the sidecar IP (and so every container's `ECS_CONTAINER_METADATA_URI_V4`)
- * follows whichever /24 the create won.
- */
 export const SHARED_SVC_SUBNET_OCTET = 171;
 
-/**
- * Docker label recording the PID of the process that created a
- * `<prefix>-svc-*` network, and the host it ran on. The orphan sweep reads
- * them so a concurrent run's network is never reclaimed while its owner is
- * alive (issue #849).
- */
+/** Lets the orphan sweep spare networks whose owner process is still alive. */
 export const OWNER_PID_LABEL = 'cdk-local.owner-pid';
 export const OWNER_HOST_LABEL = 'cdk-local.owner-host';
 
-/**
- * Candidate octets for a network whose /24 may be ANY free link-local
- * subnet: `preferred` first, then 171..254, then 1..168. Skips 169
- * (`169.254.169.254`, the instance metadata service), 170 (the
- * AWS-documented `169.254.170.0/24`, which a task-role run needs; see
- * {@link TASK_ROLE_SUBNET_OCTET}) unless it is `preferred`, and 0 / 255
- * (RFC 3927 reserves the first and last /24 of 169.254.0.0/16).
- */
+/** Skips 169 (IMDS), 170 (task-role subnet) unless preferred, and 0/255 (reserved by RFC 3927). */
 export function fallbackSubnetOctets(preferred: number): number[] {
   const out = [preferred];
   const push = (o: number): void => {
@@ -206,46 +81,16 @@ export function fallbackSubnetOctets(preferred: number): number[] {
   return out;
 }
 
-/**
- * True when a `docker network create --subnet` failure means the /24 is
- * already taken by another network (docker: "Pool overlaps with other one
- * on this address space"; podman: "subnet ... is already used"), so the
- * next candidate subnet may succeed. Any other failure is not retried.
- */
 export function isSubnetTakenError(message: string): boolean {
   return /pool overlaps|overlaps with|overlapping|is already used|already in use/i.test(message);
 }
 
-/**
- * Create the one shared docker network + metadata-endpoints sidecar
- * used by every service-replica boot in a single
- * `cdkl start-service` invocation. This is design doc § 5
- * Option A — one network per CLI invocation instead of one network
- * per task — so peer services can reach each other by IP / network
- * alias without docker `--network connect` choreography (Option B,
- * rejected in design § 5 as "unwieldy and racy"). The returned
- * `TaskNetwork` carries `ownedByCaller: true` so `cleanupEcsRun()`
- * (called per replica by the service runner) does NOT teardown — the
- * CLI tears down ONCE at the end of the run.
- */
 export async function createSharedSvcNetwork(
   options: Omit<CreateTaskNetworkOptions, 'subnetOctet'> & {
-    /**
-     * A task role is in effect (`--assume-role` / `--assume-task-role`):
-     * pin the network to `169.254.170.0/24` so the sidecar sits at
-     * `169.254.170.2`, the only address SDKs read task-role credentials
-     * from. Fails with a conflict error naming the holder when another run
-     * owns that /24 (issue #854). Unset keeps the free-/24 walk from 171.
-     */
     taskRole?: boolean;
   } = {}
 ): Promise<TaskNetwork> {
   const prefix = options.prefix ?? getEmbedConfig().resourceNamePrefix;
-  // Reclaim any `<prefix>-svc-*` network left behind by a previous
-  // `start-service` run that was interrupted (Ctrl-C / crash) before its
-  // teardown, so leaked networks do not pile up and push later runs off the
-  // preferred 169.254.171.0/24. A network whose owner process is still
-  // alive (a concurrent run) is left alone.
   await sweepOrphanedSvcNetworks(prefix);
   const suffix = randomBytes(4).toString('hex');
   const networkName = `${prefix}-svc-${suffix}`;
@@ -266,9 +111,8 @@ export async function createSharedSvcNetwork(
 }
 
 /**
- * True when the process recorded in a network's owner labels is still
- * running. A network created on ANOTHER host (a remote `DOCKER_HOST` shared
- * by several machines) cannot be judged from here, so it counts as alive.
+ * A network created on another host (remote DOCKER_HOST) cannot be judged here, so it counts as
+ * alive.
  */
 function ownerIsAlive(pidLabel: string, hostLabel: string): boolean {
   if (hostLabel !== hostname()) return true;
@@ -278,35 +122,13 @@ function ownerIsAlive(pidLabel: string, hostLabel: string): boolean {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    // EPERM: the process exists but belongs to another user.
     return (err as NodeJS.ErrnoException).code !== 'ESRCH';
   }
 }
 
 /**
- * Startup orphan sweep for the shared `cdkl start-service` network
- * (Issue #93, design Option 1). When a `start-service` run is interrupted
- * before its end-of-run teardown, the shared `<prefix>-svc-<rand>` network
- * and its `<prefix>-svc-<rand>-metadata` sidecar LEAK, holding a link-local
- * /24. The next run no longer fails on it (the create walks to a free /24,
- * issue #849), but leaked networks would otherwise accumulate, so this sweep
- * removes `<prefix>-svc-*` networks that have NO live owner before the next
- * run creates its own.
- *
- * Classification: a `<prefix>-svc-*` network is ORPHANED when its only
- * attached container is its own `<name>-metadata` sidecar (or it has zero
- * attached containers) AND its owner is gone. A network that still has a
- * non-metadata (user replica) container attached is LEFT untouched. The
- * owner is read from the {@link OWNER_PID_LABEL} / {@link OWNER_HOST_LABEL}
- * labels the create stamps: a concurrent `start-service` / `start-alb` is
- * often still building images, with only its sidecar attached, for minutes —
- * its network is kept while that PID is alive on this host, or when it was
- * created on another host. A network without the labels (made by an older
- * release) falls back to the attached-containers test alone.
- *
- * Resilient by design: a `docker network ls` / `inspect` failure must not
- * abort the run — it logs at debug and skips, matching the idempotent
- * teardown style in this file. Returns the list of swept network names.
+ * A live owner may have only its sidecar attached for minutes while building images; unlabeled
+ * networks use attachment alone.
  */
 export async function sweepOrphanedSvcNetworks(prefix: string): Promise<string[]> {
   const logger = getLogger().child('ecs-network');
@@ -359,7 +181,6 @@ export async function sweepOrphanedSvcNetworks(prefix: string): Promise<string[]
     const sidecarName = `${name}-metadata`;
     const hasLiveOwner = attached.some((c) => c !== sidecarName);
     if (hasLiveOwner) {
-      // A user replica is still attached — this is a live concurrent run.
       continue;
     }
 
@@ -382,7 +203,6 @@ export async function sweepOrphanedSvcNetworks(prefix: string): Promise<string[]
       continue;
     }
     if (owner.pid !== '' && ownerIsAlive(owner.pid, owner.host)) {
-      // A concurrent run that has not attached its first replica yet.
       if (owner.host !== hostname()) {
         logger.info(
           `Keeping shared network ${name}: it was created on host ${displayToolOutput(owner.host)}, ` +
@@ -400,20 +220,7 @@ export async function sweepOrphanedSvcNetworks(prefix: string): Promise<string[]
   return swept;
 }
 
-/**
- * Internal helper shared by `createTaskNetwork` (per-task) and
- * `createSharedSvcNetwork` (per-CLI-run). Creates the docker network,
- * pulls the sidecar image, and starts the sidecar at `.2` of the /24 the
- * network got.
- *
- * `subnetOctets` lists the candidate /24s in order. The create is tried on
- * each in turn, moving on only when docker reports the subnet is already
- * taken ({@link isSubnetTakenError}) — the create itself is the atomic
- * claim, so two processes starting at once never both get the same /24
- * (issue #849). A one-element list pins the subnet. Throws
- * `DockerRunnerError` with a hint on any other failure, or when every
- * candidate is taken.
- */
+/** `docker network create` is the atomic claim on a /24, so concurrent runs never share one. */
 async function createNetworkAndSidecar(args: {
   networkName: string;
   subnetOctets: number[];
@@ -491,12 +298,6 @@ async function createNetworkAndSidecar(args: {
   }
 }
 
-/**
- * `docker run` the metadata-endpoints sidecar as `<networkName>-metadata` at
- * `sidecarIp`. Credentials reach it through docker's value-from-process-env
- * form, never argv. Throws `DockerRunnerError` on failure; the caller owns
- * any network cleanup.
- */
 async function startSidecar(args: {
   networkName: string;
   sidecarIp: string;
@@ -525,13 +326,6 @@ async function startSidecar(args: {
     }
   }
   if (cluster) sidecarEnv['CLUSTER'] = cluster;
-  // AWS credentials served by the metadata sidecar route through docker's
-  // value-from-process-env form (`-e KEY`) so they never appear in argv;
-  // CLUSTER (non-secret) keeps the inline `-e KEY=VALUE` form.
-  // `SENSITIVE_ENV_KEYS` is disjoint from the docker-client denylist (fenced
-  // in `docker-cmd-client-env.test.ts`), so `collisions` is empty today; it is
-  // still consumed so a future addition to either set cannot drop a
-  // credential silently (#772).
   const { passthrough: sidecarPassthroughEnv, collisions: sidecarCollisions } = appendEnvFlags(
     sidecarArgs,
     sidecarEnv,
@@ -541,7 +335,6 @@ async function startSidecar(args: {
     logger.warn(describeRefusedSensitiveEnvKeys('Metadata sidecar', sidecarCollisions));
   }
   sidecarArgs.push(METADATA_ENDPOINT_IMAGE);
-  // Under finch's Lima VM these credential values reach the limactl argv (#749).
   warnFinchArgvExposure(Object.keys(sidecarPassthroughEnv));
 
   logger.info(`Starting ECS local-container-endpoints sidecar at ${sidecarIp}...`);
@@ -559,23 +352,12 @@ async function startSidecar(args: {
   }
 }
 
-/**
- * Create the per-task docker network + start the metadata-endpoints
- * sidecar. The sidecar must come up at the well-known address BEFORE any
- * user container starts so the `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`
- * lookup at container start doesn't race.
- */
 export async function createTaskNetwork(
   options: CreateTaskNetworkOptions = {}
 ): Promise<TaskNetwork> {
   const prefix = options.prefix ?? getEmbedConfig().resourceNamePrefix;
   const suffix = randomBytes(4).toString('hex');
   const networkName = `${prefix}-task-${suffix}`;
-  // No octet: pinned to the AWS-documented 169.254.170.0/24, because SDKs
-  // resolve `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` against the fixed host
-  // 169.254.170.2 — the shape a task role needs. An explicit octet is a
-  // preference: the sidecar IP is returned, so the create may walk on to a
-  // free /24 (issues #849 / #850).
   const { sidecarContainerId, sidecarIp } = await createNetworkAndSidecar({
     networkName,
     subnetOctets:
@@ -589,32 +371,10 @@ export async function createTaskNetwork(
   return { networkName, sidecarContainerId, sidecarIp };
 }
 
-/**
- * Build the env var entries every user container needs so its AWS SDK
- * picks up the sidecar. `<container-id>` is replaced by the actual docker
- * id post-`run` — at this point we use the container name as a stable
- * proxy since the metadata endpoint accepts a name lookup.
- *
- * `roleArn` is the optional task role ARN. When set, the container gets
- * `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/creds`, the sidecar route that
- * serves the assumed role's credentials it was started with (issue #853).
- * SDKs resolve that path against the fixed `169.254.170.2`, so the caller
- * must have put the network on {@link TASK_ROLE_SUBNET_OCTET}; a role with
- * any other `sidecarIp` throws rather than hand out a URI nothing answers.
- * When unset, the variable is omitted (containers fall back to whichever
- * credentials AWS SDK chains find).
- */
 export function buildMetadataEnv(opts: {
   containerName: string;
   roleArn?: string;
   region?: string;
-  /**
-   * Sidecar IP for this task's network. Defaults to the AWS-documented
-   * `169.254.170.2` so `cdkl run-task` keeps the canonical shape.
-   * `cdkl start-service` passes the per-replica IP allocated by
-   * `buildEndpointSubnet(subnetOctet)` so each replica's containers
-   * resolve their own sidecar (not a sibling replica's).
-   */
   sidecarIp?: string;
 }): Record<string, string> {
   const ip = opts.sidecarIp ?? METADATA_ENDPOINT_IP;
@@ -636,19 +396,8 @@ export function buildMetadataEnv(opts: {
 }
 
 /**
- * Make the shared `start-service` / `start-alb` sidecar serve one task
- * role's credentials (issue #854). The sidecar takes credentials only as
- * env at start, so the first call replaces it — same name, same IP — with
- * one started with `credentials`, and records the role on `net`. A repeat
- * call for the same role keeps the running sidecar (the credentials were
- * assumed once, at startup). A different role is refused: one sidecar at
- * `169.254.170.2` holds one credential set, and handing it the caller's
- * own credentials so it could assume each role itself would expose those
- * credentials to every container at its `/creds` route.
- *
- * `net` must sit on {@link TASK_ROLE_SUBNET_OCTET}
- * (`createSharedSvcNetwork({ taskRole: true })`). Mutates `net` in place,
- * so the caller's teardown removes the replacement sidecar.
+ * One role per sidecar: never give it the caller's own credentials to assume roles, as every
+ * container could read them at `/creds`.
  */
 export async function serveTaskRoleFromSharedSidecar(
   net: TaskNetwork,
@@ -690,11 +439,6 @@ export async function serveTaskRoleFromSharedSidecar(
   net.taskRoleArn = args.roleArn;
 }
 
-/**
- * Best-effort: the name of the docker network whose IPAM config holds
- * `cidr`, for a conflict message. `undefined` when docker cannot be asked
- * or no network matches.
- */
 async function findNetworkHoldingSubnet(cidr: string): Promise<string | undefined> {
   try {
     const { stdout: ls } = await execFileAsync(getDockerCmd(), [
@@ -725,10 +469,6 @@ async function findNetworkHoldingSubnet(cidr: string): Promise<string | undefine
   return undefined;
 }
 
-/**
- * Hint for a PINNED subnet that another network holds. Only a task-role run
- * pins (to `169.254.170.0/24`), so the hint explains why it cannot move.
- */
 function pinnedSubnetConflictHint(cidr: string, holder: string | undefined): string {
   const { productName, cliName } = getEmbedConfig();
   const who =
@@ -748,11 +488,6 @@ function pinnedSubnetConflictHint(cidr: string, holder: string | undefined): str
   );
 }
 
-/**
- * Tear down the metadata-endpoints sidecar + the docker network. Idempotent
- * — `docker rm -f` and `docker network rm` both swallow not-found errors
- * by design, and the function logs at debug instead of throwing.
- */
 export async function destroyTaskNetwork(net: TaskNetwork | undefined): Promise<void> {
   if (!net) return;
   await removeContainer(net.sidecarContainerId);

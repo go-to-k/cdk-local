@@ -8,115 +8,31 @@ import { pickRefLogicalId } from './intrinsic-utils.js';
 import { getEmbedConfig } from './embed-config.js';
 import { getLogger } from '../utils/logger.js';
 
-/**
- * Discovered WebSocket API for `cdkl start-api`.
- *
- * AWS WebSocket APIs use a fundamentally different model from HTTP APIs:
- * routes are keyed by an opaque `RouteKey` string (`$connect`,
- * `$disconnect`, `$default`, or a custom user-defined string), NOT by
- * (method, path) tuples; the API's `RouteSelectionExpression` decides
- * which custom route fires for any given client message. We therefore
- * surface WebSocket discovery as a separate type alongside the
- * `DiscoveredRoute[]` produced by HTTP / REST / Function URL discovery
- * (see design Q4 in docs/design/462-websocket-api.md).
- *
- * Filter: only `AWS::ApiGatewayV2::Api` resources with
- * `ProtocolType: 'WEBSOCKET'` are discovered as WebSocket APIs. HTTP
- * API v2 (`ProtocolType: 'HTTP'`) continues through the normal
- * `discoverRoutes` path.
- */
 export interface DiscoveredWebSocketApi {
-  /** Logical ID of the parent `AWS::ApiGatewayV2::Api` resource. */
   apiLogicalId: string;
-  /** Stack name containing the API resource. */
   apiStackName: string;
-  /** Diagnostic only — `<StackName>/<LogicalId>`. */
   declaredAt: string;
-  /**
-   * CDK Construct path (`aws:cdk:path` metadata) of the API resource.
-   * Populated when the synthesized resource carries the metadata. Used
-   * by `--api` to accept the CDK display path form.
-   */
   apiCdkPath?: string;
-  /**
-   * The API's selection expression. Defaults to the AWS-canonical
-   * `$request.body.action` when the property is omitted. v1 supports
-   * only the `$request.body.<key>` (optionally nested) shape; any
-   * other shape (`$request.header.X`, `$context.X`) hard-errors at
-   * discovery time.
-   */
   routeSelectionExpression: string;
-  /**
-   * Resolved Stage name. Picked from the first `AWS::ApiGatewayV2::Stage`
-   * referencing this API; falls back to `'local'` when no Stage is
-   * attached (defensive — CDK's `WebSocketStage` always emits one,
-   * but a hand-rolled template might not).
-   */
   stage: string;
-  /**
-   * Discovered routes keyed by RouteKey. Each entry resolves the
-   * route's backing Lambda via its
-   * `AWS::ApiGatewayV2::Integration.IntegrationUri`.
-   *
-   * v1 supports `IntegrationType: 'AWS_PROXY'` only. Non-Lambda
-   * integrations (service-direct) are rejected at discovery — there is
-   * no analog of the deferred-501 fallback for WebSocket because the
-   * full API model is route-keyed and a single unsupported route
-   * forces a different selection-expression evaluator. Closes the
-   * design's "Lambda-only in v1" constraint.
-   */
   routes: WebSocketRouteEntry[];
   /**
-   * Set when the whole API is unsupported by cdk-local's local emulation.
-   * The CLI's WebSocket attach loop skips an `unsupported`-tagged API
-   * (no server is attached, no upgrade is accepted) and surfaces the
-   * `reason` as a startup warn naming the affected API so the user
-   * sees the gap BEFORE attempting a `wscat`.
-   *
-   * v1 sets this when any route declares
-   * `AuthorizationType !== 'NONE'` (`'AWS_IAM'` / `'CUSTOM'` /
-   * `'JWT'` / `'COGNITO_USER_POOLS'`) — auth on `$connect` is the
-   * canonical WebSocket guard and silently admitting unauthenticated
-   * clients would be a security gap (mirrors the structural pre-empt
-   * fix PR #514 shipped for HTTP API v2 service integrations). Full
-   * authorizer support (wiring `attachAuthorizers` / `runAuthorizerPass`
-   * into the `$connect` flow) is tracked as a follow-up.
+   * Set when any route's AuthorizationType is not NONE: authorizers are not emulated, so the API
+   * must not be served.
    */
   unsupported?: { reason: string };
 }
 
-/** One row in {@link DiscoveredWebSocketApi.routes}. */
 export interface WebSocketRouteEntry {
-  /** `$connect` / `$disconnect` / `$default` / custom user-defined key. */
   routeKey: string;
-  /** Logical ID of the backing Lambda. */
   targetLambdaLogicalId: string;
-  /** Stack the backing Lambda lives in. */
   lambdaStackName: string;
-  /** Diagnostic only — `<StackName>/<RouteLogicalId>`. */
   declaredAt: string;
 }
 
 const DEFAULT_ROUTE_SELECTION_EXPRESSION = '$request.body.action';
 const DEFAULT_STAGE = 'local';
 
-/**
- * Walk every synthesized stack and produce one {@link DiscoveredWebSocketApi}
- * per WebSocket API found. Errors per API are aggregated and surfaced
- * as a single {@link RouteDiscoveryError} (matches the HTTP-side
- * discovery behavior — a single malformed API shouldn't abort the
- * server boot for sibling APIs).
- *
- * Resolution chain:
- *   1. Find each `AWS::ApiGatewayV2::Api` with `ProtocolType: WEBSOCKET`.
- *   2. Validate `RouteSelectionExpression` (only `$request.body.<key>`
- *      forms supported in v1).
- *   3. Resolve attached Stage (first Stage referencing this API).
- *   4. Walk every `AWS::ApiGatewayV2::Route` referencing this API,
- *      resolve each route's Target → Integration → IntegrationUri →
- *      Lambda logical ID via the shared `resolveLambdaArnIntrinsic`
- *      helper (handles every CFn intrinsic shape CDK emits).
- */
 export function discoverWebSocketApis(stacks: readonly StackInfo[]): {
   apis: DiscoveredWebSocketApi[];
   errors: string[];
@@ -144,11 +60,6 @@ export function discoverWebSocketApis(stacks: readonly StackInfo[]): {
   return { apis, errors };
 }
 
-/**
- * Convenience wrapper around {@link discoverWebSocketApis} that
- * throws on any error (mirrors `discoverRoutes` for HTTP — useful in
- * test fixtures where errors should fail fast).
- */
 export function discoverWebSocketApisOrThrow(
   stacks: readonly StackInfo[]
 ): DiscoveredWebSocketApi[] {
@@ -177,9 +88,6 @@ function discoverOneApi(
       ? rawSelection
       : DEFAULT_ROUTE_SELECTION_EXPRESSION;
 
-  // v1 supports only `$request.body.<key>` (optionally `<nested.key>`)
-  // selection expressions. Reject anything else at discovery time
-  // rather than fail mid-message with a confusing error.
   assertSupportedSelectionExpression(routeSelectionExpression, declaredAt);
 
   const stage = pickStage(logicalId, template);
@@ -192,15 +100,6 @@ function discoverOneApi(
     );
   }
 
-  // Scan for non-NONE AuthorizationType on any Route belonging to
-  // this API. If found, tag the whole API as unsupported — the CLI
-  // attach loop will skip it (no upgrade accepted) and surface the
-  // affected routes as a startup warn. cdkl v1 does NOT emulate
-  // WebSocket authorizers; silently admitting an unauthenticated
-  // client would be a security gap that diverges from
-  // AWS-deployed behavior. Full authorizer support (wire
-  // `attachAuthorizers` / `runAuthorizerPass` into the `$connect`
-  // flow) is tracked as a follow-up.
   const authRoutes = collectAuthRoutesForApi(logicalId, template, stackName);
   const unsupported =
     authRoutes.length > 0
@@ -225,14 +124,6 @@ function discoverOneApi(
   };
 }
 
-/**
- * Scan the synthesized template for every `AWS::ApiGatewayV2::Route`
- * referencing the given WebSocket API, returning the subset whose
- * `AuthorizationType` is set to anything other than `NONE` (the
- * AWS-default when omitted). Used by {@link discoverOneApi} to tag
- * the parent API as unsupported when v1's no-authorizer emulation
- * gap would otherwise let unauthenticated clients through.
- */
 function collectAuthRoutesForApi(
   apiLogicalId: string,
   template: CloudFormationTemplate,
@@ -246,17 +137,10 @@ function collectAuthRoutesForApi(
     const parentRef = pickRefLogicalId(props['ApiId']);
     if (parentRef !== apiLogicalId) continue;
     const authType = props['AuthorizationType'];
-    // AWS-default when omitted is `NONE`. An absent property is the
-    // only safe pass-through path.
     if (authType === undefined) continue;
     const routeKey = props['RouteKey'];
     const routeKeyForReport = typeof routeKey === 'string' ? routeKey : '<unknown>';
-    // Fail-closed on any shape we cannot positively prove is `'NONE'`:
-    // empty string, `null`, intrinsic-valued (`{Ref: ...}` / `{Fn::Sub: ...}`
-    // / other object), or numeric. Silently admitting an
-    // intrinsic-valued `AuthorizationType` would re-introduce the
-    // pre-fix BLOCKER-B2 security gap for the uncommon-but-valid CDK
-    // path that passes a context value through.
+    // Fail closed: anything but the string 'NONE' (including intrinsics or empty) counts as auth.
     if (typeof authType !== 'string' || authType.length === 0) {
       result.push({
         routeKey: routeKeyForReport,
@@ -273,15 +157,6 @@ function collectAuthRoutesForApi(
   return result;
 }
 
-/**
- * `$request.body.<key>` is the AWS-canonical shape and the only one
- * v1 supports. Allow nested dot access (`$request.body.action.subKey`)
- * — real CDK chat apps sometimes use this for protocol versioning.
- *
- * Reject array-index access (`$request.body.items[0]`), filter
- * expressions, header / context selections — these would require a
- * fuller JSONPath / VTL evaluator and are out of scope for v1.
- */
 function assertSupportedSelectionExpression(expr: string, declaredAt: string): void {
   if (!/^\$request\.body(?:\.[A-Za-z_][A-Za-z0-9_]*)+$/.test(expr)) {
     throw new Error(
@@ -290,25 +165,12 @@ function assertSupportedSelectionExpression(expr: string, declaredAt: string): v
   }
 }
 
-/**
- * Parse a `$request.body.x.y` selection expression into the JSON-path
- * tokens after `$request.body`. Returns `['x', 'y']` for the example
- * above. Used at message-dispatch time to walk the parsed message body.
- */
 export function parseSelectionExpressionPath(expr: string): string[] {
-  // Strip the `$request.body.` prefix and split on `.`. We already
-  // validated the shape in `assertSupportedSelectionExpression`, so a
-  // failed match here is a defensive guard.
   const m = /^\$request\.body\.(.+)$/.exec(expr);
   if (!m) return [];
   return m[1]!.split('.');
 }
 
-/**
- * Pick the first `AWS::ApiGatewayV2::Stage` referencing the API. CDK's
- * `apigatewayv2.WebSocketStage` always emits one; the fallback to
- * `'local'` handles hand-rolled templates without a Stage.
- */
 function pickStage(apiLogicalId: string, template: CloudFormationTemplate): string {
   const resources = template.Resources ?? {};
   for (const [, resource] of Object.entries(resources)) {
@@ -323,13 +185,6 @@ function pickStage(apiLogicalId: string, template: CloudFormationTemplate): stri
   return DEFAULT_STAGE;
 }
 
-/**
- * Walk every `AWS::ApiGatewayV2::Route` and resolve each one whose
- * parent `ApiId` Ref matches the WebSocket API. Per-route failures
- * abort the API's discovery (a partial route map would silently
- * disable some routes — better to fail fast and let the user fix the
- * template).
- */
 function collectRoutesForApi(
   apiLogicalId: string,
   template: CloudFormationTemplate,
@@ -357,8 +212,6 @@ function collectRoutesForApi(
     }
     seenKeys.add(routeKey);
 
-    // API keys live in the deployed API, so the check cannot run locally;
-    // warn rather than drop the setting silently (#1010).
     const apiKeyRequired = props['ApiKeyRequired'];
     if (apiKeyRequired !== undefined && apiKeyRequired !== false && apiKeyRequired !== 'false') {
       getLogger().warn(
@@ -400,18 +253,6 @@ function collectRoutesForApi(
   return result;
 }
 
-/**
- * WebSocket Routes use the same `Target: 'integrations/<id>'` shape as
- * HTTP API v2 Routes. We accept the same five forms documented in
- * `route-discovery.ts:parseHttpApiTargetIntegration` — literal string,
- * two `Fn::Join` shapes, two `Fn::Sub` shapes.
- *
- * Implementation note: we intentionally duplicate the parser rather
- * than reach into `route-discovery.ts` because that module is in flux
- * (`unsupported` / `mockCors` shapes; HTTP-specific). When the two
- * parsers grow apart, the WebSocket one only needs to track the AWS
- * WebSocket-side shape — which has been stable since 2018.
- */
 function parseRouteTarget(target: unknown, location: string): string {
   if (typeof target === 'string') {
     const m = /^integrations\/(.+)$/.exec(target);
@@ -482,19 +323,7 @@ function readApiCdkPath(logicalId: string, template: CloudFormationTemplate): st
   return path === '' ? undefined : path;
 }
 
-/**
- * Match a single user-supplied identifier against a discovered WebSocket
- * API, mirroring `routeMatchesIdentifier` in `api-server-grouping.ts` so the
- * `cdkl start-api <target>` selector accepts the SAME id forms for a
- * WebSocket API it accepts for a route-based one:
- *   - the bare logical id of the `AWS::ApiGatewayV2::Api` resource,
- *   - the stack-qualified `<StackName>:<LogicalId>` form,
- *   - the CDK Construct path (exact, or as a `<path>/...` prefix so a
- *     parent-construct id selects the API beneath it).
- *
- * Consumed by `resolveApiTargetSubset` (and `cdkl studio`, which serves a
- * single WebSocket API by passing its construct-path target to `start-api`).
- */
+/** Must accept the same id forms as routeMatchesIdentifier. */
 export function webSocketApiMatchesIdentifier(
   api: DiscoveredWebSocketApi,
   identifier: string
@@ -508,12 +337,6 @@ export function webSocketApiMatchesIdentifier(
   return false;
 }
 
-/**
- * Filter the WebSocket API list to the UNION of the supplied identifiers
- * (the variadic `cdkl start-api <target...>` shape). An empty `identifiers`
- * list returns every API unchanged — the "serve all" default. Mirrors
- * `filterRoutesByApiIdentifiers` for the route surface.
- */
 export function filterWebSocketApisByIdentifiers(
   apis: readonly DiscoveredWebSocketApi[],
   identifiers: readonly string[]
@@ -522,12 +345,6 @@ export function filterWebSocketApisByIdentifiers(
   return apis.filter((api) => identifiers.some((id) => webSocketApiMatchesIdentifier(api, id)));
 }
 
-/**
- * Enumerate every distinct WebSocket API identifier, in discovery order,
- * in its PRIMARY form (CDK Construct path when available, else bare logical
- * id) — folded into the "available identifiers" hint when a `start-api`
- * target matches nothing. Mirrors `availableApiIdentifiers` for routes.
- */
 export function availableWebSocketApiIdentifiers(
   apis: readonly DiscoveredWebSocketApi[]
 ): string[] {

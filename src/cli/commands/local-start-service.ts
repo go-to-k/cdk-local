@@ -17,37 +17,18 @@ import {
   type EmulatorStrategy,
 } from './ecs-service-emulator.js';
 
-// Re-exported for existing unit tests that import these from this module.
 export {
   resolveSharedSidecarCredentials,
   buildEcsImageResolutionContext,
   MAX_TASKS_SUBNET_RANGE_CAP,
 } from './ecs-service-emulator.js';
 
-/**
- * Factory options for {@link createLocalStartServiceCommand}.
- */
 export interface CreateLocalStartServiceCommandOptions {
   extraStateProviders?: ExtraStateProviders;
-  /** Synthesizes the CDK app in place of the built-in toolkit-lib one. */
   synthesizer?: CdkAppSynthesizer;
-  /** Embed-time branding overrides for a host wrapping this factory. */
   embedConfig?: CdkLocalEmbedConfig;
 }
 
-/**
- * `cdkl start-service` strategy — a pure ECS replica runner. It picks
- * `AWS::ECS::Service` targets and boots each with NO front-door (the ALB
- * front-door is its own command, `cdkl start-alb`). This keeps `start-service`
- * a leaf compute runner, symmetric with `invoke` / `run-task`.
- *
- * `supportsWatch: true` opts this strategy into the emulator's `--watch`
- * reload pathway (Phase 1 + Phase 2 of issue #214 — per-replica rolling
- * deploy: shadow boot under a bumped generation suffix, TCP-ready probe,
- * atomic Cloud Map / front-door swap, retire old). The ALB strategy
- * (`albStrategy()`) opts in symmetrically via Phase 3 of the same issue;
- * the same rolling primitive serves both paths.
- */
 export function serviceStrategy(): EmulatorStrategy {
   return {
     pickEntries: (stacks) => listTargets(stacks).ecsServices,
@@ -68,13 +49,6 @@ export function serviceStrategy(): EmulatorStrategy {
   };
 }
 
-/**
- * `cdkl start-service <Stack/Service>` — Phase 2 of #262. Spins up
- * `DesiredCount` task replicas locally (clamped by `--max-tasks`) using the
- * existing `ecs-task-runner` per replica. Long-running; ^C cleans every replica
- * + sidecar + shared network. Pure compute: to put a local ALB front-door in
- * front of an ALB-fronted service, use `cdkl start-alb`.
- */
 export function createLocalStartServiceCommand(
   opts: CreateLocalStartServiceCommandOptions = {}
 ): Command {
@@ -113,30 +87,6 @@ export function createLocalStartServiceCommand(
   return addCommonEcsServiceOptions(cmd);
 }
 
-/**
- * Register the option block that `cdkl start-service` adds on top of the
- * shared {@link addCommonEcsServiceOptions} ECS-service common block — the
- * flags that only make sense for a pure-compute service emulator (no front
- * door). Shared between `cdkl start-service` and any host CLI (e.g. cdkd's
- * `local start-service`) that wraps {@link runEcsServiceEmulator} with the
- * {@link serviceStrategy}, so adding or renaming a `start-service`-only flag
- * here propagates to every embedder without duplicate `.addOption(...)`
- * blocks.
- *
- * Calling order only affects `--help` presentation (Commander parses
- * insertion-order-independent). The host-CLI convention is host-specific
- * options first, then this helper, then {@link addCommonEcsServiceOptions}
- * — host flags / start-service flags / common flags grouped in three
- * `--help` clusters. Chainable: returns `cmd`.
- *
- * `--watch` is intentionally NOT in the shared
- * {@link addCommonEcsServiceOptions} block even though both consumers
- * (`start-service`, `start-alb`) now honor it (Phase 1-3 of issue
- * #214): each command's `--watch` help string describes its own
- * rolling-deploy contract (Service Connect / Cloud Map swap vs ALB
- * front-door pool swap), and the per-command block is the right place
- * for that contract to live.
- */
 export function addStartServiceSpecificOptions(cmd: Command): Command {
   addImageOverrideOptions(cmd);
   return cmd

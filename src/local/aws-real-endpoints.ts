@@ -1,13 +1,3 @@
-// The real AWS endpoint of each SDK endpoint service id, for an `--env-vars`
-// `"real-aws"` exception under `--aws-emulator` (`realAwsEndpointFor`).
-//
-// Pinned, not derived, from the same model set as `aws-endpoint-service-ids.ts`
-// (botocore data, AWS CLI v2 2.38.4): each service-2.json's
-// `metadata.endpointPrefix` where it is not the id lowercased with the
-// underscores removed, and the `aws` partition's non-regionalized services
-// from endpoints.json (hostname and signing region).
-
-/** Endpoint prefixes that differ from the service id lowercased, underscores removed. */
 export const AWS_ENDPOINT_PREFIX_OVERRIDES: Readonly<Record<string, string>> = {
   ACCESSANALYZER: 'access-analyzer',
   ACCOUNT_ACCESS: 'account-access',
@@ -227,10 +217,6 @@ export const AWS_ENDPOINT_PREFIX_OVERRIDES: Readonly<Record<string, string>> = {
   WORKSPACES_WEB: 'workspaces-web',
 };
 
-/**
- * Endpoint prefixes served by ONE global endpoint in the `aws` partition, with
- * the region requests to it must be signed for.
- */
 export const AWS_GLOBAL_ENDPOINTS: Readonly<
   Record<string, { hostname: string; signingRegion: string }>
 > = {
