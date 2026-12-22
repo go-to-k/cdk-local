@@ -10,7 +10,7 @@ per PR, at the final sha.
 
 ## Steps
 
-1. **Identify what changed**: Run `git diff "$(git merge-base origin/main HEAD)" --name-only` (it includes uncommitted edits) (or `git diff HEAD~5 --name-only` if on main) to see recently changed source files.
+1. **Identify what changed**: Commit first, then run `git diff origin/main...HEAD --name-only` (or `git diff HEAD~5 --name-only` if on main) to see recently changed source files.
 
 2. **Decide whether a deep review is needed (short-circuit)**. Most internal refactors and bug fixes don't affect anything the docs describe. A deep review is required if the diff touches ANY of:
    - `src/index.ts` — public library exports
