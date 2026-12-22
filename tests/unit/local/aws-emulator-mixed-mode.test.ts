@@ -367,10 +367,11 @@ describe('pipe-backed --env-vars (FIFO)', () => {
       expect(readEnvVarsFileText(fifo)).toBe(body);
       expect(readAwsEmulatorEnvVarsFile(fifo).overrides).toEqual(JSON.parse(body));
     } finally {
-      // Reap it: the suite refuses a test file that leaves a child running.
+      // Reap it: the suite refuses a test file that leaves a child running. SIGKILL: CI can
+      // start children with SIGTERM ignored, leaving `sh` blocked in the FIFO open.
       if (empty && empty.exitCode === null && empty.signalCode === null) {
         const exited = new Promise((r) => empty!.once('exit', r));
-        empty.kill();
+        empty.kill('SIGKILL');
         await exited;
       }
       resetEnvVarsFileTextsForTest();
