@@ -277,10 +277,6 @@ interface ExtractedResponse {
   stdoutLogLines: string[];
 }
 
-/**
- * A lambda container log line can flush after the response, so take the LAST JSON-parseable stdout
- * line.
- */
 function extractResponse(
   kind: StudioTargetKind,
   stdout: string,
@@ -304,6 +300,7 @@ function extractResponse(
     return { response: failure, raw: '', stdoutLogLines: stdoutLines };
   }
 
+  // Prefer the response file: a trailing stdout log line can itself be valid JSON.
   if (fileResponse !== undefined) {
     const trimmed = fileResponse.trim();
     const parsed = tryParseJson(trimmed);
@@ -311,6 +308,7 @@ function extractResponse(
     return { response: parsed.ok ? parsed.value : fileResponse, raw: fileResponse, stdoutLogLines };
   }
 
+  // A container log line can flush after the response, so take the last line that parses as JSON.
   let responseIdx = -1;
   let response: unknown;
   for (let i = stdoutLines.length - 1; i >= 0; i -= 1) {

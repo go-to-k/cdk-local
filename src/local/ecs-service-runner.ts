@@ -244,7 +244,7 @@ export class ServiceController {
             try {
               this.options.discovery.registry.unregister(handle);
             } catch {
-              /** Best-effort unregister. */
+              /** registry op is sync + best-effort */
             }
           }
           instance.cloudMapHandles = [];
@@ -821,7 +821,7 @@ export async function rollServiceReplica(args: {
         try {
           newOptions.discovery.registry.unregister(handle);
         } catch {
-          /** Best-effort unregister. */
+          /** sync best-effort */
         }
       }
       oldInstance.cloudMapHandles = [];
@@ -875,7 +875,7 @@ export async function rollServiceReplica(args: {
     try {
       await cleanupEcsRun(shadow.state, { keepRunning: false });
     } catch {
-      /** Best-effort cleanup. */
+      /** best-effort */
     }
     if (teardownOldFirst) {
       logger.error(
@@ -902,7 +902,7 @@ export async function rollServiceReplica(args: {
       try {
         newOptions.discovery.registry.unregister(handle);
       } catch {
-        /** Best-effort unregister. */
+        /** sync best-effort */
       }
     }
     oldInstance.cloudMapHandles = [];
@@ -1108,7 +1108,7 @@ export async function softReloadReplica(args: {
       try {
         controllerOptions.discovery.registry.unregister(handle);
       } catch {
-        /** Best-effort unregister. */
+        /** sync best-effort */
       }
     }
     instance.cloudMapHandles = [];
@@ -1957,7 +1957,7 @@ async function watchReplica(
         try {
           options.discovery.registry.unregister(handle);
         } catch {
-          /** Best-effort unregister. */
+          /** sync + best-effort */
         }
       }
       instance.cloudMapHandles = [];

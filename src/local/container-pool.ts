@@ -90,8 +90,8 @@ export function createContainerPool(
   const inFlightStarts = new Set<Promise<ContainerHandle>>();
 
   /**
-   * A `docker run` still in flight at dispose() must be awaited and removed; inFlightStarts only
-   * sees successful starts.
+   * A `docker run` still in flight at dispose() must be awaited and removed; an interrupted start
+   * rejects without a handle, so inFlightStarts cannot supply its container.
    */
   const startGuard = createContainerStartGuard({ cancelledCode: 'CONTAINER_POOL_DISPOSED' });
   const startedNotReady = new Set<string>();
@@ -270,7 +270,6 @@ export function createContainerPool(
 
   return {
     async acquire(logicalId: string): Promise<ContainerHandle> {
-      // Must check: a pre-warm or late request after dispose() must not start a container.
       if (disposed) {
         throw new Error(`Container pool disposed; not starting ${displayIdent(logicalId)}.`);
       }

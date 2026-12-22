@@ -1,4 +1,4 @@
-/** For DISPLAY only, never for `spawn`. */
+/** Redacted argv output is for display only; never pass it to `spawn`. */
 
 const REDACTED_ARGV_VALUE = '***';
 
@@ -130,7 +130,7 @@ function maskArgvFlagValue(flag: string, value: string): string | undefined {
 
 function maskAttachedShortFlag(arg: string): string | undefined {
   if (arg.startsWith('--') || !arg.startsWith('-')) return undefined;
-  // pflag takes the LEFTMOST short flag in a cluster; everything after it is the value.
+  // In a cluster, everything after the leftmost value-taking short flag is its value.
   let chosen: { at: number; flag: string } | undefined;
   for (const flag of ARGV_VALUE_BEARING_FLAGS) {
     if (flag.length !== 2 || !flag.startsWith('-') || flag[1] === '-') continue;

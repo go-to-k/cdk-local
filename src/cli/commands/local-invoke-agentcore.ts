@@ -1413,7 +1413,7 @@ export async function resolveAssumeRoleArn(
     );
   }
   if (loaded) {
-    // Mixed mode: the state record's roles are the emulator's and must not be assumed in real AWS.
+    // Never assume an emulator-side role in real AWS.
     const recordIsEmulatorSide = stateRoleRecordIsEmulatorSide(loaded.realSideUnread);
     const fromState = recordIsEmulatorSide
       ? undefined

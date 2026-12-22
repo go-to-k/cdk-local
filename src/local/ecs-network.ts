@@ -19,11 +19,6 @@ import { displayToolOutput } from '../utils/ident-display.js';
 
 const execFileAsync = promisify(execFile);
 
-/**
- * The sidecar is handed the already-assumed task-role credentials, which its `/creds` route
- * serves.
- */
-
 export const METADATA_ENDPOINT_IMAGE = 'amazon/amazon-ecs-local-container-endpoints:latest-amd64';
 
 export const METADATA_ENDPOINT_IP = '169.254.170.2';

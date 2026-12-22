@@ -27,7 +27,8 @@ function isInside(base: string, candidate: string): boolean {
   const rel = relative(base, candidate);
   if (rel === '' || rel === '..') return false;
   if (rel.startsWith(`..${sep}`)) return false;
-  // Reachable only on win32, where paths on different roots give an absolute `relative` result.
+  // False only on win32, where paths on different roots give an absolute `relative` result; keep
+  // the check even though POSIX never needs it.
   return !isAbsolute(rel);
 }
 

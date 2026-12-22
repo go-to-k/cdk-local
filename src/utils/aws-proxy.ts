@@ -150,7 +150,10 @@ export class EnvRoutingProxyAgent extends Agent {
   }
 }
 
-/** Spread FIRST in client config so a site's explicit `credentials` wins. */
+/**
+ * Spread first in client config. Never override `credentials` when this supplies `endpoint`: real
+ * keys must not reach the emulator.
+ */
 export interface AwsProxyClientConfig {
   requestHandler?: NodeHttpHandler;
   credentials?: AwsCredentialIdentityProvider;
@@ -458,8 +461,8 @@ function decodeContentEncoding(raw: RawHttpResponse): { body: Buffer; decoded: b
 }
 
 function toWebResponse(raw: RawHttpResponse): Response {
-  // Response throws RangeError outside 200-599; on the JWKS path an exception means accepting
-  // every token.
+  // Response accepts only 200-599 and throws a bare RangeError otherwise, so refuse other statuses
+  // here with an error that names the status.
   if (raw.status < 200 || raw.status > 599) {
     throw new Error(`Unsupported HTTP status in response: ${raw.status}`);
   }

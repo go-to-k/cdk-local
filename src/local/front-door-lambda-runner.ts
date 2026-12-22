@@ -70,7 +70,7 @@ function forwardAwsEnv(): Record<string, string> {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
   }
-  // Must run before --profile / --assume-role injection, which still wins.
+  // No credential overlay follows this fallback env, so warn here if stripping leaves it empty.
   if (applyWorkloadEnvCredentials(env) === 'stripped' && !env['AWS_ACCESS_KEY_ID']) {
     warnWorkloadCredentialsStripped();
   }

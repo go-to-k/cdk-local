@@ -105,10 +105,6 @@ export class AssetManifestLoader {
     });
   }
 
-  /**
-   * `assetOutdir` must be the app's outdir, not the manifest dir: a cdk.Stage writes
-   * `../asset.<hash>`.
-   */
   resolveAssetDestinationValue(
     value: string,
     accountId: string,

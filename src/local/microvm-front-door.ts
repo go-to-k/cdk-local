@@ -329,7 +329,10 @@ function isIpLiteral(name: string): boolean {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(name) || /^\[[0-9a-f:.]+\]$/i.test(name);
 }
 
-/** Refuse DNS names on a wildcard bind: a name pointing here is what DNS rebinding sends. */
+/**
+ * On a wildcard bind, accept only the bound host, loopback names and IP literals as `Host`: any
+ * other DNS name may be DNS rebinding.
+ */
 export function controlRequestRefusal(
   headers: IncomingMessage['headers'],
   boundHost: string,
@@ -414,8 +417,8 @@ async function handleUpgrade(
     // point.
     clientSocket.pipe(upstreamSocket, { end: false });
   });
-  // Add `lambda-microvms` to the 101 if it was the client's only protocol, or clients like `ws`
-  // fail the handshake.
+  // If the client offered only MicroVM protocols, add `lambda-microvms` to the 101: the app never
+  // saw them, and clients like `ws` need an answer.
   const onHead = (chunk: Buffer): void => {
     responseHead = Buffer.concat([responseHead!, chunk]);
     const end = responseHead.indexOf('\r\n\r\n');

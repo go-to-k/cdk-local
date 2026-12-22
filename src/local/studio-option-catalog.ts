@@ -56,9 +56,9 @@ export const CATALOG_MANAGED_FLAGS: ReadonlySet<string> = new Set([
   '--strict-overrides',
 ]);
 
-/** Must stay in sync with INVOKE_VERBS (studio-dispatch) and SERVE_SPECS (studio-serve-manager). */
 type FlagCommandFactory = (opts?: { embedConfig?: CdkLocalEmbedConfig }) => Command;
 
+/** Must stay in sync with INVOKE_VERBS (studio-dispatch) and SERVE_SPECS (studio-serve-manager). */
 const KIND_FACTORIES: Record<StudioTargetKind, { command: string; factory: FlagCommandFactory }> = {
   lambda: { command: 'invoke', factory: createLocalInvokeCommand },
   agentcore: { command: 'invoke-agentcore', factory: createLocalInvokeAgentCoreCommand },

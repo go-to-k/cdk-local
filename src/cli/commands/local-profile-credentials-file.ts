@@ -1,5 +1,5 @@
-// `fromIni({ profile })` ignores AWS_* env vars, so `--profile` creds are also mounted as a
-// credentials file under the same profile name.
+// `fromIni({ profile })` ignores credentials in env vars, so `--profile` creds are also mounted as
+// a credentials file under the same profile name.
 
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';

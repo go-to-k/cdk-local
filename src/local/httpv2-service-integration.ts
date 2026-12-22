@@ -412,14 +412,12 @@ function errorResponse(statusCode: number, message: string): ServiceIntegrationR
   };
 }
 
-/**
- * The result is a served response body: non-service error messages can carry credential_process
- * command lines and must stay withheld.
- */
 function isHttpStatus(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value < 600;
 }
 
+// The result is a served response body: non-service error messages can carry credential_process
+// command lines and must stay withheld.
 function translateSdkError(subtype: SupportedSubtype, err: unknown): ServiceIntegrationResult {
   if (err instanceof ServiceIntegrationRequestError) {
     return {

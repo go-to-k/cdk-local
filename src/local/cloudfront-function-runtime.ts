@@ -28,11 +28,6 @@ function cloudFrontRuntimeGlobals(): Record<string, unknown> {
 
 const FUNCTION_TIMEOUT_MS = 5000;
 
-/**
- * The vm context is for runtime fidelity, not a security boundary: host objects are reachable from
- * it.
- */
-
 export interface CfValue {
   value: string;
   multiValue?: Array<{ value: string }>;

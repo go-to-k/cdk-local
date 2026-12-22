@@ -87,8 +87,8 @@ export interface ReadCurrentStateContext {
 
 export interface ResourceProvider {
   /**
-   * A type absent here counts as fully handled; otherwise unlisted properties can route to CC API.
-   * DELETE always uses the SDK provider.
+   * A type absent here counts as fully handled; otherwise unlisted properties can route
+   * create/update to CC API. This map never affects DELETE routing.
    */
   handledProperties?: ReadonlyMap<string, ReadonlySet<string>>;
 

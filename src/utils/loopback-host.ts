@@ -1,8 +1,3 @@
-/**
- * studio's bound (isLoopbackHostname) decides where request bodies are sent: do not widen it to
- * isLoopbackHost's extra spellings.
- */
-
 function normaliseHostLiteral(hostname: string): string {
   return hostname.trim().replace(/^\[/, '').replace(/\]$/, '').toLowerCase();
 }
@@ -31,6 +26,8 @@ function isWildcardLiteral(h: string): boolean {
   );
 }
 
+// studio's bound decides where request bodies are sent: do not widen it to isLoopbackHost's extra
+// spellings (`*.localhost`, trailing dot).
 export function isLoopbackHostname(hostname: string): boolean {
   return isLoopbackLiteral(normaliseHostLiteral(hostname));
 }

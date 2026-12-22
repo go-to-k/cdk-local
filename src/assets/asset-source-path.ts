@@ -17,8 +17,8 @@ export interface AssetSourcePathOptions {
   value: string;
   assetOutdir: string;
   /**
-   * 'fold': sink concatenates/path.joins an absolute value. 'honour'/'honour-warn': sink
-   * path.resolves it; 'honour-warn' is for `cdk synth --no-staging`.
+   * 'fold': leading / is ignored; 'honour': used as written, refused outside the outdir;
+   * 'honour-warn': same, but a project folder is accepted with a warning.
    */
   absolute: 'fold' | 'honour' | 'honour-warn';
   field: 'source.path' | 'source.directory';
@@ -124,7 +124,7 @@ function originScopeRefusal(absolute: string, assetOutdir: string): string | und
     : `resolves to ${displayUntrustedValue(root)}, outside your project (${shown})`;
 }
 
-/** Compared lower-cased: APFS folds case. */
+/** Compared lower-cased, so every entry must be lower-case. */
 const CREDENTIAL_DIR_NAMES: ReadonlySet<string> = new Set([
   '.git',
   '.hg',

@@ -57,11 +57,11 @@ export interface AgentCoreCustomClaim {
   value: string | string[];
 }
 
-/** The resolver returns exactly one of `bucket` / `bucketIntrinsic`. */
 export interface AgentCoreCodeArtifact {
   runtime: string;
   entryPoint: string[];
   codeAssetHash: string;
+  /** The resolver sets exactly one of `bucket` / `bucketIntrinsic`. */
   s3Source?: {
     bucket?: string;
     bucketIntrinsic?: unknown;

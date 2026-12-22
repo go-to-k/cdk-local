@@ -221,7 +221,7 @@ export class WebFunctionServe {
       try {
         this.artifact = await this.artifactInFlight;
       } catch {
-        /** Extraction failed: nothing to dispose. */
+        /** the extraction failed: nothing to dispose */
       }
     }
     if (this.id === undefined && this.runInFlight !== undefined) {
@@ -229,7 +229,7 @@ export class WebFunctionServe {
       try {
         this.id = await this.runInFlight;
       } catch {
-        /** `docker run` failed: no container. */
+        /** docker run failed: no container */
       } finally {
         this.waitingOnRunFlag = false;
       }

@@ -977,7 +977,7 @@ function openBrowser(url: string): void {
     child.on('error', () => undefined);
     child.unref();
   } catch {
-    // Browser open is best-effort; ignore failures.
+    // Opening the browser is a convenience; ignore any failure.
   }
 }
 

@@ -69,20 +69,14 @@ interface TempCredentials {
   expiration?: Date;
 }
 
-/** Keyed by (roleArn, region): STS session credentials are per region. */
+/** Key by profile, role ARN and caller region, so no identity reuses another's credentials. */
 const ASSUMED_ROLE_CACHE = new Map<string, TempCredentials>();
 
 const CALLER_IDENTITY_CACHE = new Map<string, string>();
 
 const STS_CREDENTIAL_SAFETY_MARGIN_MS = 5 * 60 * 1000;
 
-/**
- * Reset the STS credential caches. Exported for unit tests only — production
- * callers should never need this (the caches live for the process lifetime
- * and the per-`(roleArn, region)` keying already isolates concurrent runs).
- *
- * @internal
- */
+/** @internal */
 export function __resetStsCachesForTesting(): void {
   ASSUMED_ROLE_CACHE.clear();
   CALLER_IDENTITY_CACHE.clear();

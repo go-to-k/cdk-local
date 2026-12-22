@@ -54,8 +54,7 @@ export function resolveBucketDeploymentObjectKey(
   if (!handlerFlag(props['OutputObjectKeys'])) {
     return { kind: 'object-keys-not-output', deploymentLogicalId, index };
   }
-  // A prefixed zip sits at `<prefix><key>` while the attribute returns `<key>`. The handler treats
-  // `/` as no prefix.
+  // The deployment handler treats `/` as no prefix.
   const prefix = props['DestinationBucketKeyPrefix'];
   if (prefix !== undefined && prefix !== '' && prefix !== '/') {
     return { kind: 'prefixed-destination', deploymentLogicalId, index };

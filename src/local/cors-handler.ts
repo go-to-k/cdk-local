@@ -380,7 +380,7 @@ function matchToken(token: string, allowed: string[]): string | null {
   return null;
 }
 
-/** Empty entries in a non-empty list are rejected, matching AWS. */
+/** Empty entries in a non-empty list are rejected, matching AWS, unless `*` is allowed. */
 function matchHeaderList(headerList: string, allowed: string[]): boolean {
   const trimmed = headerList.trim();
   if (trimmed.length === 0) return true;

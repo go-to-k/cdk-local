@@ -1,5 +1,5 @@
-// The CA private key is never returned. Strict verifiers (Python 3.13, x509_strict) require these
-// extensions.
+// Never return the CA private key. Keep the certificate extensions: strict verifiers (Python 3.13,
+// OpenSSL x509_strict) reject certificates without them.
 
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
@@ -143,7 +143,6 @@ export function createMixedModeTlsMaterials(
     notAfter,
     extensions: [
       extension(OID_BASIC_CONSTRAINTS, true, seq(bool(true), integer(Buffer.from([0])))),
-      // keyCertSign + cRLSign
       extension(OID_KEY_USAGE, true, bits(Buffer.from([0x06]), 1)),
       extension(OID_SKI, false, octets(caKeyId)),
       extension(OID_AKI, false, aki(caKeyId)),
@@ -187,7 +186,6 @@ export function createMixedModeTlsMaterials(
     notAfter,
     extensions: [
       extension(OID_BASIC_CONSTRAINTS, true, seq()),
-      // digitalSignature
       extension(OID_KEY_USAGE, true, bits(Buffer.from([0x80]), 7)),
       extension(OID_EKU, false, seq(oid(OID_SERVER_AUTH))),
       extension(OID_SAN, false, san),

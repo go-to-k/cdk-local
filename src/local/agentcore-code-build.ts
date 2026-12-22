@@ -174,7 +174,10 @@ async function pythonManifestDeclaringDeps(
   return undefined;
 }
 
-/** `architecture` is optional only to keep the exported signature source-compatible. */
+/**
+ * Always pass `architecture` so an image built for one is never reused for the other; it is
+ * optional only to keep the exported signature source-compatible.
+ */
 export function computeCodeImageTag(
   sourceDir: string,
   runtime: string,

@@ -30,7 +30,7 @@ export function createCloudFrontModule(sources: readonly KvsDataSource[]): Cloud
   };
 }
 
-/** cf.kvs() itself must not throw, since it can run at module eval; only key reads reject. */
+/** cf.kvs() itself must not throw, since it can run at module eval; the handle's methods reject. */
 export function createUnboundCloudFrontModule(functionLogicalId: string): CloudFrontModule {
   const fail = (): Promise<never> =>
     Promise.reject(

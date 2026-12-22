@@ -733,8 +733,6 @@ async function runAuthorizerPass(
       );
       return { result: { allow: false }, denyKind: 'policy-deny' };
     }
-    // OAC-fronted Function URLs ignore `--strict-sigv4`: CloudFront re-signs, so no client
-    // signature is verifiable.
     const oacFronted = authorizer.oacFronted === true;
     const sigResult = await verifySigV4(
       {

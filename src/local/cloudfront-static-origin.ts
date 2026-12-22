@@ -3,11 +3,6 @@ import { isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { getLogger } from '../utils/logger.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 
-/**
- * CloudFront appends DefaultRootObject only at `/`; an OAC private bucket returns 403, not 404,
- * for a missing key.
- */
-
 export interface ResolvedCustomErrorResponse {
   errorCode: number;
   responsePagePath?: string;
@@ -20,6 +15,8 @@ export interface StaticOriginResult {
   body: Buffer;
 }
 
+// CloudFront appends DefaultRootObject only at `/`, never to sub-paths; an OAC private bucket
+// without ListBucket returns 403, not 404, for a missing key.
 export function serveFromStaticOrigin(input: {
   localDirs: readonly string[];
   /**

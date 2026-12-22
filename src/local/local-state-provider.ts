@@ -14,8 +14,8 @@ export interface LocalStateRecord {
    */
   realSideUnread?: boolean;
   /**
-   * Logical IDs read from real AWS; trust a record's role only if listed. Absent when provenance
-   * is unknown.
+   * Logical IDs read from real AWS. When present, trust a record's role only if its ID is listed;
+   * when absent, provenance is unknown and this check does not apply.
    */
   realSideLogicalIds?: readonly string[];
 }
@@ -53,6 +53,6 @@ export interface LocalStateProvider {
   ): Promise<AttributeReadback>;
   /** A successful load() must clear the recorded error. */
   getLastLoadError?(): string | undefined;
-  /** Idempotent; must work even if load() was never called. */
+  /** Must be idempotent; the CLI layer always calls it in the outer `finally`. */
   dispose(): void;
 }

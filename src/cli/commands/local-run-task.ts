@@ -424,7 +424,8 @@ async function localRunTaskCommand(
         `Use 'docker ps --filter network=${result.state.network?.networkName ?? '<network>'}' to inspect; ` +
           `tear down with 'docker rm -f' and 'docker network rm'.`
       );
-      // A container in a loopback forwarder's namespace has no endpoint of its own.
+      // A container in a loopback forwarder's namespace has no endpoint of its own, so the `docker
+      // ps` network filter above lists only the forwarders.
       const joinedForwarders = result.state.forwarders.filter((f) => f.joined);
       if (joinedForwarders.length > 0) {
         const joinedNames = new Set(joinedForwarders.map((f) => f.containerName));

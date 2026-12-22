@@ -71,8 +71,8 @@ export async function verifySigV4(
     now?: () => Date;
     strict?: boolean;
     /**
-     * CloudFront OAC re-signs origin requests, so these routes warn-and-pass even when `strict` is
-     * set.
+     * CloudFront OAC re-signs origin requests, so `strict` does not deny unavailable credentials or
+     * a foreign access key id here. A bad signature under the local key is still denied.
      */
     oacFronted?: boolean;
   } = {}
@@ -298,8 +298,8 @@ export function redactSignature(signature: string): string {
 const FOREIGN_ID_DEDUP_MAX = 256;
 
 /**
- * FIFO eviction: refusing to warn when full could silence the real signer, and LRU would let a
- * prober push it out.
+ * Evict oldest-first instead of refusing to warn when full: eviction only repeats a warning, while
+ * refusing could silence the real signer.
  */
 function rememberWarnedForeignId(warned: Set<string> | undefined, dedupKey: string): void {
   if (!warned) return;
@@ -444,7 +444,8 @@ function splitRawUrl(rawUrl: string): { path: string; query: string } {
 
 export function canonicalizePath(path: string): string {
   if (!path || path === '') return '/';
-  // SigV4 for `execute-api` single-encodes the decoded path; do not double-encode.
+  // The path may already be percent-encoded. The AWS SDK signer single-encodes the decoded path,
+  // so decode first and do not double-encode.
   const decoded = path
     .split('/')
     .map((seg) => {

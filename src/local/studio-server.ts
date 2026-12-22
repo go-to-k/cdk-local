@@ -44,8 +44,6 @@ export function toStudioTargetGroups(listing: TargetListing): StudioTargetGroup[
   return [
     { kind: 'lambda', title: 'Lambda Functions', entries: map(listing.lambdas) },
     { kind: 'api', title: 'APIs', entries: map(listing.apis) },
-    // The `ecs` group must come before `ecs-task`: annotatePinnedEcsTargets takes the first
-    // `ecs`-kind group.
     { kind: 'ecs', title: 'ECS Services', entries: map(listing.ecsServices, { servable: true }) },
     { kind: 'ecs-task', title: 'ECS Task Definitions', entries: map(listing.ecsTaskDefinitions) },
     {

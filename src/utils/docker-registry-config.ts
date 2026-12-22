@@ -82,7 +82,10 @@ function asRecord(v: unknown): Record<string, unknown> {
     : {};
 }
 
-/** The daemon must never pull an ECR image on its own with the host's credentials. */
+/**
+ * The daemon must never pull a private ECR image on its own with the host's credentials.
+ * `public.ecr.aws` is excepted: its anonymous pulls stay allowed.
+ */
 export function noImplicitEcrPullArgs(image: string): string[] {
   const slash = image.indexOf('/');
   if (slash <= 0) return [];
@@ -184,8 +187,8 @@ export function dockerRegistryEnv(
   workload?: AwsEmulatorWorkload
 ): Record<string, string | undefined> {
   if (!isAwsServiceRoutedToEmulator(ECR_SERVICE_ID, workload)) {
-    // Set both even when undefined, to override the stripped default that runDocker* puts
-    // underneath.
+    // Return every key even when undefined, so the host's values fully replace the stripped
+    // defaults that runDocker* puts underneath.
     return {
       DOCKER_CONFIG: process.env['DOCKER_CONFIG'],
       DOCKER_AUTH_CONFIG: process.env['DOCKER_AUTH_CONFIG'],

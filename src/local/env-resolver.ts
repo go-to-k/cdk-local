@@ -30,10 +30,7 @@ function readRawEnvVarsFileText(filePath: string): string {
   return text;
 }
 
-/**
- * These values are usually credentials; the docker runner must keep these keys off the `docker
- * run` argv.
- */
+/** Usually credentials: the docker runner keeps them off argv when the key name allows it. */
 const expandedKeys = new Set<string>();
 
 export function envVarsExpandedKeys(): ReadonlySet<string> {

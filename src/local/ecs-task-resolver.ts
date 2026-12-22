@@ -1190,8 +1190,6 @@ function parseContainerImage(
     return sameStackEcrImage(containerName, taskLogicalId, getAttImage.repoLogicalId, context);
   }
 
-  // CDK synthesizes `ContainerImage.fromEcrRepository(repo)` as `Fn::Join` over the repo's Arn
-  // GetAtt, its Ref and URLSuffix.
   const joinResolved = tryResolveImageFnJoin(raw, resources, context);
   if (joinResolved.kind === 'resolved') {
     return classifyResolvedImage(joinResolved.uri);

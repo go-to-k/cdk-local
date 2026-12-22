@@ -353,7 +353,8 @@ export async function startNamespaceOwnerForwarder(opts: {
     try {
       id = (await execFileAsync(getDockerCmd(), args)).stdout.trim();
     } catch (error) {
-      // A failed `run -d` can still have created the container, so `fail` must remove it.
+      // A failed `run -d` can still have created the container, so `fail` must remove it, except
+      // on a name conflict.
       const err = error as { stderr?: string };
       // On a name conflict another run owns the container: never remove it.
       const conflict = /is already (?:in use|used) by|Conflict\. The container name/.test(
@@ -650,8 +651,8 @@ export const SENSITIVE_ENV_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Client-read or malformed keys get no flag (hijack or host-value leak). Callers must pass
- * `passthrough` in the spawn env.
+ * Sensitive keys that are client-read or malformed get no flag (hijack or host-value leak).
+ * Callers must pass `passthrough` in the spawn env.
  */
 export function appendEnvFlags(
   args: string[],

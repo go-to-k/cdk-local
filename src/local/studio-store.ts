@@ -80,8 +80,8 @@ export function createStudioStore(
     logsForInvocation: (id): StudioLogEvent[] => {
       const inv = invocations.get(id);
       if (!inv) return [];
-      // Bind strictly by container id, even if empty: a time-window fallback would show another
-      // invocation's logs.
+      // Single-shot invoke kinds bind strictly by container id, even if empty: a time-window
+      // fallback would show another invocation's logs.
       if (inv.kind === 'lambda' || inv.kind === 'agentcore') {
         return logs.filter((l) => l.containerId === id);
       }

@@ -2,15 +2,13 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { getDockerCmd } from '../utils/docker-cmd.js';
 
 /**
- * A `docker stop`+`start` passes through `exited`; only `expectRestart` keeps the follower
- * re-attaching then.
- */
-/**
  * drain before stop: stopping right at container exit can lose all output of a short-lived
  * container.
  */
 export type ContainerLogStopper = (() => void) & { drain(timeoutMs: number): Promise<void> };
 
+// A `docker stop`+`start` passes through `exited`; only `expectRestart` keeps the follower
+// re-attaching then.
 export function attachContainerLogStreamer(
   prefix: string,
   containerId: string,

@@ -25,8 +25,8 @@ export interface StackInfo {
   assetManifestPath?: string | undefined;
 
   /**
-   * Containment bound for asset paths: the app's outdir, not a Stage's manifest dir where assets
-   * escape it.
+   * The app's outdir, bounding asset paths (a Stage's assets sit outside its manifest dir). Library
+   * hosts must set it: the fallback bound is the manifest dir, which the assembly controls.
    */
   assetOutdir?: string | undefined;
 

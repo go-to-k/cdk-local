@@ -42,7 +42,6 @@ interface ResolvedLambdaBase {
   timeoutSec: number;
   /** Template order matters: on file collisions the last layer wins. */
   layers: ResolvedLambdaLayer[];
-  /** `/tmp` size in MiB. */
   ephemeralStorageMb?: number;
 }
 
@@ -508,7 +507,7 @@ export function assetPathDirs(stack: StackInfo): {
   };
 }
 
-/** Do not use the `assetPathDirs` fallback here: it can be the cwd, which refuses every path. */
+/** Do not use the `assetPathDirs` fallback here: it can be a cwd that excludes `outputDir`. */
 export function outputAssetBound(stack: StackInfo, outputDir: string): string {
   return stack.assetOutdir === undefined || stack.assetOutdir === ''
     ? outputDir

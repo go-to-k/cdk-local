@@ -44,8 +44,8 @@ const ECR_URI_HOST_REGEX = new RegExp(
 const CANONICAL_REGION_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 
 /**
- * Must accept every region `PARTITION_TABLE` does and refuse non-region labels like `s3`, which
- * would become login targets.
+ * The `eusc` arm is broad to match `PARTITION_TABLE`; non-region labels like `s3` must be refused
+ * or they become login targets.
  */
 const REGION_SHAPE =
   /^(?:(?:us|eu|ap|sa|ca|me|af|il|mx)-[a-z0-9]+-[0-9]+|cn-[a-z0-9]+-[0-9]+|us-gov-[a-z0-9]+-[0-9]+|us-iso-[a-z0-9]+-[0-9]+|us-isob-[a-z0-9]+-[0-9]+|eu-isoe-[a-z0-9]+-[0-9]+|us-isof-[a-z0-9]+-[0-9]+|eusc-[a-z]+-[a-z0-9]+-[0-9]+)$/;

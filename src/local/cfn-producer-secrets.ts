@@ -17,7 +17,10 @@ export interface CfnExportEntry {
   exportingStackId?: string | undefined;
 }
 
-/** These secret-match length floors mirror cdkd's. */
+/**
+ * Shortest physical-id segment or typed secret matched inside a longer value; a shorter one
+ * matches only whole. Mirrors cdkd's floor.
+ */
 const SEGMENT_SUBSTRING_FLOOR = 4;
 const NAMED_LEAF_EXACT_FLOOR = 8;
 const NAMED_LEAF_FLOOR = 16;

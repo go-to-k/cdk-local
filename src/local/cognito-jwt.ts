@@ -382,8 +382,8 @@ async function verifyAndShape(
   }
 
   if (!verifyRs256(token, key)) {
-    // REST v1 answers 403 only for a signed RS256 token with a bad signature; unsigned (`alg:
-    // none`) is 401.
+    // Only a signed RS256 token with a bad signature is the 403 case; an unsigned one (`alg:
+    // none`) is 401 like any other malformed token.
     const signed = parsed.header['alg'] === 'RS256' && parsed.signatureB64.length > 0;
     return { allow: false, identityHash, ttlSeconds: 0, ...(signed && { signatureInvalid: true }) };
   }

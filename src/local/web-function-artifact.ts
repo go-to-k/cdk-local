@@ -43,8 +43,8 @@ export interface WebFunctionCodeConfig {
 const SUPPORTED_CODE_CONFIG_KEYS: readonly string[] = ['S3Object'];
 
 /**
- * An `extract: false` BucketDeployment copies the source zip unchanged, so its i-th source asset
- * is the bundle.
+ * A non-literal S3 key is refused, except Fn::Select on an `extract: false` BucketDeployment's
+ * SourceObjectKeys: it copies the zip unchanged.
  */
 export function parseWebFunctionBuildConfig(
   revisionLogicalId: string,

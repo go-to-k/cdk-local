@@ -26,16 +26,14 @@ export interface BuildDockerImageOptions {
   assetOutdir?: string;
 }
 
-/**
- * Warn with executable[0] and arg count only: the full argv can carry tokens, so it stays at
- * debug. Dedupe the line, never the spawn.
- */
 const warnedExecutables = new Set<string>();
 
 export function resetManifestExecutableWarnings(): void {
   warnedExecutables.clear();
 }
 
+// Warn with executable[0] and arg count only: the full argv can carry tokens, so it stays at
+// debug. Dedupe the line, never the spawn.
 function warnManifestExecutable(cmd: string, executable: readonly string[], cwd: string): void {
   const logger = getLogger().child('docker-build');
   // `cwd` is part of the key: the same argv in another asset directory is a different script.

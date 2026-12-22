@@ -16,7 +16,6 @@ import { prefetchStateAttributes } from './state-attribute-readback.js';
 
 const READBACK_FAILED = 'reading it from the deployed resource failed: ';
 
-/** How a state record spells a withheld (NoEcho) value. */
 const STATE_SECRET_MASK = '***';
 
 export function nestedStackChain(

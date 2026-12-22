@@ -21,8 +21,8 @@ export function formatAuthority(host: string, port: number | string): string {
 }
 
 /**
- * Input is attacker-controlled (Host header): return '' for any malformed authority, never a
- * guessed fragment.
+ * Input is attacker-controlled (Host header): return '' for malformed brackets or ambiguous colons,
+ * never a guessed fragment. An unbracketed port is not validated.
  */
 export function hostFromAuthority(authority: string): string {
   if (authority.startsWith('[')) {

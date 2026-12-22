@@ -241,7 +241,7 @@ export function createStudioServeManager(config: StudioServeManagerConfig): Stud
       try {
         rmSync(e.envDir, { recursive: true, force: true });
       } catch {
-        /** best-effort temp cleanup — a leftover temp dir is harmless */
+        /** best-effort */
       }
       delete e.envDir;
     }
@@ -384,8 +384,8 @@ export function createStudioServeManager(config: StudioServeManagerConfig): Stud
       child.stderr.setEncoding('utf8');
 
       const timer = setTimeoutFn(() => {
-        // Check `stopping` too: entries are keyed by target, so a stale timer could evict a
-        // restarted serve.
+        // Check `stopping` too: otherwise a stop() during boot is followed by a timeout error for
+        // a serve the user deliberately stopped.
         if (settled || entry.stopping) return;
         settled = true;
         entry.status = 'error';

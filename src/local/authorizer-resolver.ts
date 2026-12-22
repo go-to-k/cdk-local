@@ -83,8 +83,8 @@ export interface IamAuthorizer {
   logicalId: 'AWS_IAM';
   declaredAt: string;
   /**
-   * CloudFront OAC re-signs, so client signatures cannot verify: warn-and-pass even under
-   * `--strict-sigv4`. Function URLs only.
+   * Function URLs only. Relaxes `--strict-sigv4` for unavailable local credentials or a foreign
+   * access key id; a bad signature under the local key is still denied.
    */
   oacFronted?: boolean;
 }
@@ -863,7 +863,7 @@ function parseTtl(raw: unknown, fallback: number, max: number): number {
   return Math.min(Math.trunc(raw), max);
 }
 
-/** NUL cannot appear in header values, so joined parts cannot collide. */
+/** Not collision-free: a decoded query value can contain the NUL separator. */
 export function buildIdentityHash(parts: ReadonlyArray<string | undefined>): string {
   return parts.map((p) => p ?? '').join('\u0000');
 }

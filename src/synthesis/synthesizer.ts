@@ -18,8 +18,8 @@ export interface SynthesisResult {
 }
 
 /**
- * Must write to `opts.output`, accept an assembly dir as `app`, and set `assetOutdir` on asset
- * stacks.
+ * Must write to `opts.output`, accept an assembly dir as `app`, and set `assetOutdir` and
+ * `assetManifestPath` on stacks with assets.
  */
 export interface CdkAppSynthesizer {
   synthesize(opts: SynthesisOptions): Promise<SynthesisResult>;

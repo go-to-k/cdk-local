@@ -700,7 +700,7 @@ export async function runEcsServiceEmulator(
     // Never await controllers' `waitForShutdown`: a `--watch` roll shuts old controllers down
     // mid-run.
     await new Promise<void>(() => {
-      /** Resolved only by the signal handler's process.exit. */
+      /** resolved only by the SIGINT/SIGTERM handler's process.exit */
     });
   } finally {
     // Keep signal handlers until cleanup finishes, so a ^C mid-teardown joins it instead of
@@ -1440,8 +1440,8 @@ async function resolveServiceAndRunnerOpts(
       options.assumeRole !== undefined ? '--assume-role' : '--assume-task-role'
     );
   }
-  // `runEcsTask` ignores `taskCredentials` for an existing network, so hand them to the sidecar
-  // here.
+  // `runEcsTask` ignores `taskCredentials` for an existing network: hand them to the sidecar, but
+  // not in mixed mode, where it must serve no real identity.
   const mixedWiring = getActiveWorkloadAwsWiring()?.mixed;
   if (
     !mixedWiring &&
@@ -2228,7 +2228,8 @@ export async function buildEcsImageResolutionContext(
       if (loaded.realSideLogicalIds !== undefined) {
         ctx.stateRealSideLogicalIds = loaded.realSideLogicalIds;
       }
-      // The record's "real-aws" roles are the emulator's here; never assume them in real AWS.
+      // When the real side is unread, the record's "real-aws" roles are the emulator's: never
+      // assume them in real AWS.
       if (loaded.realSideUnread) {
         ctx.ignoreStateForRoles = true;
         ctx.roleRecordRealSideUnread = true;

@@ -880,8 +880,8 @@ export async function resolveWorkloadAwsWiring(
     let ca: ReturnType<typeof caMount> | undefined;
     if (opts.caBundle) ca = caMount(opts.caBundle);
     else {
-      // Set only additive CA variables: `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` would replace all
-      // HTTPS trust.
+      // For a host-configured bundle, set only additive variables: `SSL_CERT_FILE` /
+      // `REQUESTS_CA_BUNDLE` would replace the handler's whole trust store.
       const hostCa =
         env['AWS_CA_BUNDLE'] || readProfileEndpointSettings(env, opts.profile, homeDir).caBundle;
       if (hostCa) {

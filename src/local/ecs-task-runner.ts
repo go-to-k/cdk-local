@@ -215,8 +215,8 @@ export async function cleanupEcsRun(
     state.forwarders = [];
   }
 
-  // keepRunning spares only user containers; a runner-owned network and sidecar are still torn
-  // down.
+  // A runner-owned network and its sidecar are torn down even under keepRunning; a caller-owned
+  // network is left for the caller to destroy.
   if (state.network && !state.network.ownedByCaller) {
     await destroyTaskNetwork(state.network);
   }

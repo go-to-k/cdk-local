@@ -578,7 +578,7 @@ export function discoverDockerfiles(cwd: string): string[] {
         try {
           mtime = statSync(abs).mtimeMs;
         } catch {
-          /** best-effort: mtime 0 sorts last */
+          /** best-effort — leave mtime=0 so it sorts last */
         }
         const rel = relative(cwd, abs);
         const display = rel.startsWith('.') ? rel : `./${rel}`;

@@ -889,7 +889,7 @@ export function writeRawHttpError(socket: Duplex, statusCode: number, message: s
   try {
     socket.write(lines.join('\r\n') + body);
   } catch {
-    /** socket may have errored mid-write; end() still tries */
+    /** socket may have errored mid-write; the end() below still tries */
   }
   socket.end();
 }

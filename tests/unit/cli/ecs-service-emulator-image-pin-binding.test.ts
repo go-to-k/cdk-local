@@ -68,10 +68,13 @@ describe('ecs-service-emulator image-pin detector binding (issue #234)', () => {
     expect(warnUpFrontIdx).toBeGreaterThan(-1);
     const strictIdx = source.indexOf('enforceStrictOverrides(', warnUpFrontIdx);
     expect(strictIdx).toBeGreaterThan(warnUpFrontIdx);
-    const bootWarnRegion = source.slice(warnUpFrontIdx, strictIdx);
+    // Start before the declaration, so a gate wrapping the whole block is inside the region.
+    const regionStart = source.lastIndexOf('Service(s) running:', warnUpFrontIdx);
+    expect(regionStart).toBeGreaterThan(-1);
+    const bootWarnRegion = source.slice(regionStart, strictIdx);
     expect(bootWarnRegion).toMatch(/listPinnedTargets/);
     expect(bootWarnRegion).toMatch(/logger\.warn\(/);
-    expect(bootWarnRegion).not.toMatch(/if \(watchActive\)/);
+    expect(bootWarnRegion).not.toMatch(/if \([^)]*watch/i);
   });
 
   it('both pinned-detection call sites consume the SAME `listPinnedTargets` helper (issue #242 / N1 dedupe)', () => {

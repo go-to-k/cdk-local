@@ -1,5 +1,5 @@
-// SDK v3 sends SQS calls to the QueueUrl's host, not `AWS_ENDPOINT_URL`, so real queue URLs must
-// be rewritten or blocked.
+// SDK v3 sends SQS calls to the QueueUrl's host, not `AWS_ENDPOINT_URL`. Rewrite or block real
+// queue URLs unless SQS is excepted to real AWS.
 
 export const REAL_SQS_QUEUE_URL =
   /^https?:\/\/(?:sqs\.[a-z0-9-]+|[a-z0-9-]+\.queue|queue)\.amazonaws\.com(?:\.cn)?\/([0-9]{12}\/[A-Za-z0-9_-]{1,80}(?:\.fifo)?)$/;

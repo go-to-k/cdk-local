@@ -11,7 +11,10 @@ export interface ReloadQueueOptions {
   onCoalesced?: (pendingPathCount: number) => void;
 }
 
-/** Call before tearing down containers; close the watcher first so nothing new reaches the queue. */
+/**
+ * Await this before tearing down containers, forwarders or networks. The watcher closes first so
+ * nothing new reaches the queue.
+ */
 export async function stopWatchReloads(args: {
   watcher: { close(): Promise<void> } | undefined;
   queue: ReloadQueue | undefined;

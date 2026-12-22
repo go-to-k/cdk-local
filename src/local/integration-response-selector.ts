@@ -36,7 +36,8 @@ export function selectIntegrationResponse(
         return { entry, statusCode: parseStatus(entry.StatusCode, fallbackStatusCode) };
       }
     } catch {
-      // invalid regex: skip this entry
+      // Skip an entry with an invalid regex instead of throwing, so a template typo does not make
+      // the whole route unusable.
     }
   }
 

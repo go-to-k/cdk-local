@@ -670,8 +670,8 @@ async function serveStartApi(
       ? await resolveProfileCredentials(options.profile)
       : undefined;
 
-    // Write the credentials file only once: rewriting it on hot reload races running containers'
-    // SDK reads.
+    // Written only on first boot, not on hot reload: when temporary SSO credentials expire, a
+    // restart is needed to refresh this file.
     if (options.profile && profileCredentials && !profileCredsFile) {
       profileCredsFile = await writeProfileCredentialsFile(options.profile, profileCredentials);
     }
@@ -2829,7 +2829,8 @@ export async function resolvePseudoParametersForStartApi(
       sts.destroy();
     }
   } catch (err) {
-    // Never log the SDK error's `message` at default level.
+    // Never interpolate the SDK error's `message` here: describeAwsFailureForWarn decides what
+    // prints at this level and what is withheld to debug.
     logger.warn(
       `--from-state: resolver needs \${AWS::AccountId} but STS GetCallerIdentity failed: ${describeAwsFailureForWarn(err, 'STS GetCallerIdentity')}. ` +
         'Substitution will be skipped for AWS::AccountId; affected env entries will be dropped with per-key warnings.'
