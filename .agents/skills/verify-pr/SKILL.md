@@ -40,8 +40,8 @@ Run each check and report pass/fail.
      add the tests before proceeding.
 
 3. **CI status**
-   - No PR number given → `gh pr view --json number -q .number`; no PR for the
-     branch → ask for the number via `AskUserQuestion`.
+   - No PR number given → `gh pr view --json number -q .number`; no PR yet →
+     report this step and step 9 as pending, and run both once the PR exists.
    - **Check merge state first** (`gh pr view <PR> --json mergeStateStatus,mergeable`).
      On `CONFLICTING` / `DIRTY` the CI workflow will NOT fire however long you
      wait: rebase on `origin/main`, resolve, `git push --force-with-lease`. Only

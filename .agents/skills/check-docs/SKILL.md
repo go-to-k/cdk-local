@@ -10,7 +10,7 @@ per PR, at the final sha.
 
 ## Steps
 
-1. **Identify what changed**: Run `git diff main...HEAD --name-only` (or `git diff HEAD~5 --name-only` if on main) to see recently changed source files.
+1. **Identify what changed**: Run `git diff origin/main...HEAD --name-only` (or `git diff HEAD~5 --name-only` if on main) to see recently changed source files.
 
 2. **Decide whether a deep review is needed (short-circuit)**. Most internal refactors and bug fixes don't affect anything the docs describe. A deep review is required if the diff touches ANY of:
    - `src/index.ts` — public library exports
@@ -44,7 +44,7 @@ per PR, at the final sha.
    - For each issue, suggest the fix
    - If no issues found, confirm documentation is consistent
 
-6. **Fix the issues** if the user agrees, or ask for confirmation first.
+6. **Fix the issues** in the same PR.
 
 ## Important
 

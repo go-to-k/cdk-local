@@ -111,9 +111,7 @@ Then emit one dispatch block per reviewer:
     subagent_type: "pr-code-reviewer",
     description: "PR <N> code review",
     prompt: |
-      Review PR <N> (branch <branch>). Read your role definition at
-      `.claude/agents/pr-code-reviewer.md` (relative to the repo root) and
-      follow it. Review the FINAL sha; report file:line citations with severity.
+      Review PR <N> (branch <branch>). Review the FINAL sha; report file:line citations with severity.
   }
 ```
 
@@ -125,9 +123,8 @@ made explicit:
     subagent_type: "pr-code-reviewer",
     description: "PR <N> security review",
     prompt: |
-      Review PR <N> (branch <branch>) through a SECURITY lens. Read
-      `.claude/agents/pr-code-reviewer.md` and follow it, with this as the
-      load-bearing question: for every sensitive value this diff touches
+      Review PR <N> (branch <branch>) through a SECURITY lens, with
+      this as the load-bearing question: for every sensitive value this diff touches
       (credential, secret, token, signing input, env var injected into a
       container, process argv), trace it from where it is WRITTEN to EVERY
       reader — log line, console output, cache, persisted file, container env,
@@ -147,8 +144,7 @@ reviewer, so they run in parallel):
     subagent_type: "pr-spec-reviewer",
     description: "PR <N> spec compliance review",
     prompt: |
-      Review PR <N> (branch <branch>) against its spec. Read
-      `.claude/agents/pr-spec-reviewer.md` and follow it.
+      Review PR <N> (branch <branch>) against its spec.
       Spec: <design doc path, or the bodies of the issues the PR closes>
   }
 
@@ -156,8 +152,7 @@ reviewer, so they run in parallel):
     subagent_type: "pr-test-reviewer",
     description: "PR <N> test adequacy review",
     prompt: |
-      Review PR <N> (branch <branch>) for test adequacy. Read
-      `.claude/agents/pr-test-reviewer.md` and follow it.
+      Review PR <N> (branch <branch>) for test adequacy.
   }
 ```
 
