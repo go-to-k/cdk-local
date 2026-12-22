@@ -10,16 +10,10 @@ import {
   hasOptOutMarker,
 } from '../../helpers/client-construction-scan.js';
 
-/**
- *   - is explicitly opt-out (an `// sts-audit: ignore` line directly
- *     above the construction names the reason — e.g. host-side
- *     resolvers that don't accept a profile yet).
- */
-
 const here = fileURLToPath(new URL('.', import.meta.url));
 const repoRoot = join(here, '..', '..', '..');
 
-// Scan all of `src*`: a hand-kept directory list misses STS call sites.
+// Scan all of `src/**`: a hand-kept directory list misses STS call sites.
 const SCAN_ROOTS = [join(repoRoot, 'src')];
 
 
@@ -53,7 +47,6 @@ function stsBindings(source: string): string[] {
 
 
 
-/**     `sts-audit: ignore` — explicit, reasoned opt-out. */
 function findOffenders(filePath: string): { line: number; text: string }[] {
   const raw = readFileSync(filePath, 'utf-8');
   const code = blankLiterals(raw);

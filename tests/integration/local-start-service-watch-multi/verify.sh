@@ -82,7 +82,7 @@ docker network ls --filter "name=cdkl-" --format '{{.ID}}' \
 echo "==> Verifying Docker is available"
 docker version --format '{{.Server.Version}}' >/dev/null
 
-# Snapshot after the daemon check. A pull matching `cdkl-*` must precede it, or cleanup deletes a
+# Snapshot after the daemon check. A pull matching `cdkl-run-task-*` must precede it, or cleanup deletes a
 # shared image.
 integ_image_cleanup_init 'cdkl-run-task-*'
 

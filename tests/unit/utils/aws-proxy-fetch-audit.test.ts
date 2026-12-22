@@ -8,12 +8,6 @@ import {
   hasOptOutMarker,
 } from '../../helpers/client-construction-scan.js';
 
-/**
- * `// proxy-audit: ignore: <reason>` comment directly above it. Same marker
- * as the client audit: a site is either proxy-aware or it says in one line
- * why it must not be.
- */
-
 const here = fileURLToPath(new URL('.', import.meta.url));
 const repoRoot = join(here, '..', '..', '..');
 const SCAN_ROOTS = [join(repoRoot, 'src')];

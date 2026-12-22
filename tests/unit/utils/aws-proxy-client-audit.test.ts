@@ -11,7 +11,6 @@ import {
 } from '../../helpers/client-construction-scan.js';
 
 /**
- *    `// proxy-audit: ignore: <reason>` comment directly above.
  * A `// proxy-audit: ignore: <reason>` marker exempts a construction from
  * ALL THREE policies, not only from policy 1. The marker's meaning is "this
  * is not an AWS SDK client construction that reaches the network", and a

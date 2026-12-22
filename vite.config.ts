@@ -227,7 +227,7 @@ export default defineConfig({
       verify: {
         // Keep in step with what `/check` runs.
         command: 'vp run check && vp run test && vp run test:hooks && vp run build',
-        // No caching: a replayed pass would be a false green after a `.claude/hooks*` edit.
+        // No caching: a replayed pass would be a false green after a `.claude/hooks/**` edit.
         cache: false,
       },
       'test:hooks': {

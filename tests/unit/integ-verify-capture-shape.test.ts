@@ -35,23 +35,8 @@ const CANONICAL_CAPTURE_ALL = `capture_all() {
 `;
 
 const CANONICAL_INVOKE_CAPTURE = `invoke_capture() {
-  # Run cdkl invoke and return the last JSON-looking line on stdout.
-  # \`--no-pull\` skips docker pull (image already cached by step 1c) so the
-  # repeat invocations are fast.
-  #
-  # The exit status is captured EXPLICITLY (issue #577). The old shape,
-  #     \${CLI} invoke "$@" --no-pull 2>/dev/null | tail -1
-  # aborted the WHOLE script at the caller's ASSIGNMENT when cdkl exited
-  # non-zero: pipefail failed the pipeline, the command substitution failed,
-  # and \`set -e\` killed the script BEFORE the grep, before the FAIL message
-  # and before that branch's stderr re-run -- then the EXIT trap destroyed
-  # the stack, taking the evidence with it. All the operator saw was
-  # \`[verify] FAIL (exit 1) - attempting cdk destroy to clean up\`.
-  #
-  # Now a non-zero exit prints the status, the last stdout line and the
-  # captured stderr, and emits NOTHING, so the assertion still runs and its
-  # FAIL branch is actually reachable -- and a response that happened to
-  # look right never passes a failed invoke (issue #733).
+  # Capture exit status so set -e can't skip the caller's FAIL branch; a failed invoke prints no
+  # stdout.
   local out rc=0
   out="$(\${CLI} invoke "$@" --no-pull 2>"\${CDKL_STDERR}")" || rc=$?
   if [ "\${rc}" -ne 0 ]; then
