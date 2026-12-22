@@ -197,9 +197,8 @@ release-PR rule: [.claude/rules/release-flow.md](.claude/rules/release-flow.md).
   unit suite's `vitest-pool-fastforks` pool needs Node ^26.11). `vp pack`
   targets `node22` for the shipped runtime — `package.json` engines
   declares `>=22.12.0` (22.12 is the first 22.x with unflagged
-  `require(esm)` and the floor `commander@15` — the next major of the
-  `commander@14` this package ships — declares, so that bump cannot move
-  it again; go-to-k/cdk-local#722). The floor
+  `require(esm)` and the floor the shipped `commander@15` declares;
+  go-to-k/cdk-local#722). The floor
   lives in five places — `engines`, the pack target, the CI matrix, the
   docs and this file — and `tests/unit/gates/node-floor-sync.test.ts`
   pins them to one another, so move all of them in one PR.

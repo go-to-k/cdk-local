@@ -328,8 +328,8 @@ importers:
         specifier: ^1.11.1
         version: 1.11.1(@types/node@22.20.8)(@vitest/ui@5.1.2)(jsdom@31.3.0)(typescript@7.1.2)(yaml@2.9.1)
       vitest-pool-fastforks:
-        specifier: ^0.1.8
-        version: 0.1.8(vitest@5.1.2)
+        specifier: ^0.1.6
+        version: 0.1.6(vitest@5.1.2)
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
@@ -2343,8 +2343,8 @@ packages:
       playwright:
         optional: true
 
-  vitest-pool-fastforks@0.1.8:
-    resolution: {integrity: sha512-jtg3tZLkS11QVmkOVccShBUbI4/wLM4KY0axQ6XPEH1/3UqVmK/zCrCXUsjeKLh0w9DZNxdeULMB3u2QORPShQ==}
+  vitest-pool-fastforks@0.1.6:
+    resolution: {integrity: sha512-HUjwmP2vQZjjqFohjalpu4tfXh5ddahY90zGdrV/7KLow3uf2EiKIzik/BGc2MRpV79xGkyULcTNIyjxrrR2Og==}
     engines: {node: '>=20'}
     peerDependencies:
       vitest: '>=4.0.10 <6.0.0'
@@ -4492,7 +4492,7 @@ snapshots:
       - vue-tsc
       - yaml
 
-  vitest-pool-fastforks@0.1.8(vitest@5.1.2):
+  vitest-pool-fastforks@0.1.6(vitest@5.1.2):
     dependencies:
       vitest: 5.1.2(@types/node@22.20.8)(@vitest/browser-preview@5.1.2)(@vitest/ui@5.1.2)(@voidzero-dev/vite-plus-core@8.4.4001(@types/node@22.20.8)(typescript@7.1.2)(yaml@2.9.1))(jsdom@31.3.0)
 
