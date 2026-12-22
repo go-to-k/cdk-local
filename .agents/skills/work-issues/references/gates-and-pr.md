@@ -11,9 +11,9 @@ vp run verify        # = check (typecheck + lint + format) + test + test:hooks +
 `test:hooks` is a separate task from `vp run test`; stopping short of it
 reports green on a suite it does not cover.
 
-All green, then run `/check` (and `/check-docs` if the diff touches docs) —
-**recommended, nothing enforces them**. Commit (conventional-commit prefix),
-push, open the PR with `Closes #<n>`.
+All green, then run `/check`, commit (conventional-commit prefix), and run
+`/check-docs` once at the final sha when the diff touches `src/` or docs —
+**recommended, nothing enforces them**. Push, open the PR with `Closes #<n>`.
 
 The MECHANICAL merge conditions are the `main` ruleset's required status
 checks (enumerated in `.claude/rules/hooks.md`) and a fresh `integ` marker, set

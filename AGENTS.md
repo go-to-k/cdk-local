@@ -323,7 +323,7 @@ release-PR rule: [.claude/rules/release-flow.md](.claude/rules/release-flow.md).
   sensitive value from WRITE to every READER (persist, replay, log, display,
   export).
 
-- **Before merging ANY PR: CI must be green.** The ruleset gates on FOUR
+- **Before merging ANY PR: CI must be green.** The ruleset gates on FIVE
   named contexts ([.claude/rules/hooks.md](.claude/rules/hooks.md)), so a red
   check OUTSIDE that set does not block the merge — read `gh pr checks <N>` in
   full rather than trusting the button. Wait with

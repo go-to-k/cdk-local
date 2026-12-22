@@ -6,9 +6,8 @@ argument-hint: "[PR-number]"
 
 # PR Readiness Verification
 
-**Under Codex**: `AskUserQuestion` is Codex's `request_user_input` tool where
-offered, else numbered options ending the turn, then wait for the answer. A
-reviewer is `spawn_agent` with `agent_type` = its `.codex/agents/` name.
+**Under Codex**: a reviewer is `spawn_agent` with `agent_type` = its
+`.codex/agents/` name.
 
 Recommended heavy pre-merge pass — before creating or merging a PR, not before
 every commit (`/check` covers that). It sets no marker and blocks nothing; the
@@ -40,8 +39,8 @@ Run each check and report pass/fail.
      add the tests before proceeding.
 
 3. **CI status**
-   - No PR number given → `gh pr view --json number -q .number`; no PR for the
-     branch → ask for the number via `AskUserQuestion`.
+   - No PR number given → `gh pr view --json number -q .number`; no PR yet →
+     report steps 3, 9, 12 and 13 as pending, and run them once the PR exists.
    - **Check merge state first** (`gh pr view <PR> --json mergeStateStatus,mergeable`).
      On `CONFLICTING` / `DIRTY` the CI workflow will NOT fire however long you
      wait: rebase on `origin/main`, resolve, `git push --force-with-lease`. Only
@@ -159,7 +158,7 @@ Run each check and report pass/fail.
     referenced from this PR's; **(c) won't-do** — the PR body or a comment
     names the nit and why shipping as-is is right.
 
-13. **PR title + body freshness** (skip if no PR exists yet). Follow-up commits
+13. **PR title + body freshness** (pending until the PR exists). Follow-up commits
     stale both.
     - Title: confirm it still describes the union of commits on the branch;
       update with `gh api -X PATCH repos/{owner}/{repo}/pulls/{number}
@@ -174,6 +173,7 @@ Run each check and report pass/fail.
 ## Output
 
 Report a two-column table, one row per check above in checklist order, each
-pass / fail or `n-a` for a scope the diff does not touch. If all pass, confirm
+pass / fail, `n-a` for a scope the diff does not touch, or `pending` for a step
+waiting for the PR (never a pass). If all pass and none is pending, confirm
 "PR is ready to merge"; otherwise list the issues to fix. Then commit and push
 anything this run changed, so the remote branch matches what you verified.
