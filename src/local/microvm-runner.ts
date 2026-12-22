@@ -33,27 +33,15 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-/** The default deadline of the `/terminate` hook when `TerminateTimeoutInSeconds` is unset. */
 export const DEFAULT_TERMINATE_HOOK_TIMEOUT_MS = 10_000;
 
-/**
- * The deterministic local tag of a MicroVM image, keyed by its code asset's
- * hash and the build platform (#1038), so builds for two architectures never
- * share a tag.
- */
 export function microvmImageTag(artifact: MicrovmCodeArtifact, platform?: string): string {
   return `${getEmbedConfig().resourceNamePrefix}-microvm-${artifact.assetHash.slice(0, 16).toLowerCase()}${platformTagSuffix(platform)}`;
 }
 
-/**
- * `docker build` the code artifact's root `Dockerfile` for `platform` — the
- * step Lambda runs on its managed base image — through the same builder every
- * asset build goes through. The artifact's directory is its own build context.
- */
 export async function buildMicrovmImage(opts: {
   artifact: MicrovmCodeArtifact;
   platform: string | undefined;
-  /** `--no-build-cache`: build with `--no-cache`. */
   noCache: boolean;
 }): Promise<string> {
   const tag = microvmImageTag(opts.artifact, opts.platform);
@@ -83,7 +71,6 @@ export async function buildMicrovmImage(opts: {
   return tag;
 }
 
-/** The container ports an image `EXPOSE`s (`docker image inspect`). Empty when it cannot be read. */
 export async function readExposedPorts(image: string): Promise<number[]> {
   try {
     const { stdout } = await execFileAsync(getDockerCmd(), [
@@ -104,11 +91,6 @@ export async function readExposedPorts(image: string): Promise<number[]> {
   }
 }
 
-/**
- * The container ports a MicroVM's container publishes: 8080 (the default
- * ingress) first, then `Hooks.Port`, the image's `EXPOSE` ports and every
- * `--proxy-port`, de-duplicated. The front door can route only to these.
- */
 export function planMicrovmPorts(
   hooksPort: number | undefined,
   exposed: readonly number[],
@@ -121,7 +103,6 @@ export function planMicrovmPorts(
   return out;
 }
 
-/** `docker pause` / `docker unpause`. */
 export async function setContainerPaused(containerId: string, paused: boolean): Promise<void> {
   try {
     await execFileAsync(getDockerCmd(), [paused ? 'pause' : 'unpause', containerId]);
@@ -134,7 +115,6 @@ export async function setContainerPaused(containerId: string, paused: boolean): 
   }
 }
 
-/** Seams for {@link LocalMicrovm}, injectable in unit tests. */
 export interface LocalMicrovmDeps {
   setPaused: (containerId: string, paused: boolean) => Promise<void>;
   remove: (containerId: string) => Promise<void>;
@@ -143,36 +123,23 @@ export interface LocalMicrovmDeps {
   isAlive?: () => Promise<boolean>;
 }
 
-/** Options for {@link LocalMicrovm}. */
 export interface LocalMicrovmOptions {
   microvmId: string;
   containerId: string;
-  /** Container port -> the host endpoint it is published on. */
   ports: ReadonlyMap<number, HookEndpoint>;
   config: MicrovmImageConfig;
-  /** `--timeout`: the default deadline of every hook without its own `TimeoutInSeconds`. */
   timeoutMs: number;
-  /** Called once the MicroVM reached `terminated` (its container is removed). */
   onTerminated?: (vm: LocalMicrovm) => void;
 }
 
 const defaultDeps: LocalMicrovmDeps = { setPaused: setContainerPaused, remove: removeContainer };
 
-/**
- * One local MicroVM: a container plus the lifecycle the service drives on it.
- * `boot()` runs the image-build hooks (`/ready`, then `/validate` — on the SAME
- * container, there being no snapshot to start a fresh one from) and `/run`;
- * the control actions run `/suspend` + `docker pause`, `docker unpause` +
- * `/resume`, and `/terminate` + container removal. A hook that is not
- * `ENABLED` is skipped, as in the cloud.
- */
 export class LocalMicrovm implements MicrovmProxyTarget {
   readonly microvmId: string;
   readonly containerId: string;
   private current: MicrovmState | 'booting' = 'booting';
   private resuming: Promise<void> | undefined;
   private suspending: Promise<void> | undefined;
-  /** Whether the container is `docker pause`d right now. */
   private paused = false;
   private terminating: Promise<void> | undefined;
   private readonly opts: LocalMicrovmOptions;
@@ -186,7 +153,6 @@ export class LocalMicrovm implements MicrovmProxyTarget {
   }
 
   state(): MicrovmState {
-    // Not yet RUNNING reads as `resuming` to the front door, which is not started then anyway.
     return this.current === 'booting' ? 'resuming' : this.current;
   }
 
@@ -220,7 +186,6 @@ export class LocalMicrovm implements MicrovmProxyTarget {
     return hook === 'terminate' ? DEFAULT_TERMINATE_HOOK_TIMEOUT_MS : this.opts.timeoutMs;
   }
 
-  /** The hook seams, with the container liveness check when one is wired. */
   private hookDeps(): MicrovmHookDeps {
     return {
       ...(this.deps.hooks ?? defaultHookDeps),
@@ -241,12 +206,6 @@ export class LocalMicrovm implements MicrovmProxyTarget {
     return true;
   }
 
-  /**
-   * Bring the MicroVM to RUNNING: `/ready` (503 retried; without it, wait for
-   * the app to answer HTTP), `/validate` (503 retried), then `/run` with the
-   * `{ microvmId, runHookPayload }` body. Throws on the first failure; the
-   * caller removes the container.
-   */
   async boot(runHookPayload: string | undefined): Promise<void> {
     const { hooks } = this.opts.config;
     const deps = this.hookDeps();
@@ -280,21 +239,15 @@ export class LocalMicrovm implements MicrovmProxyTarget {
       this.log(`/validate hook answered 200 after ${attempts} attempt(s)`);
     }
     await this.runtimeHook('run', runHookBody(this.microvmId, runHookPayload));
-    // A terminate() that started meanwhile owns the state from here on.
     if (this.current === 'booting') this.current = 'running';
   }
 
-  /** `docker pause` / `unpause`, recording what the container really is now. */
   private async setPaused(paused: boolean): Promise<void> {
     await this.deps.setPaused(this.containerId, paused);
     this.paused = paused;
   }
 
-  /**
-   * Suspend a running MicroVM: `/suspend`, then `docker pause`. A failure of
-   * either leaves it RUNNING (unpaused). Every state write on completion is
-   * guarded: a terminate() that started meanwhile keeps its own state.
-   */
+  /** Guard every state write on completion: a concurrent terminate() keeps its own state. */
   suspend(): Promise<void> {
     if (this.current !== 'running') {
       return Promise.reject(
@@ -322,16 +275,9 @@ export class LocalMicrovm implements MicrovmProxyTarget {
     return this.suspending;
   }
 
-  /**
-   * Resume a suspended MicroVM: `docker unpause`, then `/resume`; traffic is
-   * accepted once it answers 200. Concurrent callers (auto-resumed requests)
-   * share one resume, and a resume asked for while a suspend is in flight
-   * waits for that suspend first. A failure leaves it SUSPENDED (re-paused).
-   */
   resume(): Promise<void> {
     if (this.current === 'resuming' && this.resuming) return this.resuming;
     if (this.current === 'suspending' && this.suspending) {
-      // A failed suspend leaves the MicroVM running: nothing to resume then.
       return this.suspending.then(
         () => this.resume(),
         () => undefined
@@ -351,7 +297,6 @@ export class LocalMicrovm implements MicrovmProxyTarget {
         try {
           await this.runtimeHook('resume');
         } catch (err) {
-          // The /resume hook failed: back to SUSPENDED, as the cloud keeps it there.
           if (this.current === 'resuming') await this.setPaused(true).catch(() => undefined);
           throw err;
         }
@@ -369,13 +314,7 @@ export class LocalMicrovm implements MicrovmProxyTarget {
     return this.resuming;
   }
 
-  /**
-   * Terminate: wait for an in-flight suspend / resume, unpause a paused
-   * container (so `/terminate` cannot hang against frozen processes), call
-   * `/terminate` (a failure or timeout is reported, not fatal — the container
-   * is removed either way), then remove the container. Idempotent: every
-   * caller awaits the same termination.
-   */
+  /** Unpause before `/terminate`, or the hook hangs against frozen processes. */
   terminate(): Promise<void> {
     this.terminating ??= (async () => {
       const wasBooting = this.current === 'booting';

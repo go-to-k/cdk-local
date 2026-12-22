@@ -90,25 +90,11 @@ import {
   type LocalInvokeAgentCoreOptions,
 } from './local-invoke-agentcore.js';
 
-/**
- * Options for `cdkl start-agentcore`. A superset of the single-shot
- * `invoke-agentcore` options (so the shared boot / env / auth / image helpers
- * can be reused verbatim) plus the serve bind controls. The invoke-only fields
- * (`--ws` / `--event` / `--event-stdin`) are absent — this command never
- * single-shots; it keeps the container warm and serves its contract. `--sigv4`
- * IS accepted (issue #454): it signs each forwarded request, the serve
- * counterpart of invoke's single-shot signing.
- */
 interface LocalStartAgentCoreOptions extends LocalInvokeAgentCoreOptions {
-  /** Serve bind port (`--port`, default 0 = OS-assigned). */
   port: number;
-  /** Serve bind host (`--host`, default 127.0.0.1). */
   host: string;
 }
 
-/**
- * Parser for `--port <n>`. Accepts 0 (OS-assigned) through 65535.
- */
 function parsePort(raw: string): number {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0 || n > 65535) {
@@ -117,38 +103,14 @@ function parsePort(raw: string): number {
   return n;
 }
 
-/**
- * How `cdkl start-agentcore` serves a warm container for a given runtime
- * protocol. The HTTP serve proxy is protocol-agnostic — only the published
- * container port, the routing table, the `/ws`-attach decision, and the
- * readiness probe differ per protocol. Exported so a unit test can lock the
- * per-protocol mapping without the Docker pipeline.
- */
 export interface AgentCoreServePlan {
-  /**
-   * Container port the host port maps to (`runDetached.containerPort`), or
-   * `undefined` to use the default 8080 (HTTP / AGUI).
-   */
   containerPort: number | undefined;
-  /** Human label for the boot log (`<port>` or `<port><path>`). */
   containerPortLabel: string;
-  /** `{method, path}` pairs the serve forwards to the warm container. */
   routes: AgentCoreServeRoute[];
-  /** Whether to attach the `/ws` bridge (HTTP / AGUI only). */
   attachWs: boolean;
-  /**
-   * Path for the post-boot HTTP readiness probe (MCP / A2A, which have no
-   * `GET /ping`), or `undefined` to use the `GET /ping` wait (HTTP / AGUI).
-   */
   readyPath: string | undefined;
 }
 
-/**
- * Map a resolved runtime's protocol to its warm-serve plan. All four protocols
- * are served (issue #454): HTTP / AGUI on 8080 (`POST /invocations` + `GET
- * /ping` + the `/ws` bridge), MCP on 8000 (`POST /mcp`), A2A on 9000
- * (`POST /`). MCP / A2A are pure request/response pass-through with no `/ws`.
- */
 export function resolveAgentCoreServePlan(protocol: string): AgentCoreServePlan {
   if (protocol === AGENTCORE_MCP_PROTOCOL) {
     return {
@@ -168,8 +130,6 @@ export function resolveAgentCoreServePlan(protocol: string): AgentCoreServePlan 
       readyPath: A2A_PATH,
     };
   }
-  // HTTP / AGUI: 8080, the default routes (POST /invocations + GET /ping) +
-  // the /ws bridge, GET /ping readiness.
   return {
     containerPort: undefined,
     containerPortLabel: '8080',
@@ -182,37 +142,14 @@ export function resolveAgentCoreServePlan(protocol: string): AgentCoreServePlan 
   };
 }
 
-/**
- * `cdkl start-agentcore <target>` — boot a Bedrock AgentCore Runtime container
- * locally ONCE, keep it warm, and serve its native contract on one host port
- * until SIGINT / SIGTERM, so a client can hit the agent repeatedly against the
- * SAME warm container (issue #454).
- *
- * All four protocols are served (the proxy is protocol-agnostic; only the
- * routing + readiness differ per {@link resolveAgentCoreServePlan}):
- *  - HTTP / AGUI (8080): `POST /invocations` + `GET /ping`, plus the
- *    bidirectional `/ws` endpoint behind a host bridge. The `/ws` upgrade
- *    requires the session-id (and, under a `customJwtAuthorizer`,
- *    `Authorization`) header a browser `WebSocket` cannot set, so the bridge
- *    accepts a header-less client and injects those headers on the container
- *    leg.
- *  - MCP (8000): `POST /mcp`. A2A (9000): `POST /`. No `/ws` — pure
- *    request/response pass-through (the client drives the handshake).
- *
- * The container is booted once via the SAME image / env / auth resolution as
- * `cdkl invoke-agentcore`; the process then blocks until SIGINT / SIGTERM,
- * tearing down the serve and the container.
- */
 async function localStartAgentCoreCommand(
   target: string | undefined,
   options: LocalStartAgentCoreOptions,
   extraStateProviders: ExtraStateProviders | undefined,
   hostSynthesizer?: CdkAppSynthesizer
 ): Promise<void> {
-  // #972: the shutdown handlers are armed before synth, so a boot step can
-  // fail while a signal's teardown is still running (a ^C reaches the synth /
-  // build child too). Join that teardown before the error exits the process,
-  // or the exit cuts it short; a boot failure with no signal tears down too.
+  // Signal handlers are armed before synth: a boot failure must join any running teardown before
+  // exiting, or the exit cuts it short.
   let boot:
     | { teardown: () => Promise<void>; detachSignals: () => void; signalled: () => boolean }
     | undefined;
@@ -223,11 +160,8 @@ async function localStartAgentCoreCommand(
   } catch (err) {
     if (boot) {
       await boot.teardown().catch(() => undefined);
-      // A signal's shutdown owns the exit (130 / 143): never race it with
-      // this error's exit 1.
+      // A signal's shutdown owns the exit code (130 / 143): never race it with exit 1.
       if (boot.signalled()) await new Promise<never>(() => undefined);
-      // An embedding host keeps running after a failed boot: leave no
-      // listener behind (the CLI exits anyway).
       boot.detachSignals();
     }
     throw err;
@@ -254,32 +188,22 @@ async function serveAgentCore(
   let profileCredsFile: ProfileCredentialsFile | undefined;
   let stateProvider: LocalStateProvider | undefined;
   let watcher: FileWatcher | undefined;
-  // Serializes + coalesces --watch reload firings (#882); teardown cancels the
-  // pending one and waits for the in-flight one, so its container becomes the
-  // one teardown removes instead of racing teardown to leave an orphan behind.
   let reloadQueue: ReloadQueue | undefined;
   let shuttingDown = false;
   let tornDown = false;
 
-  // #972: the boot `docker run` in flight when a signal lands (its id is not
-  // known yet) and a refusal of a boot run after the teardown began. A
-  // `--watch` reload's run is covered by `stopWatchReloads`, which waits for it.
   const startGuard = createContainerStartGuard({
     cancelledCode: 'LOCAL_START_AGENTCORE_CANCELLED',
   });
 
-  // Memoized: a boot failure racing a signal awaits the SAME teardown instead
-  // of returning early while the first one is still removing the container.
+  // Memoized so a boot failure racing a signal awaits the same teardown.
   let teardownPromise: Promise<void> | undefined;
   const teardown = (): Promise<void> => (teardownPromise ??= doTeardown());
   const doTeardown = async (): Promise<void> => {
     tornDown = true;
-    // Before the first await: no boot run may start once this has looked.
+    // Must precede the first await: no boot `docker run` may start after this check.
     const pendingContainer = startGuard.stop();
-    // Close the watcher, drop the pending reload, and let the in-flight one
-    // finish its current docker op (its internal tornDown checks stop it
-    // proceeding to a fresh container), so `containerId` points at the live
-    // container teardown removes.
+    // Await the in-flight reload so `containerId` names the live container that teardown removes.
     await stopWatchReloads({
       watcher,
       queue: reloadQueue,
@@ -314,26 +238,20 @@ async function serveAgentCore(
       try {
         stateProvider.dispose();
       } catch {
-        /* best-effort */
+        /** best-effort */
       }
     }
     if (profileCredsFile) {
       try {
         await profileCredsFile.dispose();
       } catch {
-        /* best-effort */
+        /** best-effort */
       }
     }
   };
 
-  // Wire the shutdown handlers NOW — before synth, the image build and the
-  // `docker run` (#972) — so a SIGINT / SIGTERM arriving at any point of the
-  // boot tears down whatever was already started instead of orphaning it (a
-  // signal before anything exists still exits 130 / 143). `teardown` is
-  // null-safe (the server may not exist yet) and memoized, so a boot-error
-  // path and a racing signal share one teardown.
-  // #882: a second signal waits for the teardown; a third force-exits (the
-  // teardown now waits for an in-flight reload, which can be a slow build).
+  // Arm signal handlers before synth, image build and `docker run`, so a signal at any boot step
+  // leaves no orphan.
   const shutdown = createShutdownSignalHandler({
     cleanup: async () => {
       shuttingDown = true;
@@ -408,15 +326,13 @@ async function serveAgentCore(
   });
 
   const candidate = pickAgentCoreCandidateStack(resolvedTarget, stacks);
-  // Before the state read, so a host refusal (a failed lookup) is not masked by a
-  // state error; the resolver below normally lands on this same stack.
+  // Check before the state read, so a state error does not mask a host refusal.
   if (candidate) checkSelectedStacks?.([candidate.stackName]);
   stateProvider = createLocalStateProvider(
     options,
     candidate?.stackName ?? '',
     await resolveCfnFallbackRegion(options, candidate?.region),
     extraStateProviders,
-    // Mixed mode: names resolve by this runtime's own exceptions.
     { workload: agentCoreTargetWorkload(resolvedTarget, stacks) }
   );
   const { context: imageContext, loaded: loadedState } =
@@ -432,23 +348,8 @@ async function serveAgentCore(
     `Target: ${displayStackName(`${resolved.stack.stackName}/${resolved.logicalId}`)} (${resolved.protocol})`
   );
 
-  // Protocol -> warm-serve plan (container port + routes + /ws-attach +
-  // readiness). All four protocols are served (issue #454).
   const plan = resolveAgentCoreServePlan(resolved.protocol);
 
-  // Inbound auth (issue #454). Unlike single-shot invoke-agentcore (which
-  // validates the --bearer-token ONCE at boot), the warm serve verifies the
-  // CALLER's token PER REQUEST against the customJwtAuthorizer (as the cloud
-  // does). Resolve the strategy before any Docker work:
-  //  - customJwtAuthorizer => a per-request authCheck gates each POST contract
-  //    request (401 missing / 403 invalid); the --bearer-token (if any) is the
-  //    default injected when the inbound request carries none.
-  //  - else --sigv4 => resolve the SigV4 signing context (creds + region; same
-  //    resolution as invoke-agentcore) and sign each forwarded POST.
-  //  - else => forward the --bearer-token verbatim (pass-through), if given.
-  // The conflict / region / creds checks live in resolveAgentCoreSigV4Context
-  // (shared with invoke); it returns undefined when --sigv4 is off or an
-  // authorizer is declared (the JWT path wins, warns).
   const sigv4Context = await resolveAgentCoreSigV4Context(
     options,
     resolved,
@@ -463,13 +364,10 @@ async function serveAgentCore(
     );
   }
 
-  // Resolve a fromS3 bundle's intrinsic bucket before the image step.
   await resolveFromS3BucketIntrinsic(resolved, stateProvider, loadedState, imageContext, options);
 
-  // One platform for the image build AND `docker run` (#1037).
   const platform = resolveAgentCoreBootPlatform(options, resolved);
-  // The platform of the LIVE container: a `--watch` soft reload keeps the
-  // container, so a changed platform forces a rebuild instead (#1037).
+  // A `--watch` soft reload keeps the container, so a changed platform must force a rebuild.
   let livePlatform = platform;
   const image = await resolveAgentCoreImage(
     resolved,
@@ -488,13 +386,9 @@ async function serveAgentCore(
     imageContext
   );
 
-  // Mutable: a `--watch` rebuild rotates the warm container to a NEW host port
-  // (the signRequest closure + the reload watcher read this live).
   let containerHostPort = await pickFreePort();
   const containerHost = options.containerHost;
-  // Stable `cdkl-`-prefixed name so the orphan sweep (`docker ps --filter
-  // name=cdkl-`) used by `/cleanup` + `/run-integ` finds this long-lived
-  // container if the process is killed before teardown.
+  // Keep the resource-name prefix: the `docker ps --filter name=cdkl-` orphan sweep relies on it.
   const containerName = `${getEmbedConfig().resourceNamePrefix}-agentcore-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   logger.info(
     `Starting agent container (image=${image}, port=${containerHostPort} -> ${plan.containerPortLabel})...`
@@ -511,7 +405,6 @@ async function serveAgentCore(
         host: containerHost,
         platform,
         name: containerName,
-        // MCP / A2A publish the host port to 8000 / 9000 (HTTP / AGUI -> 8080).
         ...(plan.containerPort !== undefined && { containerPort: plan.containerPort }),
         ...(sensitiveEnvKeys.size > 0 && { sensitiveEnvKeys }),
       }),
@@ -519,11 +412,7 @@ async function serveAgentCore(
   );
   stopLogs = streamLogs(containerId);
 
-  // A failure in the post-boot setup (readiness wait or server bind) must stop
-  // the booted container before rethrowing.
   try {
-    // HTTP / AGUI wait on GET /ping; MCP / A2A (no /ping) wait on an HTTP
-    // response to the protocol path.
     if (plan.readyPath === undefined) {
       await waitForAgentCorePing(containerHost, containerHostPort, options.timeout);
     } else {
@@ -534,9 +423,6 @@ async function serveAgentCore(
         options.timeout
       );
     }
-    // --sigv4: sign each forwarded POST against the warm container's host:port
-    // (built here, now that the port is known). Reuses the boot-resolved
-    // credentials + region from resolveAgentCoreSigV4Context.
     const signRequest: AgentCoreServeSignRequest | undefined =
       authPlan.sign && sigv4Context
         ? async ({ method, path, body, sessionId }) => {
@@ -546,8 +432,8 @@ async function serveAgentCore(
               host: containerHost,
               port: containerHostPort,
               path,
-              // Pass the raw Buffer (not a re-encoded string) so the signature
-              // commits to the exact bytes the proxy forwards.
+              // Sign the raw Buffer, not a re-encoded string: the signature must match the
+              // forwarded bytes.
               body,
               sessionId,
               method,
@@ -579,13 +465,8 @@ async function serveAgentCore(
     throw err;
   }
 
-  // Ready lines. For HTTP / AGUI the warm container serves its HTTP contract
-  // (POST /invocations + GET /ping) AND the /ws bridge on one port; the
-  // `Server listening on ws://...` line is kept VERBATIM so studio's
-  // serve-manager readyRe still captures the ws:// endpoint for its WebSocket
-  // console, and the HTTP line points humans / curl at the request endpoints.
-  // MCP / A2A have no /ws, so they print the http:// listen line + the protocol
-  // contract path instead.
+  // Keep the `Server listening on ws://...` line verbatim: studio's serve-manager readyRe matches
+  // it.
   if (server.wsUrl) {
     logger.info(
       `Server listening on ${server.wsUrl}  (${displayIdent(resolved.logicalId)} (AgentCore WebSocket))`
@@ -601,26 +482,11 @@ async function serveAgentCore(
   }
   logger.info('Press ^C to shut down.');
 
-  // --watch (issue #454, slice 4b). Re-synth + reload the warm container in
-  // place on a CDK source change, keeping the HOST serve UP — only the
-  // container rotates (like start-service: the front-door stays, the replicas
-  // roll). A per-firing classifier (shared with invoke-agentcore --ws --watch
-  // + the ECS serves) picks rebuild vs soft-reload; a rebuild boots a fresh
-  // container on a NEW port and re-points the serve via `server.setContainerPort`
-  // (the proxy reads the port live per request, the /ws bridge per upgrade), a
-  // soft-reload `docker cp` + `docker restart`s the SAME container (port
-  // preserved). The forever-promise below is serve-level, so a per-container
-  // teardown during reload never unblocks it.
   if (options.watch) {
     const cdkOutDir = options.output;
     const assetLoader = new AssetManifestLoader();
-    // The CURRENTLY-RUNNING container's asset hash, captured at boot BEFORE any
-    // reload re-synths over cdk.out. The classifier compares it against the
-    // freshly-synthed hash to pick soft-reload (hash flipped: a real source
-    // edit) vs rebuild (unchanged: a CDK construct / unrelated edit). It must be
-    // captured here — deriving it at reload time would read the post-re-synth
-    // manifest and always match the new hash (no flip ever detected). Updated
-    // after each successful reload.
+    // Capture the asset hash before any reload re-synths cdk.out, or the old and new hashes always
+    // match.
     let currentAssetHash = await deriveOldAssetHash({
       resolvedTarget,
       resolved,
@@ -649,29 +515,18 @@ async function serveAgentCore(
     );
     reloadQueue = createReloadQueue({
       run: async (changedPaths) => {
-        // A reload firing queued before shutdown must not start fresh Docker
-        // work — teardown awaits this chain, so bailing here keeps it from
-        // booting an orphan container the shutdown can't see.
         if (tornDown || shuttingDown) return;
-        // Re-synth + re-resolve the runtime FRESH (so the asset context reads
-        // the NEW hash — the boot `resolved`'s containerUri / codeAssetHash is
-        // stale after an edit, and with >1 docker asset the single-asset
-        // fallback cannot save it). Then classify rebuild vs soft-reload by
-        // comparing the boot/last-reloaded hash against the fresh one. A synth
-        // / classify failure skips this change — a reload cannot proceed
-        // without a fresh synth.
+        // Re-resolve from the fresh synth: the boot `resolved` asset hash and container URI are
+        // stale after an edit.
         let freshStacks: StackInfo[];
         let freshResolved: ReturnType<typeof resolveAgentCoreTarget>;
         let freshLoaded: Awaited<ReturnType<typeof buildAgentCoreImageContext>>['loaded'];
         let freshImageContext: Awaited<ReturnType<typeof buildAgentCoreImageContext>>['context'];
         let verdict: ReloadVerdict;
-        // The freshly-synthed asset hash (carried out of the try so the
-        // post-reload bookkeeping can advance `currentAssetHash`).
         let nextAssetHash = currentAssetHash;
         try {
           const synthRes = await synthesizer.synthesize(synthOpts);
           freshStacks = synthRes.stacks;
-          // The served runtime's stack, before the state read below.
           synthRes.checkSelectedStacks?.([resolved.stack.stackName]);
           const freshCandidate = pickAgentCoreCandidateStack(resolvedTarget, freshStacks);
           const ctx =
@@ -715,8 +570,6 @@ async function serveAgentCore(
           return;
         }
 
-        // Shutdown may have raced the (slow) synth above — bail before any
-        // container mutation so teardown's container removal is the last word.
         if (tornDown || shuttingDown) return;
 
         try {
@@ -734,16 +587,11 @@ async function serveAgentCore(
                 `container ID + host port preserved).`
             );
           } else {
-            // Rebuild: tear down the OLD container, build + run a fresh one on
-            // a NEW port (reusing the fresh resolution above — inbound auth is
-            // NOT re-resolved; the bearer / discovery URL / sigv4 context is
-            // stable across a source edit), and re-point the still-listening
-            // serve at it.
             if (stopLogs) {
               try {
                 stopLogs();
               } catch {
-                /* best-effort */
+                /** best-effort */
               }
               stopLogs = undefined;
             }
@@ -751,7 +599,6 @@ async function serveAgentCore(
               await removeContainer(containerId);
               containerId = undefined;
             }
-            // Re-resolved against the new synth: an edited Architecture is followed.
             const newPlatform = resolveAgentCoreBootPlatform(options, freshResolved);
             const newImage = await resolveAgentCoreImage(
               freshResolved,
@@ -769,8 +616,6 @@ async function serveAgentCore(
               freshLoaded,
               freshImageContext
             );
-            // #882: shutdown raced the image build above — start no container
-            // after it (teardown removes the one it knows about).
             if (tornDown || shuttingDown) return;
             const newPort = await pickFreePort();
             const newName = `${getEmbedConfig().resourceNamePrefix}-agentcore-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
@@ -793,21 +638,14 @@ async function serveAgentCore(
             stopLogs = streamLogs(containerId);
             containerHostPort = newPort;
             await waitReady(newPort);
-            // Re-point the live serve at the new container (proxy + /ws bridge
-            // read the port live); the OLD container is already gone.
             server?.setContainerPort(newPort);
             logger.info(
               `Reload: rebuilt the agent container; serve re-pointed to port ${newPort}.`
             );
           }
-          // The freshly-synthed asset is now the live one — the next edit
-          // compares against its hash.
           currentAssetHash = nextAssetHash;
           logger.info('Reload complete.');
         } catch (err) {
-          // A reload failure keeps the serve up against whatever container is
-          // currently live (a soft-reload leaves the old one; a rebuild that
-          // failed mid-flight may have torn it down — the next edit retries).
           logger.error(
             `Reload failed: ${err instanceof Error ? err.message : String(err)}. ` +
               `The serve stays up; edit + save again to retry.`
@@ -826,29 +664,15 @@ async function serveAgentCore(
     });
   }
 
-  // Block forever — signal handlers exit the process. Serve-level (NOT tied to
-  // any per-container controller), so a reload's container teardown never
-  // unblocks it and tears the serve down.
   await new Promise<never>(() => undefined);
 }
 
 export interface CreateLocalStartAgentCoreCommandOptions {
   extraStateProviders?: ExtraStateProviders;
-  /** Synthesizes the CDK app in place of the built-in toolkit-lib one. */
   synthesizer?: CdkAppSynthesizer;
-  /** Embed-time branding overrides for a host wrapping this factory. */
   embedConfig?: CdkLocalEmbedConfig;
 }
 
-/**
- * `cdkl start-agentcore <target>` — long-running warm serve for a Bedrock
- * AgentCore Runtime. Boots the container once and serves its native contract on
- * one host port: HTTP / AGUI get `POST /invocations` + `GET /ping` plus the
- * `/ws` bridge (which injects the session-id / Authorization upgrade headers a
- * browser `WebSocket` cannot set), MCP gets `POST /mcp`, A2A gets `POST /`. The
- * serve counterpart of the single-shot `cdkl invoke-agentcore`; the studio
- * `agentcore-ws` serve kind spawns this command.
- */
 export function createLocalStartAgentCoreCommand(
   opts: CreateLocalStartAgentCoreCommandOptions = {}
 ): Command {
@@ -886,13 +710,6 @@ export function createLocalStartAgentCoreCommand(
   return cmd;
 }
 
-/**
- * Register the option block `cdkl start-agentcore` adds on top of the shared
- * common / app / context helpers. Shared with any host CLI (e.g. cdkd's
- * `local start-agentcore`) wrapping this factory, so adding or renaming a
- * `start-agentcore`-only flag here propagates without duplicate
- * `.addOption(...)` blocks. Chainable: returns `cmd`.
- */
 export function addStartAgentCoreSpecificOptions(cmd: Command): Command {
   addAwsEndpointOptions(cmd);
   return cmd

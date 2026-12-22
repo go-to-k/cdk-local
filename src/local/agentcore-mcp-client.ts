@@ -1,68 +1,29 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { formatAuthority } from '../utils/url-authority.js';
 
-/**
- * Client for the Bedrock AgentCore Runtime MCP protocol contract.
- *
- * An MCP-protocol AgentCore Runtime container listens on `0.0.0.0:8000` and
- * serves the Model Context Protocol over **Streamable HTTP** at `POST /mcp`
- * (no `GET /ping` — unlike the HTTP protocol). Each JSON-RPC message is its
- * own POST. `cdkl invoke-agentcore` performs the minimal session lifecycle:
- *
- *   1. `initialize`            — negotiate; the server MAY return an
- *                                `Mcp-Session-Id` header to echo thereafter.
- *   2. `notifications/initialized` — required before any request (202, no body).
- *   3. one request             — `tools/list` by default, or the method/params
- *                                from `--event` (e.g. `tools/call`).
- *
- * Talking to the local container is **vanilla MCP**: the
- * `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header and the inbound OAuth
- * bearer are AgentCore managed-plane concerns the front door maps to MCP's own
- * `Mcp-Session-Id`, so a direct local client does not send them.
- */
-
-/** Container port an MCP-protocol AgentCore Runtime listens on. */
 export const MCP_CONTAINER_PORT = 8000;
-/** HTTP path of the MCP Streamable-HTTP endpoint. */
 export const MCP_PATH = '/mcp';
-/** MCP protocol version this client negotiates. */
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 const SESSION_ID_HEADER = 'mcp-session-id';
 const PROTOCOL_VERSION_HEADER = 'MCP-Protocol-Version';
 
-/** A JSON-RPC request to send after the handshake (id + jsonrpc are added). */
 export interface McpJsonRpcRequest {
   method: string;
   params?: unknown;
 }
 
 export interface McpInvokeResult {
-  /** True when the JSON-RPC response carried no top-level `error`. */
   ok: boolean;
-  /** The JSON-RPC response message, pretty-printed for display. */
   raw: string;
 }
 
 export interface McpInvokeOptions {
-  /**
-   * Total ms to keep retrying the initial `initialize` POST while the
-   * container boots (MCP has no `/ping`, so a successful initialize IS the
-   * readiness signal). Default 30s.
-   */
   readyTimeoutMs?: number;
-  /** Per-request abort timeout once the server is reachable. Default 120s. */
   requestTimeoutMs?: number;
-  /** Injected `fetch` for tests. Defaults to the global. */
   fetchImpl?: typeof fetch;
 }
 
-/**
- * Run the MCP session lifecycle against a local container and return the
- * single request's JSON-RPC response. The initial `initialize` POST is
- * retried for `readyTimeoutMs` to absorb container boot (there is no separate
- * readiness endpoint), so this also serves as the wait-for-ready step.
- */
 export async function mcpInvokeOnce(
   host: string,
   port: number,
@@ -101,11 +62,6 @@ export async function mcpInvokeOnce(
   return { ok, raw: JSON.stringify(message ?? null, null, 2) };
 }
 
-/**
- * POST `initialize`, retrying transient connect failures until the container
- * is up or `readyTimeoutMs` elapses. Returns the `Mcp-Session-Id` the server
- * assigned (undefined for a stateless server that omits it).
- */
 async function initializeWithRetry(
   fetchImpl: typeof fetch,
   url: string,
@@ -141,16 +97,10 @@ async function initializeWithRetry(
       if (response.status >= 200 && response.status < 300) {
         return response.headers.get(SESSION_ID_HEADER) ?? undefined;
       }
-      // A reachable-but-non-2xx initialize is treated as "up but not ready to
-      // handle the protocol yet" (e.g. a framework still wiring its /mcp
-      // route) and retried like a connect error — mirroring how the HTTP
-      // path's GET /ping retries a non-2xx while the server warms up. The last
-      // status is surfaced in the readiness error if the window expires.
       lastDetail = `initialize returned HTTP ${response.status}`;
       throw new Error(lastDetail);
     } catch (err) {
       if (!isTransientNetworkError(err)) {
-        // A non-transient error after the server is reachable is fatal.
         if (lastDetail) {
           throw new Error(
             `MCP initialize at ${url} failed: ${lastDetail}. Check 'docker logs' output.`
@@ -172,12 +122,6 @@ async function initializeWithRetry(
   );
 }
 
-/**
- * POST one JSON-RPC message and, for a request (one with an `id`), return the
- * parsed JSON-RPC response — handling both an `application/json` body and a
- * `text/event-stream` (the server picks either per the Streamable-HTTP spec).
- * A notification (no `id`) returns 202 with no body and yields no message.
- */
 async function postMcp(
   fetchImpl: typeof fetch,
   url: string,
@@ -201,7 +145,6 @@ async function postMcp(
     });
 
     const text = await response.text();
-    // Notification: no response payload to parse (server returns 202).
     if (body.id === undefined) return { status: response.status };
 
     const contentType = response.headers.get('content-type') ?? '';
@@ -224,12 +167,6 @@ async function postMcp(
   }
 }
 
-/**
- * Extract the JSON-RPC message matching `id` from an SSE body. Frames are
- * separated by blank lines; a frame's `data:` lines are concatenated and
- * parsed as JSON. Returns the id-matching message, else the last parseable
- * one (servers typically send a single frame carrying the response).
- */
 export function parseSseForJsonRpc(text: string, id: number): unknown {
   let last: unknown;
   for (const frame of text.split(/\r?\n\r?\n/)) {
@@ -257,13 +194,6 @@ function safeJsonParse(text: string): unknown {
   }
 }
 
-/**
- * `fetch()` failures during container boot manifest as a generic
- * `TypeError: fetch failed` whose `.cause` carries the underlying
- * `ECONNRESET` / `ECONNREFUSED` / `UND_ERR_SOCKET`; an `AbortError` is the
- * per-attempt timeout. Treat all of those — plus the synthetic non-2xx retry
- * — as "not ready, retry".
- */
 function isTransientNetworkError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err.name === 'AbortError') return true;

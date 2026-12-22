@@ -3,33 +3,11 @@ import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { formatAuthority } from '../utils/url-authority.js';
 
-/**
- * HTTP client for the AWS Lambda Runtime Interface Emulator (RIE) baked
- * into the Lambda base images.
- *
- * RIE listens on `:8080` inside the container and exposes the same
- * Invoke endpoint the real Lambda runtime uses:
- *
- *   POST /2015-03-31/functions/function/invocations
- *
- * The response body is the handler's return value (or the error
- * structure if the handler threw). HTTP status is 200 in both cases —
- * mirroring the real AWS API. The caller treats both as exit code 0
- * (per the issue's exit-code semantics).
- */
-
 const INVOKE_PATH = '/2015-03-31/functions/function/invocations';
 
 /**
- * Statuses the RIE cannot produce on {@link INVOKE_PATH} (issue #867): its
- * HTTP server registers that path for EVERY method (so no 404 / 405 there),
- * and its invoke handler answers 200 for a result, a handler error and a
- * timeout alike, 400 / 500 / 502 / 504 for its own failure states
- * (aws-lambda-runtime-interface-emulator `internal/lambda/rie/handlers.go`).
- * A 404 or 405 is therefore some OTHER server — e.g. an image's own HTTP
- * server on `:8080` — and passing its body through as the function's result
- * would look like a successful invoke. Kept to these two: any status the
- * runtime itself can echo back stays the caller's to interpret.
+ * RIE never answers 404/405 on INVOKE_PATH, so those mean another server; other statuses may come
+ * from the runtime.
  */
 const NOT_AN_RIE_STATUS: ReadonlySet<number> = new Set([404, 405]);
 
@@ -42,46 +20,11 @@ function notAnRieError(url: string, status: number): Error {
 }
 
 export interface InvokeResult {
-  /** Parsed JSON response when the body is valid JSON, else the raw string. */
   payload: unknown;
-  /** Raw response body (for logging / verbose output). */
   raw: string;
 }
 
-/**
- * Wait until RIE is ready to handle invokes on `host:port`. Returns once
- * a real HTTP probe succeeds; throws after `timeoutMs`.
- *
- * **Why HTTP and not TCP**: Docker's userland port forwarder accepts TCP
- * connections from the host as soon as `docker run -p` binds the port,
- * which is BEFORE the container's RIE process has actually started its
- * own HTTP listener. A TCP-only probe declares "ready" prematurely and
- * the very first `invokeRie` call lands during the gap with
- * `TypeError: fetch failed` (ECONNRESET on the unfinished HTTP socket).
- * The race is more pronounced on the Python base image than on the
- * Node.js one (the rapid layer's bootstrap path is longer for Python),
- * but it exists for both — see PR 4 of #224 for the failing-Node
- * reproducer that prompted the upgrade.
- *
- * The HTTP probe issues `POST /` with an empty body and treats every
- * server response (including 4xx — RIE answers 404 to unknown paths) as
- * "ready". Connect/reset/abort failures are treated as "not ready yet"
- * and retried; any other class of error (e.g. DNS failure) propagates
- * immediately — there's nothing to retry past.
- *
- * RIE is fast to start (<1s in practice) but the container's overall
- * boot can be slower on a cold daemon — 5s is the spec's recommended
- * window. We poll cheap (every 100ms) so the typical case is sub-second.
- *
- * After the HTTP probe succeeds, sleep a short post-ready settle window
- * before returning. Even when RIE answered an HTTP status, the very next
- * `fetch(/2015-03-31/...)` from the caller has been observed to race
- * against RIE on cold-loaded dockers and hit `TypeError: fetch failed`
- * (intermittent on slow / loaded daemons). 250ms is empirically
- * sufficient and is cheap for the common case; the `fetchWithStartupRetry`
- * helper inside `invokeRie` is the second line of defense for the case
- * where 250ms isn't enough.
- */
+/** Probe over HTTP, not TCP: Docker's port forwarder accepts connections before RIE is listening. */
 export async function waitForRieReady(host: string, port: number, timeoutMs = 5000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown;
@@ -90,10 +33,8 @@ export async function waitForRieReady(host: string, port: number, timeoutMs = 50
     try {
       const ok = await httpProbe(host, port, 500);
       if (ok) {
-        // Post-ready settle — see docstring above. Defense-in-depth on top
-        // of the HTTP probe: even after a real HTTP response, the very
-        // next `fetch()` against RIE has been observed to race on cold
-        // dockers; a short pause shrinks the window further.
+        // Settle delay: the first fetch after a successful probe can still fail on a cold Docker
+        // daemon.
         await delay(250);
         return;
       }
@@ -110,20 +51,10 @@ export async function waitForRieReady(host: string, port: number, timeoutMs = 50
   );
 }
 
-/**
- * Issue a tiny HTTP request to confirm RIE's HTTP listener is up (not
- * just the TCP forwarder Docker-side). Resolves `true` on any HTTP
- * response, `false` on connect / reset / abort. Other failure classes
- * (DNS, etc.) propagate so the caller can decide whether to retry.
- */
 async function httpProbe(host: string, port: number, timeoutMs: number): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    // POST / instead of GET / so we exercise the same verb as the real
-    // invoke; some HTTP stacks have separate readiness for read-only vs
-    // write methods. Body is a tiny empty JSON object so we don't pay
-    // a content-length parse on the way through.
     // proxy-audit: ignore: a loopback Docker container on this host — routing it
     // through the developer's forward proxy would break the local run, not fix it.
     const response = await fetch(`http://${formatAuthority(host, port)}/`, {
@@ -132,9 +63,6 @@ async function httpProbe(host: string, port: number, timeoutMs: number): Promise
       body: '{}',
       signal: controller.signal,
     });
-    // Drain the body so the underlying socket is released back to the
-    // pool. We don't care about the content — any response means RIE
-    // is up.
     await response.text().catch(() => undefined);
     return true;
   } catch (err) {
@@ -145,14 +73,6 @@ async function httpProbe(host: string, port: number, timeoutMs: number): Promise
   }
 }
 
-/**
- * `fetch()` failures during container boot manifest as a generic
- * `TypeError: fetch failed` whose `.cause` carries the underlying
- * Node `ECONNRESET` / `ECONNREFUSED` / `UND_ERR_SOCKET`. Treat all of
- * those as "not ready, try again" so the readiness loop covers the gap
- * between Docker's port forwarder accepting a TCP connection and the
- * container's RIE process being ready for HTTP.
- */
 function isTransientNetworkError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err.name === 'AbortError') return true;
@@ -164,15 +84,6 @@ function isTransientNetworkError(err: unknown): boolean {
   return false;
 }
 
-/**
- * POST the event payload to RIE. The container CMD has already named the
- * handler, so the request URL is fixed.
- *
- * `timeoutMs` defaults to the function's `Timeout` * 2 (with a floor of
- * 30s) so a slow handler doesn't hang the CLI forever, but still has
- * room past the function's nominal timeout — RIE itself doesn't enforce
- * the timeout in v1, but it's the right ballpark.
- */
 export async function invokeRie(
   host: string,
   port: number,
@@ -205,27 +116,11 @@ export async function invokeRie(
   try {
     payload = JSON.parse(raw);
   } catch {
-    // Non-JSON body — surface it as-is. The Lambda runtime always
-    // emits JSON for valid handler returns, but a misconfigured
-    // container could return plain text and we should not crash.
+    // Non-JSON body: keep the raw string.
   }
   return { payload, raw };
 }
 
-/**
- * Wrap a single POST against RIE in a tiny startup-retry loop. Even
- * after `waitForRieReady`'s HTTP probe has succeeded and the post-ready
- * settle has elapsed, the next `fetch()` has been observed to race
- * against RIE's HTTP handler on cold dockers. The race manifests as
- * Node's `TypeError: fetch failed` (a pre-response, connection-level
- * error with no HTTP status). We retry twice with a 200ms backoff —
- * cheap when the race doesn't trigger, decisive when it does.
- *
- * Once a real HTTP response (any status) is observed, we return it
- * unchanged: the handler may have legitimately failed, and that's not
- * something we should retry. Abort errors propagate immediately so the
- * outer timeout still wins.
- */
 async function fetchWithStartupRetry(
   url: string,
   body: string,
@@ -235,14 +130,8 @@ async function fetchWithStartupRetry(
 ): Promise<Response> {
   const maxAttempts = 3;
   const headers = { 'Content-Type': 'application/json', ...extraHeaders };
-  // Node's global `fetch` (undici) gives up on a response whose headers or
-  // body stall for 300 s (`headersTimeout` / `bodyTimeout`) with a
-  // `TypeError: fetch failed` that is NOT an AbortError — this loop would
-  // then re-POST the same event while the first invoke is still running.
-  // A deadline past that (a long `Timeout`, or the lifted debugger timeout
-  // of go-to-k/cdk-local#948 while paused at a breakpoint) goes through
-  // `node:http`, which has no such client-side timeout; the caller's
-  // AbortSignal stays the only deadline.
+  // Global fetch gives up after 300 s with a non-Abort error, which would re-invoke; longer waits
+  // use node:http.
   const longWait = timeoutMs !== undefined && timeoutMs > UNDICI_DEFAULT_TIMEOUT_MS;
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -267,16 +156,8 @@ async function fetchWithStartupRetry(
   throw lastError;
 }
 
-/** undici's default `headersTimeout` / `bodyTimeout` for Node's global `fetch`. */
 const UNDICI_DEFAULT_TIMEOUT_MS = 300_000;
 
-/**
- * POST via `node:http` and wrap the reply as a WHATWG `Response`, so the
- * callers read it exactly like a `fetch` result (`.text()` / `.body`).
- * No client-side timeout: the AbortSignal is the deadline. A connection
- * error before any response rejects with the socket error (retried by the
- * caller like `fetch failed`); an abort rejects with an `AbortError`.
- */
 function postWithoutClientTimeout(
   url: string,
   body: string,
@@ -316,65 +197,25 @@ function postWithoutClientTimeout(
   });
 }
 
-/**
- * Parsed prelude metadata emitted by a streaming Lambda response.
- *
- * The Lambda runtime's streaming response format (verified empirically
- * against `public.ecr.aws/lambda/nodejs:20` RIE on 2026-05-22 for #467):
- *
- *   <JSON prelude bytes> <8 NULL bytes> <raw body bytes...>
- *
- * The prelude is a JSON object with `statusCode`, `headers`, and
- * (optionally) `cookies`, produced by the handler's call to
- * `awslambda.HttpResponseStream.from(stream, metadata)`. The body
- * is the bytes the handler subsequently `write`'d / piped into the
- * stream — no framing, no chunked-encoding markers, just raw bytes
- * that the HTTP layer can pipe straight through.
- */
+/** Streaming response format: JSON prelude, 8 NUL bytes, then the raw body. */
 export interface StreamingPrelude {
-  /** Lambda-declared HTTP status. */
   statusCode: number;
-  /** Lambda-declared response headers (case as emitted). */
   headers: Record<string, string>;
-  /** Lambda-declared cookies (HTTP API v2 shape — each rendered as a separate Set-Cookie). */
   cookies?: string[];
-  /**
-   * Lambda-declared multi-value headers. Part of the REST API (v1)
-   * response-streaming metadata contract (#922): API Gateway merges them
-   * with `headers`, and for a key present in both only the
-   * `multiValueHeaders` values survive.
-   * https://docs.aws.amazon.com/apigateway/latest/developerguide/response-transfer-mode-lambda.html
-   */
+  /** For a key also in `headers`, API Gateway keeps only the `multiValueHeaders` values. */
   multiValueHeaders?: Record<string, string[]>;
 }
 
-/** Resolved streaming invocation result: parsed prelude + a Readable of the body chunks. */
 export interface StreamingInvokeResult {
   prelude: StreamingPrelude;
-  /**
-   * The body stream — a Node `Readable` that emits the chunks the handler
-   * streamed AFTER the prelude/separator. Pipe directly into a
-   * `ServerResponse` with `Transfer-Encoding: chunked`.
-   */
   body: Readable;
   /**
-   * `true` when the response carried no 8-NUL prelude/body delimiter and
-   * cdk-local synthesized a default prelude (status 200,
-   * `application/octet-stream`) so the raw bytes could still be served.
-   * Function URLs keep that lenient behavior; a REST API (v1)
-   * `ResponseTransferMode: STREAM` route turns it into a 500, as API
-   * Gateway does for a handler that does not emit the metadata +
-   * delimiter (#922).
+   * True when no prelude delimiter was found: Function URLs serve the bytes, REST STREAM routes
+   * must return 500.
    */
   preludeSynthesized: boolean;
 }
 
-/**
- * Thrown by {@link invokeRieStreaming} when no prelude/body delimiter
- * appeared within the caller's `preludeMaxBytes`. A distinct class so the
- * HTTP server can map it to the status the route's AWS contract calls for
- * (500 for a REST API streaming method, #922).
- */
 export class StreamingPreludeLimitError extends Error {
   constructor(message: string) {
     super(message);
@@ -383,78 +224,13 @@ export class StreamingPreludeLimitError extends Error {
   }
 }
 
-/**
- * The 8-NULL-byte separator AWS Lambda RIE writes between the JSON
- * metadata prelude and the streaming body chunks. Empirically verified
- * — see `StreamingPrelude` docstring above.
- */
 const STREAM_PRELUDE_SEPARATOR = Buffer.from([0, 0, 0, 0, 0, 0, 0, 0]);
 
-/**
- * Maximum bytes we'll buffer searching for the prelude separator before
- * giving up. 1 MiB is far past anything Lambda's streamifyResponse would
- * emit as metadata (typical preludes are <500 bytes) — a runaway here
- * indicates the handler didn't call `HttpResponseStream.from` at all, in
- * which case we want to fail fast rather than buffer the whole body.
- */
 export const STREAM_PRELUDE_MAX_BYTES = 1024 * 1024;
 
-/**
- * Maximum cumulative bytes of body the streaming Readable will push
- * before destroying itself with a clear error (defense-in-depth against
- * a buggy / malicious handler streaming gigabytes — Node's chunked-pipe
- * machinery handles per-chunk backpressure, but the running total can
- * still grow without bound on a slow consumer).
- *
- * 100 MiB is the default cap — generous enough that no realistic
- * dev-loop streaming response (token-by-token LLM output, large-file
- * download, video segment) hits it, low enough that a genuine runaway
- * surfaces locally before swap pressure kicks in. The HTTP server
- * converts the destroyed Readable to a truncated response (best-effort —
- * headers may already be on the wire).
- *
- * Consistent with {@link STREAM_PRELUDE_MAX_BYTES} (1 MiB cap on the
- * pre-body buffer); this is the post-body counterpart.
- */
 export const STREAM_BODY_MAX_BYTES = 100 * 1024 * 1024;
 
-/**
- * POST the event payload to RIE with the `streaming` response-mode
- * header, parse the JSON prelude out of the response bytes, and return
- * a Readable carrying the post-separator body chunks.
- *
- * Why a separate function from `invokeRie`: the prelude/separator/body
- * framing is incompatible with the buffered-response `text()` consumer.
- * Buffered routes still use `invokeRie`; only Function URLs with
- * `InvokeMode: RESPONSE_STREAM` use this path.
- *
- * The `Lambda-Runtime-Function-Response-Mode: streaming` request header
- * tells RIE we want the streaming protocol. (RIE happens to emit the
- * same protocol for `streamifyResponse`-wrapped handlers regardless of
- * the header, but setting it makes the contract explicit and survives
- * future RIE behavior changes.)
- *
- * **`timeoutMs` bounds the TOTAL wall time of the entire streaming
- * exchange**, NOT just the prelude wait — the single armed `setTimeout`
- * covers both the prelude arrival AND the body drain. Once it fires,
- * `controller.abort()` destroys the underlying Readable, so a
- * legitimately long-lived streaming handler (e.g. a 15-minute AI / LLM
- * proxy) will have its connection torn down mid-stream even though
- * bytes are arriving correctly. Callers MUST size `timeoutMs` to cover
- * the longest expected handler stream, NOT just the time to first byte.
- *
- * Convention: pass `lambda.Timeout * 2` with a 30-second floor — same
- * order-of-magnitude formula as `invokeRie`, but the absolute value
- * differs because streaming handlers can intentionally run for the full
- * Lambda timeout (default 15 minutes for streaming-capable functions).
- * Splitting the bound into a strict prelude timer + a per-chunk idle
- * timer that resets on each chunk is deferred to a follow-up — see
- * issue #503 item 1 for the design discussion.
- *
- * The body Readable is additionally guarded by {@link STREAM_BODY_MAX_BYTES}
- * (100 MiB by default) so a runaway handler can't blow host memory; the
- * Readable is destroyed with a clear error when the cap trips.
- */
+/** `timeoutMs` bounds the whole streaming exchange, not just the time to first byte. */
 export async function invokeRieStreaming(
   host: string,
   port: number,
@@ -499,9 +275,6 @@ export async function invokeRieStreaming(
     throw new Error(`RIE streaming invoke at ${url} returned no response body.`);
   }
 
-  // Split the response stream at the 8-NULL-byte separator: prelude
-  // bytes accumulate in `preludeBuf`, then the remaining bytes (plus
-  // the rest of the stream) become the returned body Readable.
   const reader = response.body.getReader();
   let preludeBytes = Buffer.alloc(0);
   let bodyTail: Buffer | undefined;
@@ -514,8 +287,6 @@ export async function invokeRieStreaming(
     preludeBytes = Buffer.concat([preludeBytes, chunk]);
     separatorIdx = preludeBytes.indexOf(STREAM_PRELUDE_SEPARATOR);
     if (separatorIdx >= 0) {
-      // Capture any body bytes already present in this chunk; everything
-      // AFTER the separator belongs to the body.
       bodyTail = preludeBytes.subarray(separatorIdx + STREAM_PRELUDE_SEPARATOR.length);
       preludeBytes = preludeBytes.subarray(0, separatorIdx);
       break;
@@ -530,44 +301,11 @@ export async function invokeRieStreaming(
     }
   }
 
-  // Whether we synthesized a default prelude because no separator was found
-  // in the response. See the fix block below for the rationale.
   let preludeSynthesized = false;
 
   if (separatorIdx < 0) {
-    // No prelude/body separator found in the entire response. Two real-world
-    // scenarios produce this — empirically verified 2026-05-27
-    // against `public.ecr.aws/lambda/nodejs:22`:
-    //
-    //   (1) The handler is wrapped by `awslambda.streamifyResponse(...)` AND
-    //       uses the documented `responseStream.setContentType('...')` +
-    //       `responseStream.write(...)` shortcut WITHOUT explicitly calling
-    //       `awslambda.HttpResponseStream.from(stream, metadata)`. Production
-    //       AWS Lambda + Function URL handles this — the runtime auto-completes
-    //       the prelude lazily — but RIE emits only the raw body bytes the
-    //       handler wrote, no prelude+separator framing. This is the most
-    //       common case in the wild (the `setContentType` shortcut appears in
-    //       most tutorials + AWS docs).
-    //
-    //   (2) The handler crashed mid-invoke and RIE emitted a Lambda error
-    //       envelope (`{"errorType":"...","errorMessage":"..."}`) instead of
-    //       the prelude+separator framing. RIE itself reports
-    //       `INVOKE RTDONE(status: success, produced bytes: 0)` because from
-    //       its perspective the handler never finalized the streaming
-    //       response; the envelope bytes are sidecar diagnostics.
-    //
-    // In BOTH cases the right move is to NOT reject the invocation. We
-    // synthesize a default prelude (status 200, `application/octet-stream`)
-    // and surface the buffered bytes as the HTTP body. Case (1) lets the
-    // handler work locally exactly as it does in production. Case (2)
-    // surfaces the Lambda error envelope verbatim so the dev can read it
-    // from the curl response (much better UX than cdk-local swallowing the
-    // bytes behind a generic "RIE streaming invoke failed").
-    //
-    // The genuinely-empty case (zero buffered bytes — handler threw before
-    // any write AND RIE didn't emit a diagnostic envelope) still falls
-    // through to the original error path: there's no body worth surfacing,
-    // and the rapid log is the right place for the dev to read the cause.
+    // RIE emits no framing if the handler skips `HttpResponseStream.from`, so serve the raw bytes
+    // instead of rejecting.
     if (preludeBytes.length === 0) {
       clearTimeout(timer);
       throw new Error(
@@ -581,10 +319,6 @@ export async function invokeRieStreaming(
 
   let prelude: StreamingPrelude;
   if (preludeSynthesized) {
-    // Default prelude when the handler bypassed `HttpResponseStream.from(...)`.
-    // `application/octet-stream` matches the documented AWS default; consumers
-    // that care about Content-Type should call `HttpResponseStream.from(...)`
-    // explicitly with the right metadata.
     prelude = {
       statusCode: 200,
       headers: { 'Content-Type': 'application/octet-stream' },
@@ -595,30 +329,8 @@ export async function invokeRieStreaming(
     } catch (err) {
       clearTimeout(timer);
       reader.cancel().catch(() => undefined);
-      // Only the `JSON.parse` failure carries the bytes it was given, and it
-      // is the only one suppressed here. V8 embeds a ~10-character prefix of
-      // the PARSED INPUT in `SyntaxError.message` (quoting a short input in
-      // FULL), and those bytes are NOT guaranteed to be protocol framing: the
-      // split above scans the response for an 8-NUL run (up to
-      // `STREAM_PRELUDE_MAX_BYTES`, 1 MiB, past which it gives up with its
-      // own error rather than reaching here), and the
-      // unframed-response block ABOVE records that the commonest handler
-      // shape in the wild -- `streamifyResponse` plus `setContentType` /
-      // `write`, never calling `HttpResponseStream.from` -- emits no framing
-      // at all, so what is scanned is raw function OUTPUT. An 8-NUL run
-      // inside binary output therefore matches by COINCIDENCE and makes
-      // `preludeBytes` a slice of application data. Reproduced on Node 24.15
-      // with a tar stream, whose 512-byte member header NUL-pads everything
-      // after the name field: the first run sits immediately after the file
-      // name, and the parser answers
-      // `Unexpected token 'c', "customer-d"... is not valid JSON`. Reported
-      // against the cdkd host as go-to-k/cdkd#2203.
-      //
-      // `parseStreamingPrelude`'s OTHER three throws -- `empty prelude`,
-      // `prelude is not a JSON object`, and `statusCode must be a number (got
-      // <typeof>)` -- are input-INDEPENDENT. Suppressing them would buy no
-      // privacy at all while telling a correctly-framed handler that its
-      // valid JSON is "not valid JSON", so they stay legible.
+      // Never surface SyntaxError.message: it quotes the input, which can be raw function output
+      // rather than a prelude.
       if (err instanceof SyntaxError) {
         throw new Error(
           `RIE streaming response prelude is not valid JSON (SyntaxError; ${preludeBytes.length} bytes before the 8-NUL separator). ` +
@@ -635,18 +347,12 @@ export async function invokeRieStreaming(
     }
   }
 
-  // Build a Readable that emits any already-buffered body bytes first,
-  // then drains the remaining response stream until done. The timeout
-  // is kept armed so a hung mid-body handler still aborts.
   const stream = new Readable({
     read() {
-      // No-op — chunks are pushed by the IIFE below.
+      // No-op: chunks are pushed below.
     },
   });
 
-  // Track cumulative body bytes pushed into the Readable so we can
-  // destroy the stream if it crosses the safety cap. See
-  // STREAM_BODY_MAX_BYTES for the rationale.
   let bodyBytesPushed = 0;
   const exceedsCap = (added: number): boolean => {
     bodyBytesPushed += added;
@@ -667,9 +373,6 @@ export async function invokeRieStreaming(
         }
         stream.push(bodyTail);
       }
-      // Drain the rest. The reader has internal backpressure; pushing
-      // into the Readable returns false on overflow but Node's pipe()
-      // handles draining via the 'drain' event.
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -696,17 +399,6 @@ export async function invokeRieStreaming(
   return { prelude, body: stream, preludeSynthesized };
 }
 
-/**
- * Parse a streaming prelude payload (JSON text). Normalizes the shape
- * the http-server consumes: `statusCode` is coerced to a number (RIE
- * sometimes emits it as a string) and defaults to 200 when absent,
- * `headers` is always an object (the handler may omit it), `cookies` is
- * preserved only when an array, `multiValueHeaders` only when an object
- * of arrays.
- *
- * Exported for unit tests. Throws on invalid JSON or a present
- * non-numeric statusCode (cdk-local cannot map that to HTTP).
- */
 export function parseStreamingPrelude(text: string): StreamingPrelude {
   const trimmed = text.trim();
   if (trimmed.length === 0) {
@@ -721,11 +413,6 @@ export function parseStreamingPrelude(text: string): StreamingPrelude {
   const statusRaw = obj['statusCode'];
   let statusCode: number;
   if (statusRaw === undefined) {
-    // Both streaming contracts let the metadata omit `statusCode`: API
-    // Gateway REST streaming ("The headers, multiValueHeaders, cookies, and
-    // statusCode keys can be unspecified") and Lambda function URLs (whose
-    // response format assumes `statusCode` 200 when it is not returned).
-    // A PRESENT non-numeric value still throws below (#922).
     statusCode = 200;
   } else if (typeof statusRaw === 'number' && Number.isFinite(statusRaw)) {
     statusCode = Math.trunc(statusRaw);
@@ -740,9 +427,6 @@ export function parseStreamingPrelude(text: string): StreamingPrelude {
   if (headersRaw && typeof headersRaw === 'object') {
     for (const [k, v] of Object.entries(headersRaw as Record<string, unknown>)) {
       if (v === null || v === undefined) continue;
-      // AWS's documented shape is string/number/boolean scalars; map
-      // everything else through JSON.stringify (defensive — a buggy
-      // handler emitting an object would otherwise log `[object Object]`).
       if (typeof v === 'string') {
         headers[k] = v;
       } else if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') {

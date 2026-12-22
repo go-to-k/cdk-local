@@ -4,13 +4,10 @@ import * as path from 'node:path';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { getEmbedConfig } from './embed-config.js';
 
-/** The temp-dir kinds `resolveWorkloadAwsWiring` creates (`<tmpdir>/<product>-<kind>-*`). */
 const KEPT_TEMP_DIR_KINDS = ['ca', 'truststore', 'resign'] as const;
 
-/** Written by `WorkloadAwsWiring.keepTempFiles` into each dir it hands over. */
 export const KEPT_TEMP_DIR_MARKER = 'kept';
 
-/** Every file the wiring writes into its temp dirs, plus the two markers. */
 const KEPT_TEMP_DIR_FILES = [
   'ca-bundle.pem',
   'truststore.p12',
@@ -27,16 +24,7 @@ function realPath(p: string): string | undefined {
   }
 }
 
-/**
- * Remove a temp dir that `WorkloadAwsWiring.keepTempFiles` handed over, once
- * nothing mounts it (a detached task's teardown, possibly in a later process).
- * The path comes from a record on disk, so only a dir this product's wiring
- * creates AND handed over is accepted: directly under `tmpdir()`, named for
- * one of its kinds, a real directory (never a symlink) owned by this user,
- * holding the kept marker. Only the files the wiring writes are unlinked; a
- * dir holding anything else fails to remove. Returns `false` when it is
- * already gone; throws on any other path, which is never touched.
- */
+/** `dir` comes from an on-disk record: accept only our own marked, non-symlink dirs under tmpdir. */
 export function removeKeptWorkloadTempDir(dir: string): boolean {
   const name = path.basename(dir);
   const shown = displayUntrustedValue(dir);

@@ -34,62 +34,15 @@ import {
   warnWorkloadCredentialsStripped,
 } from '../utils/workload-identity.js';
 
-/**
- * Issue #123 (Lambda-target slice) — boot a single Lambda function in a
- * long-lived RIE container behind a local ALB front-door, and invoke it per
- * request. This is the Lambda counterpart of the ECS `FrontDoorEndpointPool`:
- * where an ECS forward target round-robins live replica ports, a Lambda forward
- * target keeps ONE warm RIE container and invokes it via the same machinery
- * `cdkl invoke` / `start-api` use (`runDetached` -> `waitForRieReady` ->
- * `invokeRie`).
- *
- * Lifecycle:
- *   - `start()` resolves the image plan (ZIP base image + bind mount, or a
- *     built/pulled container image), `docker run`s it detached, and waits for
- *     RIE to come up. Idempotent — a second `start()` is a no-op.
- *   - `invoke(event)` POSTs the event to RIE and returns the parsed payload.
- *     The container serializes invokes on its own (one warm container, like a
- *     concurrency-1 Lambda locally); the front-door's per-request handling is
- *     what concurrency the dev loop needs.
- *   - `stop()` tears the container down + removes any materialized tmpdirs.
- *     Idempotent.
- *
- * Scope: the common ZIP (asset / inline) and IMAGE (local-build / ECR-pull)
- * cases. Lambda Layers are intentionally NOT mounted here in v1 (the front-door
- * Lambda-target path targets simple request handlers; layered functions remain
- * reachable via `cdkl invoke` / `start-api`). Env-var / state substitution and
- * `--assume-role` credential injection are also out of scope for the v1
- * front-door Lambda target — the handler runs with the dev shell's forwarded
- * AWS env (same default as `cdkl invoke` without `--assume-role`).
- */
-
 export interface FrontDoorLambdaRunnerOptions {
-  /** Host interface to bind the RIE port to (the `--container-host` value). */
   containerHost: string;
-  /** Skip `docker pull` for the base image (the `--no-pull` flag). */
   skipPull?: boolean;
-  /** Force `docker run --platform` for the IMAGE path. */
   platformOverride?: string;
-  /** Role ARN to assume before authenticating against ECR (IMAGE ECR-pull path). */
   ecrRoleArn?: string;
-  /** Region passed to the ECR-pull fallback. */
   region?: string;
-  /** Whether to attach `docker logs -f`. Default true. */
   streamLogs?: boolean;
-  /**
-   * Pre-resolved container environment (issue #380). The caller resolves the
-   * function's declared env vars + `--from-cfn-stack` state substitution +
-   * `--assume-role` / shell creds via the shared `resolveLambdaContainerEnv`,
-   * so a CDN-/ALB-fronted Lambda reaches the same deployed resources as a
-   * direct `cdkl invoke`. When present, this REPLACES the runner's env base
-   * entirely — `resolveLambdaContainerEnv` already emits the six
-   * `AWS_LAMBDA_FUNCTION_*` identity vars (from the same `ResolvedLambda`), so
-   * the caller owns the full env. When absent, the runner builds the
-   * `AWS_LAMBDA_*` base itself and forwards only the dev shell's AWS env (the
-   * pre-#380 behavior).
-   */
   containerEnv?: Record<string, string>;
-  /** Env keys carrying decrypted SecureStrings — kept off the `docker run` argv. */
+  /** Decrypted SecureString keys; keep them off the `docker run` argv. */
   sensitiveEnvKeys?: Set<string>;
 }
 
@@ -100,13 +53,10 @@ interface ImagePlan {
   platform?: string;
   entryPoint?: string[];
   workingDir?: string;
-  /** Temp dir to remove on stop (materialized inline ZIP code). */
   inlineTmpDir?: string;
-  /** Temp dir to remove on stop (extracted `.zip`-packaged asset). */
   assetTmpDir?: string;
 }
 
-/** Forward the dev shell's AWS credential / region env into the Lambda container. */
 function forwardAwsEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   const passThrough = [
@@ -120,20 +70,13 @@ function forwardAwsEnv(): Record<string, string> {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
   }
-  // Caller mode (go-to-k/cdk-local#783): the copied triple is the --role-arn role; hand the
-  // container the caller's instead. Before any --profile / --assume-role injection, which still wins.
-  // This env is final (no overlay follows), so a strip that left it empty is warned here.
+  // Must run before --profile / --assume-role injection, which still wins.
   if (applyWorkloadEnvCredentials(env) === 'stripped' && !env['AWS_ACCESS_KEY_ID']) {
     warnWorkloadCredentialsStripped();
   }
   return env;
 }
 
-/**
- * Materialize an inline (`Code.ZipFile`) ZIP Lambda's source into a temp dir at
- * the path implied by `handler`, returning the dir to bind-mount. Mirrors
- * `local-invoke.ts:materializeInlineCode`.
- */
 function materializeInlineCode(handler: string, source: string, fileExtension: string): string {
   const lastDot = handler.lastIndexOf('.');
   if (lastDot <= 0) {
@@ -166,16 +109,11 @@ async function resolveZipImagePlan(
     );
     codeDir = inlineTmpDir;
   } else {
-    // A `.zip`-packaged asset is extracted to a temp dir for the bind-mount;
-    // an already-unzipped asset dir passes through (no tmpDir to clean up).
     const materialized = materializeAssetCodeDir(codeDir);
     codeDir = materialized.dir;
     assetTmpDir = materialized.tmpDir;
   }
   const image = resolveRuntimeImage(lambda.runtime);
-  // Run the base image at the Lambda's declared architecture (emulated when the
-  // host arch differs) so a `provided.*` `bootstrap` does not hit an "exec
-  // format error". Mirrors the IMAGE path's `platformOverride ?? <arch>`.
   const platform = opts.platformOverride ?? architectureToPlatform(lambda.architecture);
   await pullImage(image, opts.skipPull === true, platform);
   const containerCodePath = resolveRuntimeCodeMountPath(lambda.runtime);
@@ -207,10 +145,8 @@ async function resolveContainerImagePlan(
     if (entry) {
       imageRef = await buildContainerImage(entry.asset, cdkOutDir, {
         architecture: lambda.architecture,
-        // The exact platform `docker run --platform` below uses, override
-        // included, so the build and the run cannot diverge (#1038).
+        // Must be the same platform `docker run --platform` uses.
         platform,
-        // The containment bound for `source.directory` (go-to-k/cdk-local#745).
         assetOutdir: assetPathDirs(lambda.stack).assetOutdir,
         workload: { logicalId: lambda.logicalId, cdkPath: readCdkPathOrUndefined(lambda.resource) },
       });
@@ -230,7 +166,7 @@ async function resolveContainerImagePlan(
     );
     imageRef = await pullEcrImage(lambda.imageUri, {
       skipPull: opts.skipPull === true,
-      // The variant `docker run --platform` below runs (#1038).
+      // Must be the same platform `docker run --platform` uses.
       platform,
       workload: { logicalId: lambda.logicalId, cdkPath: readCdkPathOrUndefined(lambda.resource) },
       ...(opts.region !== undefined && { region: opts.region }),
@@ -238,9 +174,6 @@ async function resolveContainerImagePlan(
     });
   }
 
-  // Issue #867: run the image under a mounted Lambda RIE so an image on a
-  // non-AWS base (no emulator of its own) still answers the invoke endpoint.
-  // `undefined` keeps the image's own shape (already an RIE, or no binary).
   const rie = await resolveRieWrap({
     image: imageRef!,
     platform,
@@ -266,26 +199,13 @@ async function resolveContainerImagePlan(
   };
 }
 
-/**
- * A booted, invokable Lambda behind the front-door. Reuses the same RIE
- * container machinery as `cdkl invoke`. Construct via {@link createFrontDoorLambdaRunner}.
- */
 export interface FrontDoorLambdaRunner {
-  /** Logical id of the backing `AWS::Lambda::Function` (diagnostics). */
   readonly logicalId: string;
-  /** Boot the RIE container (idempotent). Throws if the container never becomes ready. */
   start(): Promise<void>;
-  /** Invoke the warm container with the ALB event; returns the parsed RIE payload. */
   invoke(event: unknown, timeoutMs?: number): Promise<unknown>;
-  /** Tear the container down + remove any materialized tmpdirs (idempotent). */
   stop(): Promise<void>;
 }
 
-/**
- * Build a {@link FrontDoorLambdaRunner} for a resolved Lambda. Construction is
- * pure (no docker work); `start()` does the boot. The invoke timeout defaults
- * to `max(30s, timeoutSec * 2 * 1000)` — same formula as `cdkl invoke`.
- */
 export function createFrontDoorLambdaRunner(
   lambda: ResolvedLambda,
   opts: FrontDoorLambdaRunnerOptions
@@ -299,11 +219,8 @@ export function createFrontDoorLambdaRunner(
   let stopLogStream: (() => void) | undefined;
   let starting: Promise<void> | undefined;
   let stopped = false;
-  // go-to-k/cdk-local#973: `stop()` from a signal's cleanup can land while
-  // `start()` is still booting (start-alb / start-cloudfront boot their
-  // targets before serving). The guard hands `stop()` the id of a
-  // `docker run` in flight (or removes it by name when the run fails) and
-  // refuses a run that would begin after it.
+  // A signal can call stop() while start() is still booting; the guard handles the in-flight
+  // `docker run`.
   const startGuard = createContainerStartGuard({ cancelledCode: 'FRONT_DOOR_LAMBDA_STOPPED' });
 
   function removePlanTmpDirs(p: ImagePlan | undefined): void {
@@ -332,8 +249,6 @@ export function createFrontDoorLambdaRunner(
       lambda.kind === 'zip'
         ? await resolveZipImagePlan(lambda, opts)
         : await resolveContainerImagePlan(lambda, opts);
-    // `stop()` ran while the plan resolved: it saw no plan, so the tmpdirs
-    // this plan materialized are removed here.
     if (stopped) {
       removePlanTmpDirs(resolved);
       throw new Error('FrontDoorLambdaRunner stopped while starting');
@@ -344,12 +259,6 @@ export function createFrontDoorLambdaRunner(
     const name = `${getEmbedConfig().resourceNamePrefix}-alblambda-${lambda.logicalId}-${process.pid}-${Math.floor(
       Math.random() * 1_000_000
     )}`;
-    // When the caller pre-resolved the container env (issue #380 — declared
-    // env vars + `--from-cfn-stack` state substitution + `--assume-role` /
-    // shell creds, via `resolveLambdaContainerEnv`), it already carries the
-    // `AWS_LAMBDA_*` identity vars + resolved env + credentials, so use it
-    // directly. Otherwise fall back to the pre-#380 behavior: `AWS_LAMBDA_*`
-    // + only the dev shell's forwarded AWS env.
     const env: Record<string, string> = opts.containerEnv
       ? { ...opts.containerEnv }
       : {
@@ -387,11 +296,10 @@ export function createFrontDoorLambdaRunner(
     try {
       await waitForRieReady(opts.containerHost, port, 30_000);
     } catch (err) {
-      // RIE never came up — clean up before propagating so we don't leak.
       try {
         stopLogStream?.();
       } catch {
-        /* swallow */
+        /** swallow */
       }
       await removeContainer(id).catch(() => undefined);
       containerId = undefined;
@@ -424,7 +332,7 @@ export function createFrontDoorLambdaRunner(
     async stop(): Promise<void> {
       if (stopped) return;
       stopped = true;
-      // Before the first await: no `docker run` may begin once this has looked.
+      // Must precede the first await so no `docker run` can begin after this check.
       const pendingContainer = startGuard.stop();
       try {
         stopLogStream?.();
@@ -433,7 +341,7 @@ export function createFrontDoorLambdaRunner(
           `stopLogStream(${displayIdent(lambda.logicalId)}) failed: ${err instanceof Error ? err.message : String(err)}`
         );
       }
-      // Read `containerId` only after the await: `start()` may set it meanwhile.
+      // Read containerId only after the await: start() may set it meanwhile.
       const pendingId = await pendingContainer;
       containerId ??= pendingId;
       if (containerId) {

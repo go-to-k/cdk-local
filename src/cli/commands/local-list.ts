@@ -33,15 +33,10 @@ interface LocalListOptions {
   roleArn?: string;
   context?: string[];
   region?: string;
-  /** `-l/--long`: also print each target's stack-qualified logical ID. */
   long: boolean;
 }
 
-/**
- * Factory options for {@link createLocalListCommand}.
- */
 export interface CreateLocalListCommandOptions {
-  /** Embed-time branding overrides for a host wrapping this factory. */
   embedConfig?: CdkLocalEmbedConfig;
 }
 
@@ -62,9 +57,7 @@ async function localListCommand(options: LocalListOptions): Promise<void> {
     );
   }
 
-  // Status goes to stderr so `cdkl list` stdout is ONLY the target list
-  // (clean for `cdkl list | ...`). Synthesis progress from toolkit-lib is
-  // routed to stderr too (see CdklIoHost).
+  // Status goes to stderr: `list` stdout must contain only the target list.
   process.stderr.write('Synthesizing CDK app...\n');
   const synthesizer = withNestedStacks(new Synthesizer());
   const context = parseContextOptions(options.context);
@@ -82,26 +75,10 @@ async function localListCommand(options: LocalListOptions): Promise<void> {
   );
 }
 
-/** Options for {@link formatTargetListing}. */
 export interface FormatTargetListingOptions {
-  /**
-   * Also print each target's stack-qualified logical ID (`-l/--long`).
-   * Off by default: the CDK display path alone is the recommended,
-   * readable target form, and the wide two-column layout wrapped badly
-   * for the long auto-generated names CDK emits.
-   */
   long?: boolean;
 }
 
-/**
- * Render a {@link TargetListing} as the grouped text list `cdkl list`
- * prints. Each non-empty category is preceded by a blank line and a
- * header naming the command that runs it, then one target per line by
- * CDK display path. With {@link FormatTargetListingOptions.long}, each
- * target's stack-qualified logical ID is printed on an indented line
- * beneath it. Exported so a unit test can assert the output shape
- * without running synthesis.
- */
 export function formatTargetListing(
   listing: TargetListing,
   cliName: string,
@@ -159,9 +136,6 @@ export function formatTargetListing(
     ),
   ];
 
-  // Leading blank line + a blank line between groups so each header is a
-  // clear landmark (and the first group is separated from the synth
-  // status that precedes it on stderr).
   return (
     '\n' +
     sections
@@ -181,13 +155,8 @@ function formatSection(
   const lines = [`${title}  ->  ${command}`];
   for (const entry of entries) {
     const primary = entry.displayPath ?? entry.qualifiedId;
-    // Append the API surface kind (REST API v1 / HTTP API v2 / Function URL
-    // / WebSocket) so the API group's otherwise-similar paths are
-    // distinguishable; only `apis` entries carry a kind.
     const shown = displayStackName(primary);
     lines.push(entry.kind ? `  ${shown}  (${entry.kind})` : `  ${shown}`);
-    // The qualified ID is only extra info when a display path was shown;
-    // when it IS the primary, don't repeat it.
     if (long && entry.displayPath) {
       lines.push(`      ${displayStackName(entry.qualifiedId)}`);
     }
@@ -221,24 +190,6 @@ export function createLocalListCommand(opts: CreateLocalListCommandOptions = {})
   return cmd;
 }
 
-/**
- * Register the option block that `cdkl list` adds on top of the shared
- * common / app / context option helpers. Shared between `cdkl list` and any
- * host CLI (e.g. cdkd's `local list`) that wraps the synthesis-driven
- * target enumeration, so adding or renaming a `list`-only flag here
- * propagates to every embedder without duplicate `.addOption(...)` blocks.
- *
- * Calling order only affects `--help` presentation (Commander parses
- * insertion-order-independent). The host-CLI convention is host-specific
- * options first, then this helper, then the shared common / app / context
- * options — host flags / list flags / common flags grouped in three
- * `--help` clusters. Chainable: returns `cmd`.
- *
- * Today `cdkl list` only contributes one non-common flag (`-l, --long`),
- * but the helper is still exposed so the surface-contract test pattern
- * (helper + common == createLocalListCommand) is uniform across every
- * `add<Cmd>SpecificOptions` extraction.
- */
 export function addListSpecificOptions(cmd: Command): Command {
   return cmd.addOption(
     new Option(

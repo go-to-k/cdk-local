@@ -77,15 +77,6 @@ import { resolveContainerRegion } from '../utils/profile-region.js';
 
 const execFileAsync = promisify(execFile);
 
-/**
- * Top-level orchestrator for `cdkl run-task`. Coordinates image
- * preparation, secret resolution, docker-network bring-up, container
- * boot in `dependsOn` order, log streaming, exit propagation, and
- * teardown. Designed to be called from the CLI with an idempotent
- * `cleanup()` hook hoisted in the caller so SIGINT and the outer finally
- * share teardown semantics with `cdkl invoke`.
- */
-
 export class EcsTaskRunnerError extends Error {
   constructor(message: string) {
     super(message);
@@ -95,350 +86,80 @@ export class EcsTaskRunnerError extends Error {
 }
 
 export interface RunEcsTaskOptions {
-  /** `--cluster <name>`. Surfaced to metadata sidecar and the network prefix. */
   cluster: string;
-  /** Override container env vars (SAM-style top-level keys are container names; `Parameters` is global). */
+  /** Keyed by container name; the `Parameters` key applies to every container. */
   envOverrides?: Record<string, Record<string, string | null> | undefined>;
-  /** Host IP to bind published container ports to. Default `127.0.0.1`. */
   containerHost: string;
-  /**
-   * When true, the runner omits EVERY `-p <hostPort>:<containerPort>`
-   * flag from `docker run` (Issue #585). Set by `cdk-local
-   * start-service` for multi-replica services: N replicas of one
-   * service all map the same container port, so publishing a fixed host
-   * port makes the 2nd+ replica fail to boot with `Bind for
-   * 127.0.0.1:<port> failed: port is already allocated` — true whether
-   * the TaskDefinition declares an explicit `hostPort` or omits it (cdk-local
-   * defaults the omitted host port to `containerPort`). Peer comms still
-   * works via container IP / network alias on the shared docker network
-   * (the production-like path — real ECS Service Connect / awsvpc tasks
-   * have per-task ENIs and never share a host port), so dropping the
-   * host-port publish is the correct local analogue. Single-replica
-   * services leave this unset so `curl localhost:<port>` from the host
-   * still works.
-   */
   skipHostPortPublish?: boolean;
-  /**
-   * `--host-port <containerPort>=<hostPort>` overrides (`containerPort ->
-   * hostPort`). When a published container port has an entry here, it is
-   * bound on that host port instead of the declared one. Lets the user
-   * map a privileged container port (e.g. 80) to a non-privileged host
-   * port (e.g. 8080) so the run avoids macOS Docker Desktop's privileged
-   * helper. Empty / unset = bind the declared host port (`host ==
-   * container`).
-   */
   hostPortOverrides?: Record<number, number>;
-  /**
-   * Issue #86 v1 — container ports to publish on docker-assigned EPHEMERAL
-   * host ports (`-p <containerHost>::<port>/tcp`), independent of
-   * {@link skipHostPortPublish}. Set by `cdkl start-alb` for the ALB-fronted
-   * service: each replica publishes its target container port on a unique
-   * ephemeral host port (so N replicas never collide) and the local front-door
-   * round-robins to `127.0.0.1:<ephemeralPort>`. The caller discovers the
-   * assigned host port post-boot via `getPublishedHostPort`. A port listed here
-   * is NOT also fixed-published (the declared `-p host:port:port` is suppressed
-   * for it) so the ephemeral binding is unambiguous. Empty / unset → no extra
-   * publish flags emitted.
-   */
   ephemeralPublishContainerPorts?: number[];
-  /**
-   * Issue #357 — free-host-port allocator used to auto-remap a privileged
-   * declared host port (`< 1024`, e.g. 80) that the user did NOT pin via
-   * `--host-port`, so `docker run` never tries to publish e.g.
-   * `127.0.0.1:80:80` (macOS Docker Desktop rejects privileged-port
-   * publishing through the `com.docker.vmnetd` helper, and a `< 1024` host
-   * port needs root on Linux too). Defaults to {@link pickFreePort};
-   * injected by tests for deterministic ports.
-   */
   allocateHostPort?: () => Promise<number>;
-  /**
-   * AWS Emulator mixed mode: the assumed task role's REAL credentials. The
-   * metadata sidecar then serves the emulator's keys (`taskCredentials`), and
-   * only a container that keeps a `"real-aws"` exception gets these, as env
-   * keys, so no other container can read the real role from 169.254.170.2.
-   */
+  /** Secret: real role credentials, only for containers that keep a "real-aws" exception. */
   mixedModeRoleCredentials?: {
     accessKeyId: string;
     secretAccessKey: string;
     sessionToken?: string;
   };
-  /** Optional STS-issued temp credentials to expose via the metadata sidecar (`--assume-task-role`). */
   taskCredentials?: {
     accessKeyId: string;
     secretAccessKey: string;
     sessionToken?: string;
   };
-  /**
-   * ARN of the task role being assumed. When set, containers get
-   * `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/creds` and a runner-created
-   * network is pinned to `169.254.170.0/24` (ignoring {@link subnetOctet}),
-   * the only place SDKs read task-role credentials from.
-   */
   taskRoleArn?: string;
-  /** Force a `--platform` (default: inferred from task `RuntimePlatform.CpuArchitecture`). */
   platformOverride?: string;
-  /** Skip `docker pull` on every image (sidecar + each container's image). */
   skipPull: boolean;
-  /**
-   * Issue #249 / C8 — skip `docker build` on every CDK-asset container's
-   * local-build path. Requires the deterministic tag to already be in
-   * the local docker registry (built by an earlier run); throws
-   * {@link LocalInvokeBuildError} with an actionable message when the
-   * tag is missing. No-op for `ecr` / `public` container images.
-   * Compatible with {@link skipPull}.
-   */
   skipBuild?: boolean;
-  /**
-   * Optional role ARN to assume before authenticating against ECR for
-   * cross-account / centralized registry pulls (#455). Forwarded to
-   * `pullEcrImage`'s `ecrRoleArn` option. Same-account / same-region
-   * pulls do not need this.
-   */
   ecrRoleArn?: string;
-  /**
-   * The CLI's `--profile`, forwarded to `pullEcrImage` so the ECR auth
-   * authenticates as the profile's account. For `--from-cfn-stack` the
-   * image lives in the deployed (profile) account; without this the
-   * default credential chain authenticates as the wrong account and the
-   * pull is denied. Distinct from `ecrRoleArn` (cross-account via
-   * AssumeRole) — both can be set, in which case the assumed role wins.
-   */
   profile?: string;
-  /** Don't `docker rm -f` containers on task exit; useful for `docker exec` post-mortems. */
   keepRunning: boolean;
-  /** Start the containers and return without streaming logs. */
   detach: boolean;
-  /**
-   * Issue #366 — called ONCE after every container has started (and log
-   * streamers are attached) but BEFORE the runner blocks waiting for the
-   * essential container to exit. Non-detach only. `cdkl run-task` uses it to
-   * print a stable "Task running" banner that the studio serve-manager keys on
-   * to flip the run to `running`.
-   */
   onReady?: () => void;
-  /**
-   * `--region`: AWS region for secret resolution, and the first source of each
-   * container's `AWS_REGION` (the full order is `resolveContainerRegion`'s,
-   * go-to-k/cdk-local#925).
-   */
   region?: string;
-  /**
-   * `--stack-region`: the region the task's stack lives in. Resolving a
-   * plain-name `{{resolve:...}}` reference uses it ahead of the synth region
-   * and `region` (issue #784), the same precedence the Lambda env builder uses.
-   */
   stackRegion?: string;
-  /**
-   * Region the task's state record was loaded from, when a state source
-   * loaded one. A container's `AWS_REGION` falls back to it after the stack's
-   * own region and before the profile's (go-to-k/cdk-local#925).
-   */
   stateRecordRegion?: string;
-  /**
-   * Optional pre-resolved `ImagePlan` map — only used by tests. Production
-   * callers leave undefined and let the runner walk every container's
-   * Image / docker build / ECR pull path.
-   */
   imagePlanByContainer?: Map<string, string>;
-  /**
-   * Issue #238 — per-container `--image-override` tag map (set by the
-   * `start-service` / `start-alb` boot path when an override engine
-   * resolved a local Dockerfile build for this task's representative
-   * container). When a container's name is in this map, the runner
-   * uses the override tag verbatim and skips `prepareOneImage`'s
-   * pull / build path for that container. Sibling containers without
-   * an entry still go through their normal resolution. Distinct from
-   * {@link imagePlanByContainer} (a full short-circuit used by tests).
-   */
   imageOverrideByContainer?: ReadonlyMap<string, string>;
-  /**
-   * Optional second-from-last octet of the link-local /24 subnet for this
-   * task's docker network (1..254). Default 171 without a task role. It is a
-   * preference: the create walks on to a free /24 when another network
-   * holds it. Ignored when {@link taskRoleArn} is set (pinned to 170). See
-   * `buildEndpointSubnet` in `ecs-network.ts`.
-   */
   subnetOctet?: number;
-  /**
-   * Phase 3 of #262 (Issue #460) — extra `--add-host name:ip` flag
-   * pairs the docker-runner injects into EVERY user container's
-   * `docker run` invocation. Used by the Cloud Map / Service Connect
-   * overlay to map `<discoveryName>.<namespace>` (and bare
-   * `<discoveryName>` ClientAlias short forms) to the IP of a peer
-   * replica's container on the host's docker bridge.
-   *
-   * **Shape**: flat array of `['--add-host', 'name:ip', '--add-host', 'name2:ip2', ...]`.
-   * The runner appends these to `docker run` verbatim — caller is
-   * responsible for filtering out self-host (no point adding a
-   * replica's own service to its own resolver) and for building the
-   * flag pairs in the order they should be evaluated (docker's
-   * resolver hits each entry in order; first match wins). Empty /
-   * undefined → no extra flags emitted.
-   */
   addHostFlags?: ReadonlyArray<string>;
-  /**
-   * `host.docker.internal` extra-host mapping(s) to add so this container
-   * can reach a server bound on the host (e.g. an `AWS_ENDPOINT_URL_*`
-   * local endpoint, or a tunneled VPC resource). Resolved ONCE at command
-   * boot via `resolveHostGatewayExtraHosts()` and threaded down here —
-   * merged into the verbatim `--add-host` flag list alongside
-   * {@link addHostFlags}. Empty / undefined → no mapping (Docker Desktop
-   * resolves `host.docker.internal` natively; Linux native dockerd needs
-   * this). Distinct from {@link addHostFlags}, which carries the Cloud Map
-   * peer-discovery entries.
-   */
   hostGatewayExtraHosts?: ReadonlyArray<{ host: string; ip: string }>;
-  /**
-   * Pre-existing docker network + sidecar to reuse instead of letting
-   * the runner create a fresh per-task one. Set by the
-   * `cdkl start-service` CLI which creates ONE shared network at
-   * the start of the run (per design doc § 5 Option A — peer services
-   * can reach each other by IP without docker `network connect`
-   * choreography). When this option is supplied, `runEcsTask`:
-   *   1. Skips `createTaskNetwork()`.
-   *   2. Uses `existingNetwork.networkName` / `sidecarIp` for every
-   *      container's `--network` and `ECS_CONTAINER_METADATA_URI_V4`
-   *      env injection.
-   *   3. Marks `state.network.ownedByCaller = true` so
-   *      `cleanupEcsRun()` does NOT teardown the shared lifecycle —
-   *      only the caller (CLI) tears down once at the end of the run.
-   *
-   * When undefined, the pre-existing per-task lifecycle applies (one
-   * network per task, created + destroyed with the task).
-   */
   existingNetwork?: TaskNetwork;
-  /**
-   * Extra docker `--network-alias <alias>` values to register against
-   * specific containers in the task. Keyed by container name so the
-   * runner only attaches the aliases to the matching container's
-   * `docker run` invocation — Service Connect aliases belong to the
-   * container that declared the matching `PortMappings[].Name`, not
-   * to every container in the task.
-   *
-   * Used by `cdkl start-service` Option A (shared docker
-   * network) so peers can reach this service by its Service Connect
-   * `<discoveryName>` short-form / ClientAlias / fqdn via docker's
-   * built-in DNS server — without depending on a separate Cloud Map
-   * DNS sidecar. Empty / undefined → no extra aliases emitted
-   * (network-aliases default to the container's `--name` only).
-   */
   networkAliasesByContainer?: ReadonlyMap<string, ReadonlyArray<string>>;
-  /**
-   * Issue #805 — containers booted WITHOUT their `--name`-derived
-   * `--network-alias <container.name>`. Set only by the service runner's
-   * rolling rebuild for a shadow container whose name doubles as one of
-   * its withheld Service Connect aliases (`addContainer('api')` +
-   * discoveryName `api`), so peers cannot resolve it before it listens;
-   * the runner attaches the alias once it does.
-   */
   containerNameAliasOmitted?: ReadonlySet<string>;
-  /**
-   * ECS analogue of the Lambda-container credential fix:
-   * synthesized AWS shared credentials file (one INI section under
-   * `[<profileName>]`) bind-mounted read-only into EVERY user
-   * container, plus `AWS_SHARED_CREDENTIALS_FILE` +
-   * `AWS_PROFILE` env-var injection. Lets handlers that call
-   * `fromIni({ profile: '<name>' })` explicitly resolve to the same
-   * `--profile`-resolved creds the metadata sidecar serves, instead
-   * of failing with `CredentialsProviderError: Profile <name> could
-   * not be found` inside the container.
-   *
-   * Set by the CLI ONLY when `--profile` is effective AND
-   * `--assume-task-role` is NOT (precedence: assume-task-role >
-   * profile-file > sidecar). Caller is responsible for the
-   * `writeProfileCredentialsFile()` allocation + `dispose()` cleanup
-   * in its single-flight chain — the runner just plumbs the mount
-   * and env-vars through `buildDockerRunArgs`.
-   */
   profileCredentialsFile?: { hostPath: string; containerPath: string; profileName: string };
-  /**
-   * Credentials set as `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
-   * `AWS_SESSION_TOKEN` in every container whose env has no
-   * `AWS_ACCESS_KEY_ID` after the template and `--env-vars` (issue #883:
-   * `run-task` with no credential flag passes the host's default chain).
-   * The values ride docker's value-from-process-env form, never argv, and
-   * are replaced under `--aws-emulator`.
-   */
   defaultCredentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
 }
 
-/**
- * Single struct that carries everything the orchestrator must tear down,
- * regardless of which step failed. Designed so the caller can hoist a
- * single `cleanup(state)` call in both the outer finally and the SIGINT
- * handler.
- */
 export interface EcsRunState {
   network: TaskNetwork | undefined;
-  /** Resolved docker volume names (`docker volume rm` on teardown). */
   dockerVolumeNames: string[];
-  /** Container name → docker id, in start order. */
   startedContainers: { name: string; id: string }[];
-  /** Active log streams (stop functions). Drained on teardown. */
   logStoppers: ContainerLogStopper[];
-  /**
-   * Per-container host-port publishes recorded as the runner builds the
-   * `docker run -p host:hostPort:containerPort/proto` args, in publish order.
-   * The orchestrator (start-service / run-task) reads this AFTER boot to
-   * print a single consolidated "Endpoints:" banner so users don't have to
-   * scrape it out of the streamed docker-pull output. Empty when
-   * `skipHostPortPublish` (multi-replica) suppresses every publish; for
-   * ALB-fronted single-replica services, only ports OUTSIDE
-   * `ephemeralPublishContainerPorts` are recorded — the front-door owns
-   * its own visibility for the ports it fronts.
-   */
   publishedEndpoints: PublishedHostEndpoint[];
-  /**
-   * Loopback forwarders that OWN a task container's network namespace (issue
-   * #878), recorded once each one reports READY (until then a signal guard
-   * removes it on Ctrl-C). `joined` once
-   * its container started in that namespace: the forwarder then holds the
-   * container's network endpoint (IP, aliases, published ports), and teardown
-   * removes it AFTER the container.
-   */
   forwarders: EcsRunForwarder[];
 }
 
-/** One namespace-owning loopback forwarder of a task container (issue #878). */
 export interface EcsRunForwarder {
-  /** Task-definition name of the container that joins (or will join) it. */
   containerName: string;
-  /** The forwarder's docker name. */
   name: string;
-  /** The forwarder's docker id. */
   id: string;
-  /** True once the container started in the forwarder's namespace. */
   joined: boolean;
 }
 
-/**
- * One static `-p host:hostPort:containerPort/proto` publish that the runner
- * surfaced for an end-user-facing container port. Used to populate the
- * post-boot "Endpoints:" banner.
- */
 export interface PublishedHostEndpoint {
   containerName: string;
   containerPort: number;
   host: string;
   hostPort: number;
   protocol: string;
-  /** True when `--host-port <containerPort>=<hostPort>` remapped the host port. */
   overridden: boolean;
 }
 
 export interface RunEcsTaskResult {
-  /** Exit code of the essential container (0 by default when `--keep-running` and no exit awaited). */
   exitCode: number;
-  /** Name of the essential container whose exit drove the result. */
   essentialContainerName?: string;
   state: EcsRunState;
 }
 
-/**
- * Build a fresh, empty `EcsRunState`. Surfaces a single allocation point
- * so the CLI's `cleanup()` closure doesn't have to reach into runner
- * internals.
- */
 export function createEcsRunState(): EcsRunState {
   return {
     network: undefined,
@@ -450,18 +171,8 @@ export function createEcsRunState(): EcsRunState {
   };
 }
 
-/**
- * How long `runEcsTask` waits, after the essential container exits, for its
- * log stream to end on its own. `docker logs -f` returns as soon as the log is
- * written out, so this bounds only a stream that never closes.
- */
 const LOG_DRAIN_TIMEOUT_MS = 2000;
 
-/**
- * Cleanup the resources tracked in `state`. Idempotent and safe to call
- * from both the outer `finally` AND the SIGINT handler. Errors per-step
- * are logged at debug so cleanup never masks a real handler error.
- */
 export async function cleanupEcsRun(
   state: EcsRunState,
   options: { keepRunning: boolean }
@@ -476,9 +187,7 @@ export async function cleanupEcsRun(
   }
   state.logStoppers = [];
 
-  // A forwarder whose container never started (a failure or ^C between the
-  // two `docker run`s) owns a namespace nothing joins: it only holds the
-  // container's published ports. Removed even under `--keep-running`.
+  // Unjoined forwarders only hold published ports, so remove them even under keepRunning.
   await removeForwarders((state.forwarders ?? []).filter((f) => !f.joined));
   state.forwarders = (state.forwarders ?? []).filter((f) => f.joined);
 
@@ -500,19 +209,14 @@ export async function cleanupEcsRun(
       }
     }
     state.startedContainers = [];
-    // After the containers: each joined its forwarder's network namespace, so
-    // removing a forwarder first would cut the container's network while it
-    // stops. `rm -f`, not `stop`: node as PID 1 ignores SIGTERM.
+    // Remove forwarders after containers, which share their network namespace. PID 1 node ignores
+    // SIGTERM.
     await removeForwarders(state.forwarders);
     state.forwarders = [];
   }
 
-  // Sidecar + network teardown runs unconditionally for runner-owned
-  // networks (the docs spell out that `--keep-running` only spares
-  // user containers — the network + sidecar would otherwise leak
-  // across runs). Caller-owned (shared) networks survive per-task
-  // cleanup — `cdkl start-service` tears down ONCE at the end
-  // of the run after every replica has been cleaned up.
+  // keepRunning spares only user containers; a runner-owned network and sidecar are still torn
+  // down.
   if (state.network && !state.network.ownedByCaller) {
     await destroyTaskNetwork(state.network);
   }
@@ -532,20 +236,9 @@ export async function cleanupEcsRun(
 }
 
 async function removeForwarders(forwarders: readonly EcsRunForwarder[]): Promise<void> {
-  // `removeContainer` logs its own failure at debug and never throws.
   for (const f of forwarders) await removeContainer(f.id || f.name);
 }
 
-/**
- * Merge the Cloud Map peer-discovery `--add-host` flag pairs
- * ({@link RunEcsTaskOptions.addHostFlags}) with the boot-resolved
- * `host.docker.internal` host-gateway mapping(s)
- * ({@link RunEcsTaskOptions.hostGatewayExtraHosts}) into one verbatim
- * `['--add-host', 'name:ip', ...]` list for `docker run`. The host-gateway
- * entry uses a distinct name, so its position relative to the peer entries
- * is irrelevant (docker's resolver matches by name). Pure — exported for
- * the site-level merge test.
- */
 export function mergeHostGatewayAddHostFlags(
   addHostFlags: ReadonlyArray<string> | undefined,
   hostGatewayExtraHosts: ReadonlyArray<{ host: string; ip: string }> | undefined
@@ -556,11 +249,6 @@ export function mergeHostGatewayAddHostFlags(
   ];
 }
 
-/**
- * Top-level entry point. Mutates `state` as it makes progress so the
- * caller's `cleanup(state)` can roll back partial side effects on any
- * thrown error.
- */
 export async function runEcsTask(
   task: ResolvedEcsTask,
   options: RunEcsTaskOptions,
@@ -574,32 +262,20 @@ export async function runEcsTask(
     );
   }
 
-  // Issue #961 — an argv element that did not resolve sits in the array as an
-  // empty placeholder. The CLI paths refuse it right after resolution; this
-  // covers a host that calls the runner directly.
   assertEcsTaskCommandsResolved(task);
 
   for (const w of task.warnings) logger.warn(w);
 
-  // Build the dependency DAG up front so cyclic configs fail before we
-  // touch docker.
   const dag = buildDependencyGraph(task.containers);
   const startOrder = topoSort(dag, task.containers);
 
-  // Under finch's Lima VM a value-less `-e KEY` lands on the limactl argv as
-  // `-e KEY=<value>` (#749). Refuse BEFORE any image is prepared, any secret
-  // fetched or any resource created, unless the operator opted in. Every
-  // container is checked before throwing, so one run names them all.
+  // Refuse before any image, secret fetch or resource: finch puts `-e KEY=<value>` on the limactl
+  // argv.
   const finchRefusals: string[] = [];
   for (const c of task.containers) {
-    // A name `appendEnvFlags` will drop (a docker-client var or a malformed
-    // name, issue #772) never reaches the limactl argv, so it is not refused.
-    // A dynamic-reference env var (#784) becomes plaintext before boot, so it
-    // counts here too — decided from the token's syntax, before any fetch.
     const refusal = finchSecretArgvRefusal(
       [
         ...c.secrets.map((s) => s.name),
-        // A dropped secret reaches the container only through an override.
         ...(c.droppedSecretNames ?? []).filter((n) =>
           overriddenEnvKeys(options.envOverrides, c.name).includes(n)
         ),
@@ -612,10 +288,7 @@ export async function runEcsTask(
   }
   if (finchRefusals.length > 0) throw new EcsTaskRunnerError(finchRefusals.join('\n'));
 
-  // A dynamic reference in `Command` / `EntryPoint` / a health-check command
-  // would have to be resolved ONTO the `docker run` argv, where any local
-  // process can read it. Refuse instead of resolving it there or handing the
-  // container the token (issue #784).
+  // Never resolve dynamic references into argv: any local process can read it.
   const argvRefusals: string[] = [];
   for (const c of task.containers) {
     const fields: Array<[string, string[] | undefined]> = [
@@ -635,24 +308,12 @@ export async function runEcsTask(
   }
   if (argvRefusals.length > 0) throw new EcsTaskRunnerError(argvRefusals.join('\n'));
 
-  // Resolve every container's image. Production callers leave
-  // `imagePlanByContainer` undefined — the resolver below walks the asset
-  // manifest / ECR / public-image path per image.
   const imagePlan = options.imagePlanByContainer ?? new Map<string, string>();
   if (!options.imagePlanByContainer) {
     await prepareImages(task, imagePlan, options);
   }
 
-  // Resolve every container's secrets in parallel BEFORE network /
-  // container boot — any failure short-circuits the whole task. Mirrors
-  // the ECS Agent's "fail-fast on missing secret" UX.
-  //
-  // A secret whose env key `--env-vars` names for this container (or under
-  // `Parameters`; a `null` clear included) is NOT fetched (issue #848): the
-  // override replaces the value in the container anyway, so the AWS call buys
-  // nothing and fails the boot when the caller holds no credentials for the
-  // secret's account. The key stays off the `docker run` argv — see
-  // `buildDockerRunArgs`.
+  // Overridden secrets are not fetched: the caller may lack credentials for the secret's account.
   const allSecrets: { containerName: string; name: string; valueFrom: string }[] = [];
   for (const c of task.containers) {
     const overridden = new Set(overriddenEnvKeys(options.envOverrides, c.name));
@@ -672,10 +333,6 @@ export async function runEcsTask(
   });
   const secretsByContainer = groupSecretsByContainer(resolvedSecrets);
 
-  // CloudFormation dynamic references (`{{resolve:...}}`) in container
-  // `Environment` values — the same resolver every container-env builder
-  // uses (issue #784), fail-fast before any network / container exists, like
-  // the Secrets above. Region: the stack owning the task definition.
   const dynamicEnvByContainer = new Map<
     string,
     { env: Record<string, string>; resolvedKeys: string[] }
@@ -694,7 +351,6 @@ export async function runEcsTask(
           label: `Container ${c.name}`,
           skipKeys: new Set(Object.keys(c.environment).filter((k) => !tokenKeys.has(k))),
           resolver: dynamicRefs,
-          // Mixed mode: this container's own exceptions route the fetches.
           workload: { containerName: c.name },
         })
       );
@@ -703,11 +359,6 @@ export async function runEcsTask(
     dynamicRefs.dispose();
   }
 
-  // Each container's `AWS_REGION`: a deployed task always has its region in
-  // the environment, so not only `--region` but the host variables, the
-  // stack's / state record's region and the profile's reach it
-  // (go-to-k/cdk-local#925). The container's own `Environment` /
-  // `--env-vars` entry still wins (applied after the metadata env).
   const containerRegion = await resolveContainerRegion({
     region: options.region,
     stackRegion: options.stackRegion ?? task.stack?.region,
@@ -715,15 +366,7 @@ export async function runEcsTask(
     profile: options.profile,
   });
 
-  // Bring the network + sidecar up. From this point on the cleanup
-  // path is non-trivial — any failure must `destroyTaskNetwork(state.network)`
-  // for runner-owned networks, but caller-owned (shared) networks survive
-  // per-task cleanup.
   if (options.existingNetwork) {
-    // Option A (design § 5) — `cdkl start-service` creates one
-    // shared network at the start of the run; every replica reuses it.
-    // The runner marks the state's network as caller-owned so
-    // `cleanupEcsRun()` skips teardown (only the CLI tears down once).
     state.network = { ...options.existingNetwork, ownedByCaller: true };
   } else {
     const netCreateOpts: Parameters<typeof createTaskNetwork>[0] = {
@@ -732,28 +375,15 @@ export async function runEcsTask(
     };
     if (options.taskCredentials) netCreateOpts.credentials = options.taskCredentials;
     if (options.cluster) netCreateOpts.cluster = options.cluster;
-    // A task role pins the AWS-documented 169.254.170.0/24 (no octet):
-    // SDKs read `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` only from
-    // 169.254.170.2, so a run that holds that /24 is a conflict, not a
-    // reason to move. Without a role nothing needs that address, so the
-    // create walks the free /24s from 171 (the walk skips 170), leaving
-    // 170 to task-role runs (issue #850).
+    // SDKs read task-role credentials only from 169.254.170.2, so a task role must keep that /24.
     if (!options.taskRoleArn) {
       netCreateOpts.subnetOctet = options.subnetOctet ?? SHARED_SVC_SUBNET_OCTET;
     }
     state.network = await createTaskNetwork(netCreateOpts);
   }
 
-  // Realize docker volumes (per-task `Scope: 'task'` are torn down at
-  // cleanup; `Scope: 'shared'` would survive but the docs explicitly
-  // pin v1 to per-task semantics).
   const volumeByName = await realizeDockerVolumes(task.volumes, state);
 
-  // Issue #357 — auto-remap privileged declared host ports (< 1024) the user
-  // did NOT pin via `--host-port` to free high ports, so `docker run` never
-  // tries to publish e.g. `127.0.0.1:80:80` (macOS Docker Desktop rejects
-  // privileged-port publishing; a < 1024 host port needs root). Skipped when
-  // host-port publishing is suppressed (multi-replica — nothing is published).
   let effectiveHostPortOverrides = options.hostPortOverrides;
   let autoRemappedContainerPorts: ReadonlySet<number> | undefined;
   if (!options.skipHostPortPublish) {
@@ -770,19 +400,11 @@ export async function runEcsTask(
     }
   }
 
-  // Merge the Cloud Map peer-discovery `--add-host` flags with the
-  // boot-resolved `host.docker.internal:host-gateway` mapping so every
-  // container can also reach a server on the host (an `AWS_ENDPOINT_URL_*`
-  // local endpoint / tunneled VPC resource). Both are verbatim
-  // `['--add-host', 'name:ip', ...]` pairs; the host-gateway entry uses a
-  // distinct name so order vs the peer entries is irrelevant.
   const mergedAddHostFlags = mergeHostGatewayAddHostFlags(
     options.addHostFlags,
     options.hostGatewayExtraHosts
   );
 
-  // Pre-compute every container's CMD args so the start loop only does
-  // docker calls.
   const dockerCmds = new Map<
     string,
     {
@@ -849,8 +471,6 @@ export async function runEcsTask(
       loopbackPorts: built.loopbackPorts,
       ...(built.forwarder ? { forwarder: built.forwarder } : {}),
     });
-    // Warn HERE, in the build loop, so every container's dropped keys are
-    // reported even when an earlier container's `docker run` fails (#772).
     if (built.collisions.length > 0) {
       logger.warn(
         describeRefusedSensitiveEnvKeys(
@@ -862,13 +482,6 @@ export async function runEcsTask(
     for (const ep of built.publishedEndpoints) state.publishedEndpoints.push(ep);
   }
 
-  // Boot containers in dependency order. Each container's `dependsOn`
-  // gates its start: START condition needs `docker run` to have
-  // returned; COMPLETE / SUCCESS / HEALTHY each wait for the dependency
-  // container's lifecycle to reach the matching state. The DAG's
-  // `startOrder` is the dependency-respecting topological order; any
-  // remaining condition gating fires inside the per-container
-  // `awaitDependencies` step.
   const startedByName = new Map<string, { id: string; container: ResolvedEcsContainer }>();
   const logStopperByName = new Map<string, ContainerLogStopper>();
   for (const containerName of startOrder) {
@@ -878,12 +491,6 @@ export async function runEcsTask(
     const cmd = dockerCmds.get(container.name)!;
     const { sensitiveEnv, loopbackPorts } = cmd;
     let args = cmd.args;
-    // Reach a loopback AWS endpoint on the host from inside the container
-    // (workload-aws-wiring.ts): a forwarder that OWNS the container's network
-    // namespace starts FIRST, and on READY the container joins it, so its
-    // first AWS call cannot race the forwarder (issue #878). Without a
-    // forwarder (outside `--aws-emulator` a failed one is a warning) the
-    // container starts on its own network endpoint.
     const wiring = getActiveWorkloadAwsWiring();
     let joined: EcsRunForwarder | undefined;
     if (cmd.forwarder && wiring && loopbackPorts.length > 0) {
@@ -905,7 +512,6 @@ export async function runEcsTask(
       `Starting container ${displayIdent(container.name)} (image=${displayIdent(imagePlan.get(container.name))})`
     );
     let id: string;
-    // Under finch's Lima VM these values reach the limactl argv (#749).
     warnFinchArgvExposure(Object.keys(sensitiveEnv));
     try {
       const { stdout } = await execFileAsync(getDockerCmd(), args, {
@@ -921,8 +527,6 @@ export async function runEcsTask(
     }
     state.startedContainers.push({ name: container.name, id });
     if (joined) joined.joined = true;
-    // Without one, a `--watch` restart attaches a forwarder for exactly the
-    // ports this container's env points at (none when the task overrode it).
     else if (wiring) rememberForwardedPorts(id, wiring, loopbackPorts);
     startedByName.set(container.name, { id, container });
 
@@ -937,16 +541,8 @@ export async function runEcsTask(
     return { exitCode: 0, state };
   }
 
-  // Issue #366 — every container is up + log streamers attached; signal ready
-  // BEFORE blocking on the essential container's exit so a caller (the studio
-  // serve-manager) can flip the run to `running`.
   options.onReady?.();
 
-  // Wait for the essential container to exit. AWS-side ECS treats the
-  // first `essential: true` container as the task-driving one; cdk-local
-  // mirrors that. When no container declares `essential: false`, every
-  // container is essential — we use `containers[0]` as the
-  // task-driving one.
   const essential = task.containers.find((c) => c.essential) ?? task.containers[0]!;
   const essentialId = startedByName.get(essential.name)?.id;
   if (!essentialId) {
@@ -955,20 +551,11 @@ export async function runEcsTask(
     );
   }
   const exitCode = await waitForContainerExit(essentialId);
-  // Let the essential container's `docker logs -f` relay what it has left
-  // before teardown stops it: a container that exits right after starting
-  // otherwise loses its output (go-to-k/cdk-local#990).
+  // Drain logs before teardown, or a quickly exiting container loses its output.
   await logStopperByName.get(essential.name)?.drain(LOG_DRAIN_TIMEOUT_MS);
   return { exitCode, essentialContainerName: essential.name, state };
 }
 
-/**
- * Build the directed graph for `dependsOn` ordering. Each container is
- * a node; an edge `A -> B` means A must start AFTER B. graphlib's
- * topological sort returns B before A so the start loop walks the array
- * in correct order. Cyclic graphs are rejected up front with the
- * offending cycle named.
- */
 export function buildDependencyGraph(containers: ResolvedEcsContainer[]): graphlib.Graph {
   const g = new graphlib.Graph({ directed: true });
   for (const c of containers) g.setNode(c.name);
@@ -987,19 +574,6 @@ export function buildDependencyGraph(containers: ResolvedEcsContainer[]): graphl
 }
 
 export function topoSort(g: graphlib.Graph, containers: ResolvedEcsContainer[]): string[] {
-  // Layered topological sort with template-order tiebreak. Each node's
-  // depth = max(depth of nodes it depends on) + 1; nodes with no
-  // dependencies are at depth 0. Sorting by (depth, templateIndex)
-  // guarantees dependencies are listed before dependents (valid topo
-  // order) AND that siblings at the same depth follow the user's
-  // template order. The pre-fix double-sort (`topsort.reverse().sort()`)
-  // re-ranked globally by template index and could violate topo order
-  // when an adversarial template listed a dependent BEFORE its
-  // dependency.
-  //
-  // Edges point dependent -> dependency; a node's depth is one more
-  // than the max depth of any node it points to. Cycles are rejected up
-  // front in `buildDependencyGraph`, so memoized recursion terminates.
   const depth = new Map<string, number>();
   const computeDepth = (name: string): number => {
     const cached = depth.get(name);
@@ -1030,13 +604,6 @@ export function topoSort(g: graphlib.Graph, containers: ResolvedEcsContainer[]):
     });
 }
 
-/**
- * Await the dependency conditions for one container. Walks the
- * container's `dependsOn` list in order, blocking on each according to
- * its condition. START is a no-op when the dependency is already in
- * `startedByName` (graphlib has already ordered dependencies before
- * dependents).
- */
 async function awaitDependencies(
   container: ResolvedEcsContainer,
   started: Map<string, { id: string; container: ResolvedEcsContainer }>
@@ -1050,7 +617,6 @@ async function awaitDependencies(
     }
     switch (dep.condition) {
       case 'START':
-        // already started — the topological order guarantees this.
         break;
       case 'COMPLETE':
         await waitForContainerExit(entry.id);
@@ -1071,13 +637,6 @@ async function awaitDependencies(
   }
 }
 
-/**
- * Poll `docker inspect --format '{{.State.Health.Status}}'` until the
- * container reports `healthy`, capped at 5 minutes (AWS-side ECS uses
- * the user-declared interval × retries × startPeriod budget but we keep
- * a fixed local cap so a hung healthcheck doesn't block teardown
- * indefinitely).
- */
 async function waitForContainerHealthy(containerId: string, displayName: string): Promise<void> {
   const logger = getLogger().child('ecs-runner');
   const deadline = Date.now() + 5 * 60 * 1000;
@@ -1103,7 +662,6 @@ async function waitForContainerHealthy(containerId: string, displayName: string)
       }
     } catch (err) {
       if (err instanceof EcsTaskRunnerError) throw err;
-      // `docker inspect` may transiently fail right after start; log and retry.
       logger.debug(
         `docker inspect on ${displayIdent(displayName)} failed: ${err instanceof Error ? err.message : String(err)}`
       );
@@ -1134,7 +692,7 @@ async function stopContainer(containerId: string, graceSeconds: number): Promise
   try {
     await execFileAsync(getDockerCmd(), ['stop', '-t', String(graceSeconds), containerId]);
   } catch {
-    // Ignore — the subsequent `docker rm -f` covers stuck containers.
+    // Ignore: the later `docker rm -f` covers stuck containers.
   }
 }
 
@@ -1142,33 +700,13 @@ function sleep(ms: number): Promise<void> {
   return new Promise((res) => setTimeout(res, ms));
 }
 
-/**
- * Resolve every container's `Image` to a tag the runner can pass to
- * `docker run`. The map is keyed by container name; entries are
- * populated in parallel up to the asset-manifest bound (single
- * `docker build` for shared assets is left to docker's own cache).
- */
-// Exported for unit testing — the `imageOverrideByContainer`
-// short-circuit (issue #238) is the load-bearing contract for
-// `--image-override` end-to-end, but `runEcsTask` is too heavy to drive
-// for a single short-circuit branch (network + secrets + docker run /
-// log stream / exit propagation). Exposing `prepareImages` lets us
-// behaviourally cover the override branch without booting the full
-// task runner.
 export async function prepareImages(
   task: ResolvedEcsTask,
   out: Map<string, string>,
   options: RunEcsTaskOptions
 ): Promise<void> {
   const logger = getLogger().child('ecs-runner');
-  // Sequential is fine — most tasks have 1–3 containers and each
-  // `docker build` / pull would saturate IO anyway.
   for (const container of task.containers) {
-    // Issue #238 — per-container --image-override tag short-circuit.
-    // The override engine already built + tagged this image locally;
-    // skip the pull / build path entirely so we never `docker pull`
-    // a deterministic local-only tag (which doesn't exist in any
-    // registry).
     const overrideTag = options.imageOverrideByContainer?.get(container.name);
     if (overrideTag !== undefined) {
       out.set(container.name, overrideTag);
@@ -1183,12 +721,6 @@ export async function prepareImages(
   }
 }
 
-/**
- * The deterministic local tag of an ECS CDK-asset image:
- * `<prefix>-run-task-<assetHash16>[-<arch>]`. The architecture suffix is the
- * build platform (`linux/arm64` -> `arm64`); absent when the build takes the
- * host's architecture.
- */
 export function ecsAssetImageTag(
   assetHash: string | undefined,
   buildPlatform: string | undefined
@@ -1202,15 +734,11 @@ async function prepareOneImage(
   options: RunEcsTaskOptions
 ): Promise<string> {
   const image: ResolvedEcsImage = container.image;
-  // The SAME platform `buildDockerRunArgs` hands to `docker run`, so the
-  // image is built / pulled for the architecture it runs as (#1038).
+  // Must be the same platform `buildDockerRunArgs` passes to `docker run`.
   const platform = resolveEcsTaskPlatform(task, options.platformOverride);
   switch (image.kind) {
     case 'same-stack-ecr':
     case 'unresolved':
-      // Issue #847 — no URI to pull. The CLI paths refuse this before any
-      // resource exists (`assertEcsTaskImagesResolvable`); this covers a host
-      // that calls the runner directly.
       throw new EcsTaskRunnerError(image.unresolvedReason);
     case 'public': {
       await pullImage(image.uri, options.skipPull, platform);
@@ -1257,24 +785,10 @@ async function prepareOneImage(
             'Re-synthesize the CDK app and retry.'
         );
       }
-      // The build platform is the run platform when one is resolved, else the
-      // asset's own `platform` (what `buildDockerImage` falls back to), else
-      // the host's. It is part of the tag so `--no-build` never reuses an
-      // image built for another architecture (#1038).
+      // The platform is part of the tag so `--no-build` never reuses another architecture's image.
       const tag = ecsAssetImageTag(image.assetHash, platform ?? asset.source.platform);
-      // Issue #249 / C8 — `--no-build` short-circuit. Skip docker build
-      // entirely when the deterministic local tag is already in the
-      // registry from an earlier run; error with an actionable message
-      // when missing so the user knows to drop `--no-build` or pre-build
-      // manually.
-      //
-      // Reject the cache-hit path when `image.assetHash` is undefined:
-      // the tag falls back to `...-single`, which is shared across
-      // multiple invocations against unrelated assets. A `--no-build`
-      // cache hit on that synthetic key would silently reuse a stale
-      // image from an unrelated prior run. Force the user to drop
-      // `--no-build` (so the next build seeds a stable hash) or to
-      // re-synthesize the CDK app with `assetHash` set.
+      // Without assetHash the tag is shared by unrelated assets, so `--no-build` could run a stale
+      // image.
       if (options.skipBuild === true) {
         const logger = getLogger().child('ecs-runner');
         if (image.assetHash === undefined) {
@@ -1301,8 +815,6 @@ async function prepareOneImage(
       }
       const actualTag = await buildDockerImage(asset, cdkOutDir, {
         tag,
-        // The containment bound for `source.directory`: the app's outdir,
-        // Stage-aware (go-to-k/cdk-local#745).
         assetOutdir: assetPathDirs(task.stack).assetOutdir,
         ...(platform !== undefined && { platform }),
         wrapError: (stderr: string) =>
@@ -1314,11 +826,6 @@ async function prepareOneImage(
         workload: { containerName: container.name },
       });
       if (actualTag !== tag) {
-        // `executable` source mode returns the script's own tag — re-tag
-        // to the deterministic `tag` so the downstream `docker run` finds
-        // the image under the expected name. Routed through the shared
-        // `runDockerStreaming` helper for consistency with publisher /
-        // local-invoke.
         try {
           await runDockerStreaming(['tag', actualTag, tag]);
         } catch (err) {
@@ -1333,13 +840,6 @@ async function prepareOneImage(
   }
 }
 
-/**
- * `docker volume create` for every `DockerVolumeConfiguration` entry.
- * Anonymous + host-path volumes need no create call — they're realized
- * at `docker run` time via `-v <hostPath>:<containerPath>`.
- *
- * Exported for unit testing.
- */
 export async function realizeDockerVolumes(
   volumes: ResolvedEcsVolume[],
   state: EcsRunState
@@ -1389,7 +889,6 @@ function randHex(bytes: number): string {
   return randomBytes(bytes).toString('hex');
 }
 
-/** Env keys a `--env-vars` override names for this container (a `null` clear included). */
 function overriddenEnvKeys(
   overrides: RunEcsTaskOptions['envOverrides'],
   containerName: string
@@ -1401,13 +900,10 @@ function overriddenEnvKeys(
   ];
 }
 
-/** Env keys whose template value holds a dynamic reference that will be resolved. */
 function dynamicReferenceEnvKeys(
   container: ResolvedEcsTask['containers'][number],
   overrides: RunEcsTaskOptions['envOverrides']
 ): string[] {
-  // A `Secrets` entry of the same name replaces the env value in the
-  // container, so its token is never what the container receives.
   const skip = new Set([
     ...container.sensitiveEnvKeys,
     ...container.secrets.map((s) => s.name),
@@ -1442,118 +938,28 @@ interface BuildDockerRunArgs {
   roleArn: string | undefined;
   platformOverride: string | undefined;
   region: string | undefined;
-  /**
-   * Optional sidecar IP for the metadata-endpoints sidecar on this
-   * task's docker network. Defaults to `169.254.170.2`; `cdk-local
-   * start-service` overrides per replica so each replica's containers
-   * point at their own sidecar instance.
-   */
   sidecarIp?: string;
-  /**
-   * {@link RunEcsTaskOptions.taskCredentials}. Read only under `--aws-emulator`
-   * (not mixed mode): a task role the emulator's STS issued then replaces the
-   * emulator's keys in the container env (go-to-k/cdk-local#951).
-   */
   taskCredentials?: {
     accessKeyId: string;
     secretAccessKey: string;
     sessionToken?: string;
   };
-  /** {@link RunEcsTaskOptions.mixedModeRoleCredentials}. */
   mixedModeRoleCredentials?: {
     accessKeyId: string;
     secretAccessKey: string;
     sessionToken?: string;
   };
-  /**
-   * Issue #585 — when true, omit EVERY `-p <hostPort>:<containerPort>`
-   * flag. Set by `cdkl start-service` for multi-replica services
-   * so the 2nd+ replica does not collide on a shared host port (see the
-   * matching field on {@link RunEcsTaskOptions} for the full rationale).
-   */
   skipHostPortPublish?: boolean;
-  /**
-   * `--host-port` overrides (`containerPort -> hostPort`); see the
-   * matching field on {@link RunEcsTaskOptions}. Includes the privileged-port
-   * auto-remaps (issue #357) merged over the user's pins by the caller.
-   */
   hostPortOverrides?: Record<number, number>;
-  /**
-   * Issue #357 — container ports whose `hostPortOverrides` entry is an
-   * automatic privileged-port remap (not a user `--host-port` pin), so the
-   * publish log labels them "(privileged-port auto-remap)" rather than
-   * "(--host-port override)".
-   */
   autoRemappedContainerPorts?: ReadonlySet<number>;
-  /**
-   * Issue #86 v1 — container ports to publish on EPHEMERAL host ports, used by
-   * the local ALB front-door. A port is published (as
-   * `-p <containerHost>::<port>/<proto>`) only when THIS container declares a
-   * matching `portMappings` entry, so the flag lands on the target container
-   * even when {@link skipHostPortPublish} dropped the declared mappings. See
-   * the matching field on {@link RunEcsTaskOptions}.
-   */
   ephemeralPublishContainerPorts?: number[];
-  /**
-   * Issue #460 — extra `--add-host name:ip` flag pairs forwarded
-   * verbatim to `docker run`. Used by the Cloud Map overlay so
-   * `<discoveryName>.<namespace>` (and bare ClientAlias short forms)
-   * resolve inside this container. Caller is responsible for the
-   * flag-pair shape (`['--add-host', 'name:ip', ...]`).
-   */
   addHostFlags?: ReadonlyArray<string>;
-  /**
-   * Issue #460 / design § 5 Option A — extra `--network-alias <alias>`
-   * values the runner adds to the `docker run` invocation. Used by
-   * `cdkl start-service` shared-network mode so peers can reach
-   * this container by its Service Connect discoveryName / ClientAlias
-   * / fqdn via docker's built-in DNS server. The container's
-   * `--name`-derived alias is ALWAYS added (line 813); these are
-   * additional aliases registered alongside it.
-   */
   networkAliases?: ReadonlyArray<string>;
-  /**
-   * Issue #805 — skip the `--network-alias <container.name>` this
-   * builder otherwise always adds (see `containerNameAliasOmitted`).
-   */
   omitContainerNameAlias?: boolean;
-  /**
-   * ECS analogue of the Lambda-container credential fix — bind-mounts
-   * a host-side AWS shared credentials file (one `[<profileName>]`
-   * INI section) read-only into the container and sets
-   * `AWS_SHARED_CREDENTIALS_FILE` + `AWS_PROFILE` env vars so handler
-   * code calling `fromIni({ profile })` resolves to the same creds
-   * the metadata sidecar serves. When undefined (the default), no
-   * mount / env vars are emitted — `--profile` is forwarded to the
-   * sidecar only.
-   */
   profileCredentialsFile?: { hostPath: string; containerPath: string; profileName: string };
-  /**
-   * Credentials set as `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
-   * `AWS_SESSION_TOKEN` in every container whose env has no
-   * `AWS_ACCESS_KEY_ID` after the template and `--env-vars` (issue #883:
-   * `run-task` with no credential flag passes the host's default chain).
-   * The values ride docker's value-from-process-env form, never argv, and
-   * are replaced under `--aws-emulator`.
-   */
   defaultCredentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
 }
 
-/**
- * Parse `--host-port <containerPort>=<hostPort>` overrides into a
- * `containerPort -> hostPort` map.
- *
- * By default cdk-local publishes a container port on the SAME host port
- * (`host == container`), which is predictable but fails on macOS for
- * privileged ports (< 1024): Docker Desktop binds those through the
- * `com.docker.vmnetd` privileged helper, which prompts for an admin
- * password and fails when cancelled. Rather than silently changing the
- * host port, the user opts in explicitly — e.g. `--host-port 80=8080`
- * publishes the container's port 80 on host port 8080.
- *
- * Repeatable; each value is `<containerPort>=<hostPort>` with both in
- * 1-65535. Throws on a malformed value so the CLI surfaces a clear error.
- */
 export function parseHostPortOverrides(values: string[] | undefined): Record<number, number> {
   const out: Record<number, number> = {};
   for (const raw of values ?? []) {
@@ -1578,33 +984,6 @@ export function parseHostPortOverrides(values: string[] | undefined): Record<num
   return out;
 }
 
-/**
- * Issue #357 — auto-remap privileged declared host ports to free high host
- * ports so `docker run` never tries to publish e.g. `127.0.0.1:80:80`.
- *
- * For each container port whose DECLARED host port (`hostPort ?? containerPort`)
- * is privileged (`< 1024`), is NOT already pinned by a user `--host-port`
- * override, and is NOT an ephemeral front-door port, a free high host port is
- * allocated and recorded as an additional override. A loud WARN names the remap
- * and the `--host-port` escape hatch so the change is never silent. The
- * returned map is keyed by containerPort and meant to be merged OVER the user
- * overrides (which always win).
- *
- * Why: macOS Docker Desktop rejects publishing a privileged host port through
- * the `com.docker.vmnetd` helper, and a `< 1024` host port needs root on Linux
- * — so a single-replica `start-service` / `run-task` / `start-alb` publish of a
- * task definition that declares container port 80 used to fail at `docker run`.
- * Remapping makes it work out of the box; the user can still pin a specific
- * (even privileged) port with `--host-port`.
- *
- * Pure except for the injected `allocate` (a free-host-port finder). Callers
- * skip this entirely when host-port publishing is suppressed (multi-replica).
- * One remap per containerPort (the override map is flat / keyed by container
- * port), matching the existing `--host-port` semantics.
- *
- * Applied automatically by `runEcsTask`; exported (no leading underscore) so the
- * unit tests can assert the remap decisions directly with an injected allocator.
- */
 export async function resolvePrivilegedHostPortRemaps(opts: {
   task: ResolvedEcsTask;
   userOverrides: Record<number, number> | undefined;
@@ -1617,11 +996,11 @@ export async function resolvePrivilegedHostPortRemaps(opts: {
   for (const container of task.containers) {
     for (const pm of container.portMappings) {
       const cp = pm.containerPort;
-      if (seen.has(cp)) continue; // one remap per container port (flat override map)
-      if (ephemeralPorts.has(cp)) continue; // front-door ephemeral publish, not a fixed bind
-      if (userOverrides && userOverrides[cp] !== undefined) continue; // user pinned it explicitly
+      if (seen.has(cp)) continue;
+      if (ephemeralPorts.has(cp)) continue;
+      if (userOverrides && userOverrides[cp] !== undefined) continue;
       const declaredHostPort = pm.hostPort ?? cp;
-      if (declaredHostPort >= 1024) continue; // not privileged — leave it
+      if (declaredHostPort >= 1024) continue;
       seen.add(cp);
       const freePort = await allocate();
       remaps[cp] = freePort;
@@ -1638,10 +1017,6 @@ export async function resolvePrivilegedHostPortRemaps(opts: {
   return remaps;
 }
 
-/**
- * Env keys that name a container's own credential source. When any is set,
- * `defaultCredentials` is not filled in (issue #883).
- */
 const OWN_CREDENTIAL_SOURCE_KEYS = [
   'AWS_ACCESS_KEY_ID',
   'AWS_SECRET_ACCESS_KEY',
@@ -1653,41 +1028,21 @@ const OWN_CREDENTIAL_SOURCE_KEYS = [
   'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI',
 ] as const;
 
-/**
- * Build the full `docker run -d` argument list for one container.
- * Exported (no-leading-underscore) so the unit tests can assert against
- * the shape directly without spawning a process.
- */
 export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
   args: string[];
   sensitiveEnv: Record<string, string>;
-  /** Sensitive keys refused by {@link appendEnvFlags} (issue #772); names only. */
   collisions: string[];
   publishedEndpoints: PublishedHostEndpoint[];
-  /** Loopback ports the final env still points at (the forwarder serves them). */
   loopbackPorts: number[];
-  /**
-   * Set when {@link loopbackPorts} is non-empty: the loopback forwarder that
-   * OWNS this container's network namespace (issue #878). The runner starts it
-   * first and, on READY, runs {@link forwarder.args} -- this same container
-   * joined to the forwarder with `--network container:<name>` -- in place of
-   * `args`, so the app's first AWS call cannot race the forwarder.
-   */
   forwarder?: {
-    /** The forwarder container's name (`<container docker name>-awsfwd`). */
     name: string;
-    /** What Docker refuses on a `--network container:` joiner, carried by the forwarder. */
     namespace: LoopbackForwarderNamespace;
-    /** This container's `docker run` argv joined to the forwarder's namespace. */
     args: string[];
   };
 } {
   const { task, container, image, network, volumeByName, secrets, containerHost, roleArn } = opts;
-  // `args` runs the container on its own network endpoint. `joinArgs` runs the
-  // same container in the loopback forwarder's namespace: every flag Docker
-  // refuses with `--network container:<id>` (`--network-alias`, `-p`,
-  // `--add-host`, `--link`) goes to the forwarder's namespace instead. A flag
-  // pushed through `both` reaches both argvs.
+  // Docker refuses --network-alias, -p, --add-host, --link with `--network container:`; the owner
+  // gets them.
   const args: string[] = ['run', '-d'];
   const joinArgs: string[] = ['run', '-d'];
   const both = (...xs: string[]): void => {
@@ -1700,7 +1055,6 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
   const ownerLinks: string[] = [];
   const publishedEndpoints: PublishedHostEndpoint[] = [];
 
-  // Stable name so siblings can reach this container via DNS.
   const dockerName = `${getEmbedConfig().resourceNamePrefix}-${task.family}-${container.name}-${randHex(3)}`;
   const forwarderName = `${dockerName}-awsfwd`;
   both('--name', dockerName);
@@ -1711,12 +1065,6 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     ownerAliases.push(container.name);
   }
 
-  // Issue #460 / design § 5 Option A — extra `--network-alias` for
-  // every Service Connect discoveryName / ClientAlias short-form /
-  // fqdn this container should be reachable as. With a shared docker
-  // network across all services in the CLI run, peers resolve any
-  // alias via docker's built-in DNS server — no extra DNS sidecar
-  // needed. De-duplicated against the `container.name` alias above.
   if (opts.networkAliases && opts.networkAliases.length > 0) {
     const seen = new Set<string>([container.name]);
     for (const a of opts.networkAliases) {
@@ -1728,15 +1076,8 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     }
   }
 
-  // Issue #460 — Cloud Map / Service Connect overlay. The
-  // `--add-host` flags here come from the in-process CloudMapRegistry
-  // populated by the service runner after each peer replica boots.
-  // Multi-replica routing is approximated as "first registered
-  // endpoint per fqdn" — full multi-instance DNS rotation requires
-  // the deferred DNS-sidecar option (§6 of the design).
   if (opts.addHostFlags && opts.addHostFlags.length > 0) {
     for (const f of opts.addHostFlags) args.push(f);
-    // Verbatim `['--add-host', 'name:ip', ...]` pairs: the values go to the owner.
     for (let i = 0; i + 1 < opts.addHostFlags.length; i++) {
       if (opts.addHostFlags[i] === '--add-host') ownerAddHosts.push(opts.addHostFlags[++i]!);
     }
@@ -1745,25 +1086,11 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
   const resolvedPlatform = resolveEcsTaskPlatform(task, opts.platformOverride);
   if (resolvedPlatform) {
     both('--platform', resolvedPlatform);
-    // An ECS task container threads `--platform` too (RuntimePlatform /
-    // override), but runs via execFileAsync rather than runDetached — so
-    // surface CPU emulation here as well: a Swift/Rust ECS task can die
-    // under emulation with the same opaque `exec format error`.
     warnIfEmulatedPlatform(resolvedPlatform, { label: `${task.family}/${container.name}` });
   }
 
-  // Issue #585 — multi-replica services skip the host-port publish.
-  // N replicas of one service all map the same container port; binding
-  // a fixed host port makes the 2nd+ replica fail with `port is already
-  // allocated`. Peer comms still works via container IP / network alias
-  // on the shared docker network (production-like — real ECS Service
-  // Connect tasks have per-task ENIs and never share a host port).
-  // Ports that are published ephemerally for the front-door (below) must NOT
-  // also get the fixed declared publish — otherwise a single-replica ALB
-  // service would bind the same container port TWICE (`-p host:80:80` AND
-  // `-p host::80`), and `getPublishedHostPort` could read the fixed binding
-  // instead of the ephemeral one. The ephemeral publish is the front-door's
-  // sole binding for these ports.
+  // Ephemeral ports must not also be fixed-published, or the port lookup may read the fixed
+  // binding.
   const ephemeralPorts = new Set(opts.ephemeralPublishContainerPorts ?? []);
   if (!opts.skipHostPortPublish) {
     for (const pm of container.portMappings) {
@@ -1798,13 +1125,6 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     }
   }
 
-  // Issue #86 v1 — ALB front-door ephemeral publish. For each requested
-  // target container port that THIS container actually declares, publish it on
-  // a docker-assigned ephemeral host port (`-p <host>::<port>/<proto>`),
-  // independent of skipHostPortPublish. N replicas can each publish the same
-  // container port without colliding because the host port is unallocated; the
-  // service runner discovers the assigned port via `getPublishedHostPort` and
-  // round-robins the front-door to it.
   if (ephemeralPorts.size > 0) {
     const alreadyEphemeral = new Set<number>();
     for (const pm of container.portMappings) {
@@ -1816,21 +1136,8 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     }
   }
 
-  // Bind-mount the host-side profile credentials file read-only at the
-  // fixed in-container path so `fromIni({
-  // profile })` handlers resolve to the same creds the sidecar
-  // serves. The `:ro` flag is load-bearing: a compromised handler
-  // must not be able to tamper with the host-side temp file. Set
-  // BEFORE the user's own `MountPoints` so a (malformed) user mount
-  // that targets `/cdk-local-aws/credentials` doesn't shadow the
-  // creds file — docker honors mount-order by container path
-  // uniqueness; a later mount at the same target would fail or shadow.
-  // The process-wide AWS wiring (workload-aws-wiring.ts): under
-  // `--aws-emulator` no host credential file reaches the container.
+  // Keep `:ro` so a handler cannot tamper with the host file; mount before the user's MountPoints.
   const wiring = getActiveWorkloadAwsWiring();
-  // A mixed-mode container keeping no "real-aws" exception gets the emulator's
-  // keys only, so judge on the env it will end up with (template, then the
-  // `--env-vars` layers, as assembled below).
   const previewEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(container.environment)) defineOwnKey(previewEnv, k, v);
   if (opts.envOverrides) {
@@ -1849,8 +1156,6 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     }
   }
 
-  // Mounts: walk the container's `MountPoints` and look up the matching
-  // volume to decide bind-mount vs docker volume.
   for (const mp of container.mountPoints) {
     const v = volumeByName.get(mp.sourceVolume);
     if (!v) continue;
@@ -1859,7 +1164,6 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
         const ro = mp.readOnly ? ':ro' : '';
         both('-v', `${v.hostPath}:${mp.containerPath}${ro}`);
       } else {
-        // Anonymous: only the container path, docker manages the volume.
         both('-v', mp.containerPath);
       }
     } else {
@@ -1869,16 +1173,6 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     }
   }
 
-  // Env precedence (highest wins):
-  //   1. function-specific `--env-vars` entry
-  //   2. global `Parameters` `--env-vars` entry
-  //   3. resolved secrets
-  //   4. template literal env
-  //   5. forwarded AWS endpoint / CA entries (workload-aws-wiring, `forward` mode)
-  //   6. profile credentials file env (AWS_SHARED_CREDENTIALS_FILE / AWS_PROFILE)
-  //   7. metadata sidecar env (sidecar URL / role URL)
-  // Default-chain credentials (`defaultCredentials`) then fill an env that
-  // names no credential source of its own. `--aws-emulator` is applied after all of them and wins over every layer.
   let finalEnv: Record<string, string> = {};
   const metaEnv = buildMetadataEnv({
     containerName: container.name,
@@ -1887,8 +1181,6 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     ...(opts.sidecarIp !== undefined && { sidecarIp: opts.sidecarIp }),
   });
   Object.assign(finalEnv, metaEnv);
-  // Mixed mode with a task role: the sidecar serves the emulator's keys, and
-  // the real role reaches only a container that keeps an exception, as env.
   if (
     opts.mixedModeRoleCredentials &&
     wiring?.mixed &&
@@ -1901,25 +1193,14 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
       finalEnv['AWS_SESSION_TOKEN'] = opts.mixedModeRoleCredentials.sessionToken;
     }
   }
-  // Point the container's SDK chain at the bind-mounted credentials file
-  // so `fromIni({ profile })` calls inside
-  // the handler resolve to the same creds. `AWS_PROFILE` makes
-  // `fromIni()` (no explicit arg) ALSO use this profile. Sits ABOVE
-  // template / secret / --env-vars overrides so a user template that
-  // sets its own `AWS_PROFILE` (e.g. for a different in-container
-  // chain) still wins.
   if (profileCredentialsFile) {
     finalEnv['AWS_SHARED_CREDENTIALS_FILE'] = profileCredentialsFile.containerPath;
     finalEnv['AWS_PROFILE'] = profileCredentialsFile.profileName;
   }
-  // Forwarded endpoint / CA entries sit BELOW the template and `--env-vars`,
-  // so a value the task declares wins.
   if (wiring?.mode === 'forward') {
     for (const [k, v] of Object.entries(wiring.env)) defineOwnKey(finalEnv, k, v);
   }
-  // Own-key copies, not `Object.assign` / assignment: both go through
-  // [[Set]], so an env var or secret literally named `__proto__` would hit
-  // Object.prototype's setter and never reach the container (issue #769).
+  // Object.assign or plain assignment would silently lose an env var or secret named `__proto__`.
   for (const [k, v] of Object.entries(container.environment)) defineOwnKey(finalEnv, k, v);
   for (const s of secrets) defineOwnKey(finalEnv, s.name, s.value);
 
@@ -1928,11 +1209,7 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     applyEnvOverrideMap(finalEnv, overrides['Parameters']);
     applyEnvOverrideMap(finalEnv, overrides[container.name]);
   }
-  // Default-chain credentials fill an env that names no credential source of
-  // its own (a template / `--env-vars` key, profile, credentials file, web
-  // identity or container-credentials URI), which then wins as a whole. An
-  // `--env-vars` `"AWS_ACCESS_KEY_ID": null` opts the container out
-  // (issue #883).
+  // An `--env-vars` `"AWS_ACCESS_KEY_ID": null` opts the container out of default credentials.
   const defaultCredentials = opts.defaultCredentials;
   const optedOut = [overrides?.['Parameters'], overrides?.[container.name]].some(
     (m) =>
@@ -1950,16 +1227,7 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
       finalEnv['AWS_SESSION_TOKEN'] = defaultCredentials.sessionToken;
     }
   }
-  // `--aws-emulator` is forced last: the endpoint, its credentials only,
-  // and the scrub of every variable that could reach real credentials.
-  // Under `forward` the entries were applied above; only the region mirror
-  // (AWS_DEFAULT_REGION next to AWS_REGION) is left to do here.
   if (wiring) {
-    // `--assume-task-role` under `--aws-emulator` (go-to-k/cdk-local#951): the
-    // task role's credentials the EMULATOR's STS issued take the emulator
-    // keys' place, so the container runs as the role there (env credentials
-    // outrank the metadata endpoint, which serves the same role). Any other
-    // credential is replaced by the emulator's keys.
     const emulatorRole =
       wiring.mode === 'emulator' ? emulatorIssuedCredentials(opts.taskCredentials) : undefined;
     finalEnv = applyWorkloadAwsWiringToEnv(
@@ -1970,9 +1238,6 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
           : wiring
         : { ...wiring, env: {} }
     );
-    // Under --aws-emulator, a real SQS host is unreachable from a container
-    // whose SQS goes to the emulator (go-to-k/cdk-local#947). On a joiner the
-    // entries go to the namespace owner, whose `/etc/hosts` it shares.
     for (const h of awsEmulatorSqsHostBlocks(finalEnv, wiring)) {
       const mapping = `${h.host}:${h.ip}`;
       args.push('--add-host', mapping);
@@ -1980,21 +1245,12 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     }
   }
 
-  // Resolved secret values (and any AWS credentials that landed in the
-  // env) route through docker's value-from-process-env form (`-e KEY`,
-  // value supplied via the spawned docker process's env) so they never
-  // appear in `docker run`'s argv. Non-secret config keeps `-e KEY=VALUE`.
+  // Secrecy: sensitive values go through `-e KEY` and the docker process env, never argv.
   const sensitiveEnvKeys = new Set<string>(SENSITIVE_ENV_KEYS);
   for (const s of secrets) sensitiveEnvKeys.add(s.name);
-  // A declared secret that `--env-vars` overrode was never fetched (issue
-  // #848), so it is absent from `secrets`; the value the override supplies
-  // for it is still treated as a secret and kept off the argv.
+  // An `--env-vars` value for a declared secret, fetched or not, is still secret.
   for (const s of container.secrets) sensitiveEnvKeys.add(s.name);
-  // Same for a declared secret the resolver dropped (intrinsic ValueFrom, no
-  // state source): an `--env-vars` value for it is still a secret.
   for (const n of container.droppedSecretNames ?? []) sensitiveEnvKeys.add(n);
-  // Env keys that resolved to a decrypted SecureString SSM parameter
-  // (issue #99) — same off-argv treatment as secrets.
   for (const k of container.sensitiveEnvKeys) sensitiveEnvKeys.add(k);
   const envFlags: string[] = [];
   const { passthrough: sensitiveEnv, collisions } = appendEnvFlags(
@@ -2032,8 +1288,6 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     }
   }
 
-  // EntryPoint maps the same way as docker — first item to --entrypoint,
-  // the rest become positional args before CMD.
   let entryPointTail: string[] = [];
   if (container.entryPoint && container.entryPoint.length > 0) {
     both('--entrypoint', container.entryPoint[0]!);
@@ -2064,12 +1318,7 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
   };
 }
 
-/**
- * Quote each arg for `docker --health-cmd`. Docker's healthcheck takes
- * a single string which is passed to `/bin/sh -c`, so multi-word commands
- * need to be space-joined. We escape single quotes / `$` characters to
- * avoid shell injection from CFn-supplied values.
- */
+/** `--health-cmd` runs via `/bin/sh -c`: CFn-supplied parts must be escaped against injection. */
 function shellJoin(parts: string[]): string {
   return parts
     .map((p) => {

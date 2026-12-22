@@ -20,224 +20,39 @@ import type {
 import type { IntegrationResponseEntry } from './integration-response-selector.js';
 import { getEmbedConfig } from './embed-config.js';
 
-/**
- * Union of REST v1 non-AWS_PROXY integration configurations captured at
- * discovery time. The http-server dispatches on `kind` to invoke the
- * matching handler in `src/local/rest-v1-integrations.ts`.
- *
- * Only populated for REST v1 routes that classify as one of the four
- * supported non-AWS_PROXY kinds (closes #457). AWS_PROXY routes,
- * synthetic CORS preflight routes, and unsupported routes leave this
- * field undefined.
- */
 export type RestV1IntegrationConfig =
   | MockIntegrationConfig
   | HttpProxyIntegrationConfig
   | HttpIntegrationConfig
   | AwsLambdaIntegrationConfig;
 
-/**
- * One discovered API → Lambda route for `cdkl start-api`.
- *
- * Walks the synthesized template, extracts every API Gateway REST v1
- * route, ApiGatewayV2 (HTTP) route, and Function URL, and produces a flat
- * list of routes the HTTP server can match on.
- *
- * `apiVersion` governs the event-shape construction: REST v1 (`AWS::ApiGateway::*`)
- * uses the v1 proxy event shape (`multiValueHeaders` etc.); HTTP API and
- * Function URL use the v2 shape (`requestContext.http`, `cookies` array).
- *
- * Per-route classification (see {@link DiscoveredRoute.unsupported} /
- * {@link DiscoveredRoute.mockCors}):
- *   - **Supported** — `unsupported` and `mockCors` both unset. The server
- *     dispatches to the route's Lambda via the container pool.
- *   - **Synthetic CORS preflight** — `mockCors` set. The server answers
- *     OPTIONS requests directly with the captured headers (no Lambda
- *     invocation). Used to emulate CDK's `defaultCorsPreflightOptions`,
- *     which synthesizes a REST v1 OPTIONS Method backed by a MOCK
- *     integration with literal `method.response.header.*` parameters.
- *   - **Unsupported, deferred error** — `unsupported` set. The server
- *     surfaces the route in the route table and returns HTTP 501 with
- *     the `reason` in the JSON body if and when the route is hit. Boot
- *     proceeds normally so the rest of the API surface stays reachable.
- *
- * The discovery layer still **hard-errors** via {@link RouteDiscoveryError}
- * on template-structural problems it cannot generate a meaningful route
- * from (missing `Integration` on an `AWS::ApiGateway::Method`,
- * non-Ref `RestApiId` / `ApiId`, malformed Route `Target`, ParentId cycle
- * / missing parent / wrong parent type / missing PathPart). These would
- * leave the server in a state where the unsupported-route 501 path
- * doesn't have enough info to identify what was misconfigured.
- */
 export interface DiscoveredRoute {
-  /** HTTP method or `'ANY'`. REST v1 spec routes `'ANY'` to every method. */
   method: string;
-  /** Path pattern with `{param}` placeholders, `{proxy+}` for greedy, or `'$default'`. */
   pathPattern: string;
-  /** Logical ID of the Lambda the route invokes. */
   lambdaLogicalId: string;
-  /** Where the route originated. Drives event-shape selection downstream. */
   source: 'http-api' | 'rest-v1' | 'function-url';
-  /** Event-shape version: 'v1' for REST v1, 'v2' for HTTP API and Function URL. */
   apiVersion: 'v1' | 'v2';
-  /**
-   * REST v1: the resolved Stage name (or `'$default'` if none was attached).
-   * HTTP API: `'$default'`. Function URL: `'$default'`.
-   *
-   * For HTTP API + REST v1, this is the **default** stage name picked
-   * at discovery time. The CLI's `--stage <name>` override is applied
-   * by `attachStageContext` (PR 8c) which mutates `stage` on each
-   * route — see `src/local/stage-resolver.ts` for the rules.
-   */
   stage: string;
-  /**
-   * Logical ID of the resource that owns this route's surface-level
-   * config (CORS, stage variables, etc.):
-   *   - REST v1 routes: the `AWS::ApiGateway::RestApi`.
-   *   - HTTP API routes: the `AWS::ApiGatewayV2::Api`.
-   *   - Function URL routes: the `AWS::Lambda::Url` itself (issue #644
-   *     — the Function URL is its own surface-config-bearing resource;
-   *     it carries the `Cors` block that `buildCorsConfigByApiId`
-   *     surfaces).
-   *
-   * Used by the CORS handler + stage-resolver to look up per-surface
-   * config. Despite the name `apiLogicalId`, the value is "the
-   * surface-config-bearing resource" rather than literally "an API
-   * resource" — that distinction is load-bearing for Function URLs.
-   */
+  /** The resource holding CORS/stage config; for Function URLs that is the AWS::Lambda::Url itself. */
   apiLogicalId?: string;
-  /**
-   * Name of the stack the parent API resource (or backing Lambda for
-   * Function URLs) lives in. Populated for every route so the
-   * `--api` filter can accept the **stack-qualified logical id**
-   * form (`MyStack:MyHttpApi`) — mirrors `cdkl invoke` /
-   * `cdkl run-task` target syntax.
-   */
   apiStackName?: string;
-  /**
-   * CDK Construct path (`aws:cdk:path` metadata) of the parent API
-   * resource (or the backing Lambda for Function URLs). Populated
-   * for every route when the synthesized resource carries the
-   * metadata. Used by `--api` to accept the **CDK display path**
-   * form (`MyStack/MyHttpApi`) with prefix-rule matching (matches
-   * the input exactly OR when the input is the parent L2 path that
-   * resolves down to this resource's L1 child) — mirrors the same
-   * upstream CDK construct-path prefix rule.
-   */
   apiCdkPath?: string;
-  /**
-   * Stage variables for the route's selected Stage (PR 8c). `null` when
-   * the route's Stage has no Variables, or for routes without a Stage
-   * (Function URLs). Populated by `attachStageContext` after discovery
-   * — `discoverRoutes` itself does NOT set this field.
-   */
   stageVariables?: Record<string, string> | null;
-  /**
-   * Function URL invoke mode. Defaults to `'BUFFERED'` (the standard
-   * request/response shape); `'RESPONSE_STREAM'` opts into Lambda
-   * response streaming via the RIE streaming protocol — the local
-   * server invokes the Lambda with the
-   * `Lambda-Runtime-Function-Response-Mode: streaming` header and
-   * pipes the response chunks to the HTTP client with
-   * `Transfer-Encoding: chunked`. Set on `source: 'function-url'`
-   * routes and on REST v1 AWS_PROXY methods whose integration uses
-   * `ResponseTransferMode: STREAM` with the 2021-11-15
-   * `response-streaming-invocations` URI (#922 — same prelude + 8-NUL
-   * delimiter contract, v1 proxy event as input). HTTP API v2 routes are
-   * always buffered.
-   */
   invokeMode?: 'BUFFERED' | 'RESPONSE_STREAM';
-  /**
-   * Set on routes that cdk-local discovered but cannot dispatch to a Lambda.
-   * The HTTP server returns HTTP 501 + `{"message": "Not Implemented",
-   * "reason": <reason>}` when these routes are hit. Examples:
-   * non-AWS_PROXY REST v1 integrations (`MOCK` not matching the CORS
-   * preflight shape, `AWS`, `HTTP`, `HTTP_PROXY`), HTTP API v2
-   * service integrations (`IntegrationSubtype` set), WebSocket APIs,
-   * Function URLs with an unrecognized `AuthType` (anything other than
-   * `'NONE'` / `'AWS_IAM'`) or with an `InvokeMode` value outside
-   * `BUFFERED` / `RESPONSE_STREAM`, and routes whose Lambda Arn
-   * intrinsic cannot be resolved against the same template. (Function
-   * URLs with `InvokeMode: RESPONSE_STREAM` are normal routes dispatched
-   * via the streaming protocol — #467. Function URLs with
-   * `AuthType: AWS_IAM` are normal routes verified through the same
-   * SigV4 pipeline as REST v1 AWS_IAM — #621.)
-   *
-   * Mutually exclusive with {@link DiscoveredRoute.mockCors}. When set,
-   * `lambdaLogicalId` may be the empty string (we never need to dispatch
-   * to it); the field is preserved when it COULD be resolved (e.g. an
-   * `AuthType` cdk-local doesn't recognize still knows its Lambda).
-   */
+  /** `lambdaLogicalId` may be '' on these routes. */
   unsupported?: { reason: string };
-  /**
-   * Set on synthetic CORS preflight routes derived from a REST v1
-   * `AWS::ApiGateway::Method` whose `HttpMethod === 'OPTIONS'`,
-   * `Integration.Type === 'MOCK'`, and `IntegrationResponses[]` carries
-   * literal `method.response.header.*` mapping parameters (the shape
-   * CDK's `defaultCorsPreflightOptions` synthesizes). The HTTP server
-   * intercepts matching OPTIONS requests and returns the captured
-   * status + headers directly without invoking any Lambda.
-   *
-   * Mutually exclusive with {@link DiscoveredRoute.unsupported}.
-   * `lambdaLogicalId` is the empty string on these routes (there is no
-   * Lambda to dispatch to). Non-OPTIONS MOCK methods, and OPTIONS MOCK
-   * methods without literal `method.response.header.*` parameters, become
-   * `unsupported` instead — cdk-local cannot run their VTL mapping templates.
-   */
+  /** `lambdaLogicalId` is '' on these routes. */
   mockCors?: { statusCode: number; headers: Record<string, string> };
-  /**
-   * Set on HTTP API v2 routes wired to an AWS service integration
-   * (`IntegrationType: AWS_PROXY` + `IntegrationSubtype`) — see AWS
-   * docs: https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-develop-integrations-aws-services-reference.html
-   *
-   * cdk-local dispatches the route via `httpv2-service-integration.ts`
-   * (per-subtype SDK adapter); `lambdaLogicalId` is the empty string
-   * (no Lambda backs the route). The `subtype` value is one of the
-   * AWS-documented supported subtypes; unrecognized `IntegrationSubtype`
-   * values fall through to {@link DiscoveredRoute.unsupported} so they
-   * still surface a clear 501.
-   *
-   * Mutually exclusive with {@link DiscoveredRoute.unsupported} and
-   * {@link DiscoveredRoute.mockCors}.
-   */
+  /** `lambdaLogicalId` is '' on these routes. */
   serviceIntegration?: {
     subtype: SupportedSubtype;
     requestParameters: Readonly<Record<string, unknown>>;
     responseParameters?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   };
-  /**
-   * REST v1 non-AWS_PROXY integration configuration. Populated for the
-   * four supported non-AWS_PROXY kinds (`AWS` Lambda non-proxy, `HTTP`,
-   * `HTTP_PROXY`, `MOCK` non-CORS); when set, the http-server dispatches
-   * via `src/local/rest-v1-integrations.ts` instead of the AWS_PROXY
-   * container-pool path.
-   *
-   * Mutually exclusive with {@link DiscoveredRoute.unsupported} /
-   * {@link DiscoveredRoute.mockCors}. AWS_PROXY routes leave this
-   * undefined and use `lambdaLogicalId` for dispatch. Closes #457.
-   */
   restV1Integration?: RestV1IntegrationConfig;
-  /** Diagnostic only — used in route-table output and error messages. */
   declaredAt: string;
 }
 
-/**
- * Walk every stack's template and produce a flat list of discovered
- * routes. Routes are de-duplicated only when their (method, pathPattern,
- * lambdaLogicalId, stage) tuple is identical — different stacks may
- * legitimately host different APIs that mount the same path.
- *
- * Each route is one of three classes (see {@link DiscoveredRoute}):
- *   - normal (no flag set);
- *   - synthetic CORS preflight (`mockCors` set);
- *   - deferred-error unsupported (`unsupported` set).
- *
- * Throws {@link RouteDiscoveryError} only on template-structural failures
- * the discovery layer cannot generate a meaningful route from (e.g.
- * missing Integration property, ParentId cycle, non-Ref RestApiId). Per-
- * route integration unsupportedness now flows through `unsupported` and
- * is surfaced as HTTP 501 at request time.
- */
 export function discoverRoutes(stacks: readonly StackInfo[]): DiscoveredRoute[] {
   const routes: DiscoveredRoute[] = [];
   const errors: string[] = [];
@@ -259,7 +74,6 @@ export function discoverRoutes(stacks: readonly StackInfo[]): DiscoveredRoute[] 
             routes.push(...discoverFunctionUrl(logicalId, resource, template, stack.stackName));
             break;
           default:
-            // Filter the known parent types early so we don't log noise.
             break;
         }
       } catch (err) {
@@ -278,29 +92,6 @@ export function discoverRoutes(stacks: readonly StackInfo[]): DiscoveredRoute[] 
   return routes;
 }
 
-/**
- * Discover REST v1 routes from an `AWS::ApiGateway::Method` resource.
- *
- * Walks the `Resource.ParentId` chain up to the parent `RestApi` to build
- * the full path, then looks up the corresponding Stage (when one is
- * attached to the same RestApi) so `requestContext.stage` is realistic.
- *
- * Per-integration classification (see {@link DiscoveredRoute}):
- *   - `Integration.Type === 'AWS_PROXY'` → normal route.
- *   - `HttpMethod === 'OPTIONS'` + `Type === 'MOCK'` + `IntegrationResponses`
- *     contain literal `method.response.header.*` mapping params → synthetic
- *     CORS preflight (`mockCors` set). Emulates CDK's
- *     `defaultCorsPreflightOptions` output.
- *   - All other `Integration.Type` values (`MOCK` without CORS shape,
- *     `AWS`, `HTTP`, `HTTP_PROXY`) → unsupported route. The HTTP server
- *     returns 501 when the route is hit; boot proceeds.
- *
- * Hard-errors on template-structural problems (missing Integration,
- * non-Ref RestApiId, ParentId-chain failures).
- *
- * Method.HttpMethod values of `'ANY'` are returned as a single route with
- * `method='ANY'`; the matcher routes any HTTP method to the Lambda.
- */
 function discoverRestV1Method(
   logicalId: string,
   resource: TemplateResource,
@@ -343,20 +134,7 @@ function discoverRestV1Method(
 
   const integrationType = integration['Type'];
 
-  // Non-AWS_PROXY integration types — emulate via the dispatcher in
-  // `src/local/rest-v1-integrations.ts` (closes #457).
-  // The integration types AWS accepts on REST v1:
-  //   - AWS_PROXY (handled below)
-  //   - AWS (Lambda non-proxy with VTL)
-  //   - HTTP / HTTP_PROXY
-  //   - MOCK (non-CORS) — CORS preflight is handled by a synthetic shape
-  //     extracted FIRST so the http-server can return literal header
-  //     values without running a VTL response template.
   if (integrationType === 'MOCK') {
-    // OPTIONS + MOCK + literal `method.response.header.*` ResponseParameters
-    // is the CDK `defaultCorsPreflightOptions` synth shape — surface as a
-    // synthetic CORS-preflight route the http-server answers directly
-    // without running VTL.
     if (httpMethod === 'OPTIONS') {
       const preflight = extractRestV1MockCorsConfig(integration);
       if (preflight) {
@@ -371,9 +149,6 @@ function discoverRestV1Method(
         ];
       }
     }
-    // Any other MOCK integration (non-OPTIONS, or OPTIONS without the
-    // canonical CORS-preflight shape) flows through the full MOCK
-    // dispatcher in `rest-v1-integrations.ts`.
     const config = buildMockIntegrationConfig(integration);
     return [
       {
@@ -432,10 +207,6 @@ function discoverRestV1Method(
     ];
   }
   if (integrationType === 'AWS') {
-    // AWS integration: Lambda non-proxy (the common case CDK emits) OR
-    // direct AWS service integration (S3 / SQS / SNS / DynamoDB). cdk-local v1 emulates the Lambda non-proxy shape; other services surface as
-    // deferred 501. We detect Lambda by inspecting the Uri shape — any
-    // `:lambda:path/2015-03-31/functions/` marker identifies Lambda.
     const config = buildAwsIntegrationConfig(integration, stackName, logicalId);
     if (config.kind === 'unsupported') {
       return [
@@ -459,7 +230,6 @@ function discoverRestV1Method(
     ];
   }
   if (integrationType !== 'AWS_PROXY') {
-    // Unknown integration type — defensive 501.
     return [
       {
         ...baseRoute,
@@ -473,9 +243,6 @@ function discoverRestV1Method(
     ];
   }
 
-  // AWS_PROXY: resolve the Lambda Arn. Unresolvable shapes become
-  // unsupported routes (the route is identifiable, we just can't reach
-  // its handler — e.g. cross-stack reference, imported Lambda).
   const integrationUri = integration['Uri'];
   const arnOutcome = resolveLambdaArnOutcome(integrationUri);
   if (arnOutcome.kind === 'unsupported') {
@@ -494,12 +261,6 @@ function discoverRestV1Method(
     ];
   }
 
-  // Response streaming (#922): API Gateway pairs `ResponseTransferMode:
-  // STREAM` with the 2021-11-15 `response-streaming-invocations` URI
-  // (InvokeWithResponseStream). AWS documents every other pairing as
-  // unsupported, so a mismatch is surfaced as a 501 naming both values
-  // instead of guessing which one the author meant.
-  // https://docs.aws.amazon.com/apigateway/latest/developerguide/response-transfer-mode-lambda.html
   const transferMode = integration['ResponseTransferMode'];
   const wantsStream = transferMode === 'STREAM';
   const streamingUri = arnOutcome.streaming === true;
@@ -545,14 +306,6 @@ function discoverRestV1Method(
   ];
 }
 
-/**
- * Trailing hint for an `Integration.Uri` / `IntegrationUri` whose Lambda
- * Arn could not be resolved. Blames a cross-stack / imported reference
- * only when the value actually carries one (`Fn::ImportValue` anywhere,
- * or a literal ARN string naming a function outside the template);
- * any other shape is a template form cdk-local does not recognise, and
- * saying "cross-stack" there sent users after the wrong cause (#922).
- */
 function unresolvedLambdaArnHint(value: unknown, suggestFromState: boolean): string {
   if (crossesNestedStack(value)) {
     return (
@@ -571,11 +324,6 @@ function unresolvedLambdaArnHint(value: unknown, suggestFromState: boolean): str
   return `${getEmbedConfig().binaryName} does not recognise this Lambda Arn shape; please report it with the synthesized value at https://github.com/go-to-k/cdk-local/issues.`;
 }
 
-/**
- * Whether the value reaches across a CDK nested-stack boundary: a
- * `Fn::GetAtt` of a nested stack's `Outputs.*`, or a `Ref` to the parameter
- * CDK names `referenceto...` when it hands a parent value to a nested stack.
- */
 function crossesNestedStack(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(crossesNestedStack);
   if (!value || typeof value !== 'object') return false;
@@ -601,30 +349,7 @@ function containsImportValue(value: unknown): boolean {
   return false;
 }
 
-/**
- * Extract the canonical CORS-preflight headers from a REST v1 MOCK
- * Method's `Integration.IntegrationResponses[0]`. Returns `undefined`
- * when the shape isn't a CORS preflight (no IntegrationResponses, no
- * `method.response.header.*` mapping parameters, or any individual
- * mapping parameter we could not evaluate locally — see below).
- *
- * AWS represents header literals in `ResponseParameters` with surrounding
- * single-quotes (e.g. `"'*'"` for `*`). The single-quote wrappers are
- * stripped to produce the canonical header value the local server emits.
- *
- * **All-or-nothing**: if any `method.response.header.*` entry is
- * intrinsic-valued (`Fn::Sub`, `Ref` etc.), unquoted, or otherwise
- * not a string-literal-with-quotes, the WHOLE preflight falls through
- * to the unsupported class. Emitting a partial preflight with some
- * headers missing would silently break CORS in the browser (the
- * preflight succeeds, then the actual request hits a CORS error the
- * user has to debug through Network panel) — caller's the better
- * place to surface the underlying VTL-requirement via the 501 path.
- *
- * Only the first `IntegrationResponses` entry is consulted. CDK's
- * `defaultCorsPreflightOptions` emits exactly one entry; hand-rolled
- * multi-status MOCK preflights are an unsupported v1 limitation.
- */
+/** All-or-nothing: a partial preflight passes in the browser, then the actual request fails CORS. */
 function extractRestV1MockCorsConfig(
   integration: Record<string, unknown>
 ): { statusCode: number; headers: Record<string, string> } | undefined {
@@ -649,21 +374,12 @@ function extractRestV1MockCorsConfig(
     if (!m) continue;
     sawAnyHeader = true;
     const headerName = m[1]!;
-    // AWS literal-value convention: surround the literal with single
-    // quotes. Anything else (an intrinsic, an unquoted reference) we
-    // can't evaluate locally. All-or-nothing: reject the whole preflight
-    // so the route falls through to the 501 path with the full reason,
-    // rather than silently emitting a partial CORS response the browser
-    // accepts AT the preflight but then chokes on at the actual request.
     if (typeof raw !== 'string') return undefined;
     if (raw.length < 2 || raw[0] !== "'" || raw[raw.length - 1] !== "'") return undefined;
     headers[headerName] = raw.slice(1, -1);
   }
   if (!sawAnyHeader) return undefined;
 
-  // AWS represents the status code as a string. Default to 204 (the CDK
-  // default for `defaultCorsPreflightOptions`) when it's missing or
-  // unparseable.
   const statusCodeRaw = entry['StatusCode'];
   const parsed = typeof statusCodeRaw === 'string' ? Number.parseInt(statusCodeRaw, 10) : NaN;
   const statusCode = Number.isFinite(parsed) ? parsed : 204;
@@ -671,19 +387,10 @@ function extractRestV1MockCorsConfig(
   return { statusCode, headers };
 }
 
-/** Parsed AWS integration outcome — either a populated config or an unsupported reason. */
 type ConfigOrUnsupported<T> =
   | { kind: 'config'; config: T }
   | { kind: 'unsupported'; reason: string };
 
-/**
- * Build a MOCK integration config for `cdkl start-api` dispatch.
- *
- * Pulls `Integration.RequestTemplates['application/json']` (drives MOCK
- * status-code selection — AWS reads `{"statusCode": N}` from the rendered
- * template) and `Integration.IntegrationResponses[]` (drives the shaped
- * response).
- */
 function buildMockIntegrationConfig(integration: Record<string, unknown>): MockIntegrationConfig {
   const requestTemplate = pickStringFromRecord(integration['RequestTemplates'], 'application/json');
   const responses = readIntegrationResponses(integration);
@@ -694,12 +401,6 @@ function buildMockIntegrationConfig(integration: Record<string, unknown>): MockI
   };
 }
 
-/**
- * Build a HTTP_PROXY integration config. The Uri must be a literal
- * string at template-author time — `Fn::Sub` shapes with literal
- * placeholders are rare and unsupported in v1 (surfaces as a 501 with
- * a clear reason).
- */
 function buildHttpProxyIntegrationConfig(
   integration: Record<string, unknown>,
   stackName: string,
@@ -727,10 +428,6 @@ function buildHttpProxyIntegrationConfig(
   };
 }
 
-/**
- * Build an HTTP (non-proxy) integration config. Like HTTP_PROXY but with
- * `RequestTemplates` for VTL transformation.
- */
 function buildHttpIntegrationConfig(
   integration: Record<string, unknown>,
   stackName: string,
@@ -760,18 +457,6 @@ function buildHttpIntegrationConfig(
   };
 }
 
-/**
- * Build an AWS integration config. Branches on whether the integration
- * targets a Lambda (`:lambda:path/2015-03-31/functions/<arn>/invocations`)
- * or a non-Lambda AWS service (`:s3:path/...` / `:sqs:action/...` etc.).
- *
- * cdkl v1 supports Lambda non-proxy AWS integrations end-to-end. Non-
- * Lambda AWS service integrations surface as deferred-501 unsupported
- * routes — they would require an AWS SDK client per service, IAM
- * credential threading, and a sizable per-service unit-test matrix.
- * See [docs/local-emulation.md](docs/local-emulation.md) for the deferred
- * AWS-service-action list.
- */
 function buildAwsIntegrationConfig(
   integration: Record<string, unknown>,
   stackName: string,
@@ -793,7 +478,6 @@ function buildAwsIntegrationConfig(
     };
   }
   if (arnOutcome.streaming === true) {
-    // AWS supports response streaming only on Lambda PROXY integrations.
     return {
       kind: 'unsupported',
       reason: `${displayStackName(`${stackName}/${logicalId}`)}: the response-streaming Lambda URI ('2021-11-15/functions/<fn>/response-streaming-invocations') is only supported on an AWS_PROXY integration, not on a Lambda non-proxy (AWS) integration.`,
@@ -812,15 +496,7 @@ function buildAwsIntegrationConfig(
   };
 }
 
-/**
- * Determine whether an `Integration.Uri` references a Lambda invoke path.
- * Recognises the canonical Lambda invoke ARN shape across the same
- * intrinsic forms `intrinsic-lambda-arn.ts` accepts (the shared resolver
- * never produces this Boolean directly, so we walk the shape here).
- */
 function uriContainsLambdaMarker(uri: unknown): boolean {
-  // `invokeArnMarkerKind` matches both the buffered 2015-03-31 and the
-  // response-streaming 2021-11-15 Lambda invoke paths (#922).
   const isLambdaPath = (text: string): boolean => invokeArnMarkerKind(text) !== undefined;
   if (typeof uri === 'string') return isLambdaPath(uri);
   if (uri && typeof uri === 'object' && !Array.isArray(uri)) {
@@ -838,21 +514,11 @@ function uriContainsLambdaMarker(uri: unknown): boolean {
         }
       }
     }
-    // Plain `Ref` / `Fn::GetAtt: [..., 'Arn']` shapes always refer to
-    // Lambda in REST v1 (the only intrinsic-targetable resource on AWS
-    // integration is Lambda; AWS service Uris use literal-string Fn::Sub
-    // forms in CDK templates).
     if ('Ref' in obj || 'Fn::GetAtt' in obj) return true;
   }
   return false;
 }
 
-/**
- * Read `Integration.IntegrationResponses[]` from a Method's Integration
- * sub-object and return the entries cdk-local's dispatchers consume.
- *
- * Defensive: rejects non-object entries with a clear inline warning.
- */
 function readIntegrationResponses(
   integration: Record<string, unknown>
 ): IntegrationResponseEntry[] {
@@ -864,9 +530,6 @@ function readIntegrationResponses(
     const obj = entry as Record<string, unknown>;
     const statusCode = obj['StatusCode'];
     if (statusCode === undefined) continue;
-    // Defensive: only accept string / number forms. Intrinsic-valued
-    // StatusCodes are theoretically possible but never emitted by CDK
-    // (and we couldn't evaluate them locally anyway).
     if (typeof statusCode !== 'string' && typeof statusCode !== 'number') continue;
     const e: IntegrationResponseEntry = { StatusCode: String(statusCode) };
     if (typeof obj['SelectionPattern'] === 'string') e.SelectionPattern = obj['SelectionPattern'];
@@ -904,14 +567,6 @@ function pickStringFromRecord(value: unknown, key: string): string | undefined {
   return typeof v === 'string' ? v : undefined;
 }
 
-/**
- * Walk a chain of `AWS::ApiGateway::Resource` parent pointers up to the
- * `RestApi` root to build the full path. Each `Resource` contributes a
- * `PathPart` segment; the `RestApi` itself contributes the leading `/`.
- *
- * The walk hard-fails on cycles, missing parents, and non-Ref ParentId
- * intrinsics — all of which would silently corrupt the path otherwise.
- */
 function buildRestV1Path(
   resourceIdIntrinsic: unknown,
   restApiLogicalId: string,
@@ -919,9 +574,6 @@ function buildRestV1Path(
   stackName: string,
   methodLogicalId: string
 ): string {
-  // Special case: `ResourceId: { 'Fn::GetAtt': [restApi, 'RootResourceId'] }`
-  // means the method is mounted at `/`. CDK's RestApi.root.addMethod() emits
-  // exactly this shape.
   if (
     resourceIdIntrinsic &&
     typeof resourceIdIntrinsic === 'object' &&
@@ -977,7 +629,6 @@ function buildRestV1Path(
     segments.unshift(pathPart);
 
     const parentId: unknown = nodeProps['ParentId'];
-    // Fn::GetAtt RootResourceId means we've reached the RestApi root.
     if (
       parentId &&
       typeof parentId === 'object' &&
@@ -993,12 +644,6 @@ function buildRestV1Path(
   return '/' + segments.join('/');
 }
 
-/**
- * Find the first `AWS::ApiGateway::Stage` attached to the given RestApi
- * and return its `StageName`. Falls back to `'$default'` when no Stage
- * resource is attached (e.g. CDK's `RestApi` always emits a default stage,
- * but a hand-rolled template may omit it).
- */
 function pickRestV1Stage(restApiLogicalId: string, template: CloudFormationTemplate): string {
   const resources = template.Resources ?? {};
   for (const [, resource] of Object.entries(resources)) {
@@ -1013,15 +658,6 @@ function pickRestV1Stage(restApiLogicalId: string, template: CloudFormationTempl
   return '$default';
 }
 
-/**
- * Discover routes from an `AWS::ApiGatewayV2::Route` resource.
- *
- * Filters out:
- *   - WebSocket APIs (`AWS::ApiGatewayV2::Api.ProtocolType === 'WEBSOCKET'`).
- *   - Service integrations (`Integration.IntegrationSubtype` set), even
- *     when their type is `AWS_PROXY` — those are SQS / EventBridge etc.
- *     direct integrations (no Lambda involved).
- */
 function discoverHttpApiRoute(
   logicalId: string,
   resource: TemplateResource,
@@ -1048,15 +684,8 @@ function discoverHttpApiRoute(
   }
   const apiCdkPath = readApiCdkPath(apiLogicalId, template);
 
-  // WebSocket-protocol APIs (#462) are handled by the sibling
-  // `discoverWebSocketApis` pipeline — they use route-key dispatch
-  // (`$connect` / `$disconnect` / `$default` / custom string) rather
-  // than method+path, and have their own upgrade-event server attached
-  // to the underlying http.Server. Emit no entry here so the HTTP
-  // route table stays free of stub `[501 Not Implemented]` rows for
-  // routes the WebSocket pipeline owns. The WebSocket discovery still
-  // rejects malformed WebSocket templates with a warn so users see
-  // discovery failures.
+  // WebSocket routes belong to `discoverWebSocketApis`; emit no HTTP entry, not even an
+  // unsupported one.
   const apiResource = template.Resources?.[apiLogicalId];
   if (apiResource?.Type === 'AWS::ApiGatewayV2::Api') {
     const protocolType = (apiResource.Properties ?? {})['ProtocolType'];
@@ -1065,7 +694,6 @@ function discoverHttpApiRoute(
     }
   }
 
-  // RouteKey grammar: `<METHOD> <path>` or `$default`.
   const { method, pathPattern } = parseRouteKey(routeKey);
   const baseRoute: Omit<DiscoveredRoute, 'lambdaLogicalId'> = {
     method,
@@ -1079,8 +707,6 @@ function discoverHttpApiRoute(
     declaredAt: `${stackName}/${logicalId}`,
   };
 
-  // Resolve the Target — `Target: 'integrations/<integrationLogicalId>'`.
-  // CDK emits this as `Fn::Join: ['/', ['integrations', { Ref: <id> }]]`.
   const target = props['Target'];
   const integrationLogicalId = parseHttpApiTargetIntegration(
     target,
@@ -1095,8 +721,6 @@ function discoverHttpApiRoute(
   }
   const integrationProps = integration.Properties ?? {};
 
-  // C9: filter to AWS_PROXY + no IntegrationSubtype. Both become
-  // deferred-error unsupported routes (boot proceeds; 501 at request time).
   const integrationType = integrationProps['IntegrationType'];
   if (integrationType !== 'AWS_PROXY') {
     return [
@@ -1136,7 +760,6 @@ function discoverHttpApiRoute(
     ];
   }
   if (arnOutcome.streaming === true) {
-    // API Gateway documents Lambda response streaming for REST APIs only.
     return [
       {
         ...baseRoute,
@@ -1156,19 +779,6 @@ function discoverHttpApiRoute(
   ];
 }
 
-/**
- * Classify an HTTP API v2 route whose `IntegrationSubtype` is set
- * (service integration, no Lambda backing). Recognized subtypes
- * become `serviceIntegration` routes the HTTP server dispatches via
- * the SDK adapter table in `httpv2-service-integration.ts`;
- * unrecognized subtypes (typo / future-AWS-subtype-cdk-local-doesn't-bundle
- * an SDK for) become deferred-501 unsupported routes.
- *
- * `RequestParameters` is the load-bearing field for dispatch — it
- * carries the SDK input as a flat map keyed by SDK parameter name.
- * Missing / non-object RequestParameters surfaces as unsupported (the
- * SDK call would have nothing to send).
- */
 function classifyServiceIntegrationRoute(
   baseRoute: Omit<DiscoveredRoute, 'lambdaLogicalId'>,
   integrationProps: Record<string, unknown>,
@@ -1223,31 +833,6 @@ function classifyServiceIntegrationRoute(
   };
 }
 
-/**
- * Discover the synthetic `ANY /{proxy+}` route from an
- * `AWS::Lambda::Url` resource.
- *
- * Per-shape classification:
- *   - `AuthType === 'NONE'` + `InvokeMode === 'BUFFERED'` (or unset) → normal route.
- *   - `AuthType === 'NONE'` + `InvokeMode === 'RESPONSE_STREAM'` → normal route
- *     dispatched via the RIE streaming protocol (the response body is a
- *     JSON prelude — `{statusCode, headers, cookies?}` — followed by 8
- *     NULL bytes and then the raw body chunks). The HTTP server pipes
- *     the chunks to the client with `Transfer-Encoding: chunked` (#467).
- *   - `AuthType === 'AWS_IAM'` → normal route. The `IamAuthorizer` is
- *     attached at the authorizer-resolver pass (`detectAuthorizer` in
- *     `authorizer-resolver.ts`) so the HTTP server runs the same SigV4
- *     verification it ships for REST v1 `AuthorizationType: 'AWS_IAM'`
- *     (PR #447). Signature verification only — no IAM policy emulation.
- *   - `AuthType` other than `'NONE'` / `'AWS_IAM'` (defensive — AWS docs
- *     only define those two values) → deferred-error unsupported. Boot
- *     proceeds; HTTP 501 + `reason` at request time.
- *
- * The Lambda Arn intrinsic resolution still **hard-errors** when it
- * cannot pin down a same-template Lambda — Function URLs have no other
- * identifying info (no RouteKey / RestApi parent), so the route would
- * be uninformative as a deferred-501 entry.
- */
 function discoverFunctionUrl(
   logicalId: string,
   resource: TemplateResource,
@@ -1256,10 +841,6 @@ function discoverFunctionUrl(
 ): DiscoveredRoute[] {
   const props = resource.Properties ?? {};
 
-  // Resolve the backing Lambda first — without it we cannot identify
-  // the route surface at all. An unresolvable Arn becomes a hard error
-  // because Function URLs have no other identifying info (no RouteKey /
-  // RestApi parent).
   const targetArn = props['TargetFunctionArn'];
   const arnOutcome = resolveLambdaArnOutcome(targetArn);
   if (arnOutcome.kind === 'unsupported') {
@@ -1268,9 +849,6 @@ function discoverFunctionUrl(
     );
   }
   const lambdaLogicalId = arnOutcome.logicalId;
-  // Function URLs identify by their backing Lambda — surface the Lambda's
-  // cdk path so `--api MyStack/MyHandler` (the natural CDK Construct path
-  // for the Function, not the auto-generated URL child) matches.
   const lambdaCdkPath = readApiCdkPath(lambdaLogicalId, template);
   const baseRoute: Omit<DiscoveredRoute, 'lambdaLogicalId'> = {
     method: 'ANY',
@@ -1279,26 +857,11 @@ function discoverFunctionUrl(
     apiVersion: 'v2',
     stage: '$default',
     apiStackName: stackName,
-    // Issue #644: set `apiLogicalId` to the AWS::Lambda::Url's own
-    // logical ID so the CORS preflight interceptor can look up the
-    // Function URL's `Cors` block via `buildCorsConfigByApiId`. The
-    // pre-fix design left this undefined ("Function URLs aren't
-    // grouped under a parent API"); the new semantics is that
-    // `apiLogicalId` points at the CORS-config-bearing resource
-    // (HTTP API v2's `AWS::ApiGatewayV2::Api` OR Function URL's
-    // `AWS::Lambda::Url`), which is the only consumer of the field.
     apiLogicalId: logicalId,
     ...(lambdaCdkPath !== undefined && { apiCdkPath: lambdaCdkPath }),
     declaredAt: `${stackName}/${logicalId}`,
   };
 
-  // AuthType: AWS_IAM is supported via the same SigV4 verification path
-  // that REST v1 `AuthorizationType: 'AWS_IAM'` uses (PR #447). The
-  // `IamAuthorizer` descriptor is attached later by `detectAuthorizer`
-  // in `authorizer-resolver.ts` — no per-route field set here. Anything
-  // other than the two AWS-documented values (`NONE` / `AWS_IAM`) is
-  // rejected as deferred-error unsupported so a future API shape change
-  // surfaces at request time rather than silently mis-routing.
   const authType = props['AuthType'];
   if (authType !== 'NONE' && authType !== 'AWS_IAM') {
     return [
@@ -1313,22 +876,11 @@ function discoverFunctionUrl(
       },
     ];
   }
-  // InvokeMode controls the response wire protocol. RESPONSE_STREAM
-  // opts into the RIE streaming protocol (JSON prelude + 8-NULL-byte
-  // separator + raw chunked body) — the local server invokes the Lambda
-  // with the `Lambda-Runtime-Function-Response-Mode: streaming` request
-  // header and pipes the chunks to the HTTP client with
-  // `Transfer-Encoding: chunked`. Closes issue #467. Anything other
-  // than these two AWS-documented values is rejected so a future API
-  // shape change surfaces as a clear error rather than silent fallback.
   const invokeModeRaw = props['InvokeMode'];
   let invokeMode: 'BUFFERED' | 'RESPONSE_STREAM' = 'BUFFERED';
   if (invokeModeRaw === 'RESPONSE_STREAM') {
     invokeMode = 'RESPONSE_STREAM';
   } else if (invokeModeRaw !== undefined && invokeModeRaw !== 'BUFFERED') {
-    // Render with shortJson so an object-valued InvokeMode (defensive
-    // — AWS docs require a string, but a malformed template could ship
-    // an intrinsic) shows as JSON rather than `[object Object]`.
     return [
       {
         ...baseRoute,
@@ -1351,12 +903,6 @@ function discoverFunctionUrl(
   ];
 }
 
-/**
- * Read the `aws:cdk:path` metadata of the resource at `logicalId`,
- * returning the empty string when the resource is missing or the
- * metadata isn't set. Hides the "may be missing for a hand-rolled
- * `cfn.Resource`" branch from every call site.
- */
 function readApiCdkPath(logicalId: string, template: CloudFormationTemplate): string | undefined {
   const resource = template.Resources?.[logicalId];
   if (!resource) return undefined;
@@ -1364,57 +910,12 @@ function readApiCdkPath(logicalId: string, template: CloudFormationTemplate): st
   return path || undefined;
 }
 
-/**
- * Local intrinsic resolver for `IntegrationUri` (and the equivalent
- * `Uri` field on REST v1 Method.Integration). Delegates to the shared
- * `resolveLambdaArnIntrinsic` in `intrinsic-lambda-arn.ts` (extracted in
- * issue #286 Gaps 3 / 4); see that module's docstring for the full
- * shape list — `Ref` / `Fn::GetAtt: [..., 'Arn']` / the REST v1
- * invoke-ARN `Fn::Join` wrapper / the `Fn::Sub` invoke-ARN wrapper (both
- * 1-arg and 2-arg forms).
- *
- * Non-throwing: returns the shared resolver's discriminated union
- * unchanged so each call site can decide whether to surface the
- * unsupported case as a per-route `unsupported` flag (the new default)
- * or as a hard error (Function URLs, which lack route-level identity
- * without their Lambda).
- *
- * **Why we don't reuse `src/deployment/intrinsic-function-resolver.ts`**:
- * that resolver is deploy-state-coupled — it pulls in STS / EC2 / Secrets
- * Manager / SSM SDKs and the state backend to resolve runtime values.
- * `cdkl start-api` runs purely against the synthesized template
- * and doesn't have any of that.
- */
 function resolveLambdaArnOutcome(value: unknown): LambdaArnResolveOutcome {
   return resolveLambdaArnShared(value);
 }
 
-/**
- * Marker prefix the HTTP API v2 Route `Target` field always starts with —
- * AWS documents this as `integrations/<IntegrationId>`. Load-bearing
- * signal that an `Fn::Sub` shape on this field is actually pointing at
- * a same-template Integration rather than something unrelated.
- */
 const TARGET_INTEGRATIONS_PREFIX = 'integrations/';
 
-/**
- * Parse an HTTP API Route's `Target` into the integration's logical ID.
- *
- * CDK emits one of:
- *   - `Fn::Join: ['/', ['integrations', { Ref: 'MyIntegration' }]]` (rare).
- *   - `Fn::Join: ['', ['integrations/', { Ref: 'MyIntegration' }]]`
- *     (the shape `aws-cdk-lib/aws-apigatewayv2`'s `HttpApi.addRoutes`
- *     actually emits — empty separator + `'integrations/'` literal
- *     prefix in front of the Ref).
- *   - `Fn::Sub: 'integrations/${MyIntegration}'` (1-arg form — AWS-docs
- *     canonical; emitted by hand-rolled `CfnRoute` constructs).
- *   - `Fn::Sub: ['integrations/${IntId}', { IntId: <Ref|GetAtt> }]`
- *     (2-arg form — what `cdk.Fn.sub(template, vars)` synthesizes
- *     when users build `target` programmatically).
- *   - `'integrations/abc123'` (literal — rare).
- *
- * All five forms are accepted; anything else throws.
- */
 function parseHttpApiTargetIntegration(target: unknown, location: string): string {
   if (typeof target === 'string') {
     const m = /^integrations\/(.+)$/.exec(target);
@@ -1431,13 +932,11 @@ function parseHttpApiTargetIntegration(target: unknown, location: string): strin
       const sep: unknown = join[0];
       const parts = join[1] as unknown[];
 
-      // Slash-separated form: ['/', ['integrations', { Ref }]]
       if (sep === '/' && parts.length === 2 && parts[0] === 'integrations') {
         const ref = pickRefLogicalId(parts[1]);
         if (ref) return ref;
       }
 
-      // Empty-separator form: ['', ['integrations/', { Ref }]]
       if (sep === '' && parts.length === 2 && parts[0] === 'integrations/') {
         const ref = pickRefLogicalId(parts[1]);
         if (ref) return ref;
@@ -1447,24 +946,14 @@ function parseHttpApiTargetIntegration(target: unknown, location: string): strin
     if ('Fn::Sub' in obj) {
       const sub = obj['Fn::Sub'];
 
-      // 1-arg form: `'integrations/${LogicalId}'` — the placeholder name
-      // is a direct `Ref` to the integration resource. The marker prefix
-      // is load-bearing: a `Fn::Sub` without `integrations/` is not a
-      // route Target shape and the caller should see the same hard error
-      // as any other bad input.
       if (typeof sub === 'string') {
         const m = new RegExp(`^${TARGET_INTEGRATIONS_PREFIX}\\$\\{([^}]+)\\}$`).exec(sub);
         if (m) {
           const placeholder = m[1]!;
-          // Reject dotted refs (`${LogicalId.attr}`) — Integration has no
-          // GetAtt shape that produces a route-Target id.
           if (!placeholder.includes('.')) return placeholder;
         }
       }
 
-      // 2-arg form: `['integrations/${Var}', { Var: { Ref: 'LogicalId' } }]`
-      // — the template references a binding whose value resolves to the
-      // integration logical id.
       if (
         Array.isArray(sub) &&
         sub.length === 2 &&
@@ -1494,10 +983,6 @@ function parseHttpApiTargetIntegration(target: unknown, location: string): strin
   );
 }
 
-/**
- * Parse an HTTP API RouteKey (`'<METHOD> <path>'` or `'$default'`) into
- * its components.
- */
 function parseRouteKey(routeKey: string): { method: string; pathPattern: string } {
   if (routeKey === '$default') {
     return { method: 'ANY', pathPattern: '$default' };
@@ -1511,10 +996,6 @@ function parseRouteKey(routeKey: string): { method: string; pathPattern: string 
   return { method: m[1]!.toUpperCase(), pathPattern: m[2]! };
 }
 
-/**
- * Compact JSON for error messages — caps long objects so a malformed
- * intrinsic doesn't dump the whole template into a stderr line.
- */
 function shortJson(value: unknown): string {
   try {
     const s = JSON.stringify(value);

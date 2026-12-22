@@ -13,42 +13,29 @@ import { getEmbedConfig } from './embed-config.js';
 import { assetPathDirs, materializeAssetCodeDir, parseTarget } from './lambda-resolver.js';
 import { findFileAssetForObjectKey } from './s3-object-asset.js';
 
-/** `AWS::Lambda::MicrovmImage` — a Dockerfile-built image MicroVMs run from. */
 export const MICROVM_IMAGE_TYPE = 'AWS::Lambda::MicrovmImage';
 
-/** The ingress port a MicroVM endpoint forwards to without `X-aws-proxy-port`. */
 export const MICROVM_DEFAULT_INGRESS_PORT = 8080;
 
-/** The hook names, in the order the cloud drives them. */
 export type MicrovmBuildHook = 'ready' | 'validate';
 export type MicrovmRuntimeHook = 'run' | 'suspend' | 'resume' | 'terminate';
 export type MicrovmHookName = MicrovmBuildHook | MicrovmRuntimeHook;
 
-/** An `ENABLED` hook and its `<Hook>TimeoutInSeconds`, when a literal. */
 export interface MicrovmHookConfig {
   timeoutSeconds: number | undefined;
 }
 
-/** The parts of a `MicrovmImage` the local run reads. */
 export interface MicrovmImageConfig {
   logicalId: string;
-  /** `Name` when a literal string, else the logical id. */
   name: string;
-  /** `CodeArtifact.Uri`'s S3 key (the part after `s3://<bucket>/`). */
   codeKey: string;
-  /** `arm64` / `x86_64` from `CpuConfigurations[0].Architecture`; `undefined` when absent. */
   architecture: 'arm64' | 'x86_64' | undefined;
-  /** `EnvironmentVariables` as a map; values may still be intrinsics. */
   environment: Record<string, unknown>;
-  /** `Hooks.Port`, when a literal number. */
   hooksPort: number | undefined;
-  /** Every hook whose value is `ENABLED`. */
   hooks: Partial<Record<MicrovmHookName, MicrovmHookConfig>>;
-  /** Template properties the local run does not reproduce, for the boot warning. */
   unemulated: string[];
 }
 
-/** A `start-microvm` target could not be resolved; the message names the next step. */
 export class MicrovmResolutionError extends Error {
   constructor(message: string) {
     super(message);
@@ -57,19 +44,12 @@ export class MicrovmResolutionError extends Error {
   }
 }
 
-/** A resolved `start-microvm` target. */
 export interface ResolvedMicrovmImage {
   stack: StackInfo;
   logicalId: string;
   resource: TemplateResource;
 }
 
-/**
- * Resolve a `cdkl start-microvm <target>` argument to ONE `MicrovmImage`: a
- * stack-qualified logical id, a construct path, or a bare logical id in a
- * single-stack app — the same forms and stack-selection rule as every other
- * command.
- */
 export function resolveMicrovmImageTarget(
   target: string,
   stacks: StackInfo[]
@@ -150,12 +130,6 @@ const HOOK_KEYS: Record<
   terminate: { group: 'MicrovmHooks', key: 'Terminate' },
 };
 
-/**
- * Read a `MicrovmImage`'s properties into what the local run needs. Fails on
- * what cannot run at all — a `CodeArtifact.Uri` that is not an S3 URI with a
- * literal key, an enabled hook with no literal `Hooks.Port` — naming the
- * property; everything it does not reproduce lands in `unemulated`.
- */
 export function readMicrovmImageConfig(
   logicalId: string,
   resource: TemplateResource
@@ -231,8 +205,7 @@ export function readMicrovmImageConfig(
     );
   }
 
-  // An empty list or an empty object is not "set" (the L1 types make
-  // several of these required, so CDK apps write `[]` / `{}`).
+  // Empty list/object is not "set": L1 types require several, so CDK apps write `[]` / `{}`.
   const present = (key: string): boolean => {
     const v = props[key];
     if (v === undefined || v === null) return false;
@@ -263,7 +236,6 @@ export function readMicrovmImageConfig(
   return { logicalId, name, codeKey, architecture, environment, hooksPort, hooks, unemulated };
 }
 
-/** `ARM_64` / `arm64` → `arm64`, `X86_64` / `x86_64` → `x86_64`. */
 function normalizeArchitecture(raw: string): 'arm64' | 'x86_64' | undefined {
   const s = raw.toLowerCase().replace(/_/g, '');
   if (s === 'arm64') return 'arm64';
@@ -271,12 +243,6 @@ function normalizeArchitecture(raw: string): 'arm64' | 'x86_64' | undefined {
   return undefined;
 }
 
-/**
- * The object key of an `s3://<bucket>/<key>` URI as CDK synthesizes it — a
- * literal, an `Fn::Join` (`asset.s3ObjectUrl` under the default synthesizer)
- * or an `Fn::Sub`. The bucket may be an intrinsic; the key must be literal.
- * Exported for unit testing.
- */
 export function s3KeyOfUri(value: unknown): string | undefined {
   const flat = flattenTemplateString(value);
   if (flat === undefined) return undefined;
@@ -286,7 +252,6 @@ export function s3KeyOfUri(value: unknown): string | undefined {
   return key.includes('\u0000') || key.includes('${') ? undefined : key;
 }
 
-/** A template string with every non-literal part replaced by NUL. */
 function flattenTemplateString(value: unknown): string | undefined {
   if (typeof value === 'string') return value;
   const obj = asObject(value);
@@ -303,22 +268,12 @@ function flattenTemplateString(value: unknown): string | undefined {
   return '\u0000';
 }
 
-/** The image's code bundle on the host: a directory holding the `Dockerfile`. */
 export interface MicrovmCodeArtifact {
-  /** The build context — the asset directory, or an extracted copy of a `.zip`. */
   contextDir: string;
-  /** Set when `contextDir` was extracted from a `.zip` asset; {@link disposeMicrovmCodeArtifact} removes it. */
   tmpDir?: string;
-  /** The matched asset's manifest key (its source hash), for the image tag. */
   assetHash: string;
 }
 
-/**
- * Resolve `CodeArtifact.Uri` against the stack's cdk.out file assets and
- * return the build context (a `.zip` source is extracted, with the same
- * containment check every asset read goes through). A URI that matches no
- * local asset fails naming it: cdk-local does not download deployed code.
- */
 export async function resolveMicrovmCodeArtifact(
   stack: StackInfo,
   config: MicrovmImageConfig,
@@ -389,13 +344,12 @@ export async function resolveMicrovmCodeArtifact(
   return artifact;
 }
 
-/** Remove what {@link resolveMicrovmCodeArtifact} extracted. Idempotent, best-effort. */
 export function disposeMicrovmCodeArtifact(artifact: MicrovmCodeArtifact | undefined): void {
   if (artifact?.tmpDir === undefined) return;
   try {
     if (existsSync(artifact.tmpDir)) rmSync(artifact.tmpDir, { recursive: true, force: true });
   } catch {
-    /* best-effort */
+    /** best-effort */
   }
 }
 

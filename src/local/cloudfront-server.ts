@@ -44,40 +44,13 @@ import { displayIdent } from '../utils/ident-display.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { flattenToOneLine } from './credential-error.js';
 
-/**
- * Invoke a warm Lambda RIE container with a Function URL event, keyed by the
- * backing `AWS::Lambda::Function` logical id. The command boots one per unique
- * Function URL origin at startup (issue #376); the server looks them up by the
- * `lambda-url` origin's `functionLogicalId`.
- */
 export type LambdaUrlInvokerMap = Map<string, (event: Record<string, unknown>) => Promise<unknown>>;
 
-/**
- * Local HTTP / HTTPS server that serves an `AWS::CloudFront::Distribution`'s
- * viewer-request -> S3 origin -> viewer-response pipeline (issue #363). Per
- * request it picks the matching cache behavior, runs the behavior's
- * viewer-request CloudFront Function (short-circuiting on a generated
- * response), serves the (possibly rewritten) URI from the behavior's resolved
- * S3 origin directory, then runs the viewer-response function — exactly the
- * routing the deployed distribution would, reproduced locally so a rewrite /
- * routing change is verifiable in seconds.
- *
- * The resolved distribution is held behind a mutable cell so `--watch` can
- * atomically swap it via {@link StartedCloudFrontServer.update}; the listening
- * socket is never recreated.
- */
-
-/** A running local CloudFront server. */
 export interface StartedCloudFrontServer {
-  /** The base URL the server is listening on (e.g. `http://127.0.0.1:8080`). */
   url: string;
-  /** The bound port. */
   port: number;
-  /** `http` or `https`. */
   scheme: 'http' | 'https';
-  /** Swap the served distribution (a `--watch` reload). */
   update(distribution: ResolvedDistribution): void;
-  /** Stop listening. */
   close(): Promise<void>;
 }
 
@@ -85,49 +58,17 @@ export interface StartCloudFrontServerOptions {
   distribution: ResolvedDistribution;
   host: string;
   port: number;
-  /** TLS materials for an HTTPS listener; plain HTTP when absent. */
   tls?: FrontDoorTlsMaterials;
-  /**
-   * Invokers for `lambda-url` origins, keyed by backing-function logical id.
-   * Built once at boot (the warm RIE containers) and NOT recreated on a
-   * `--watch` reload — a `lambda-url` origin appearing only after a reload has
-   * no invoker and is served as 502 (restart to boot it).
-   */
   lambdaInvokers?: LambdaUrlInvokerMap;
-  /**
-   * Invokers for Lambda@Edge functions, keyed by backing-function logical id
-   * (issue #400). Built once at boot (warm RIE containers), like
-   * {@link lambdaInvokers} — an association appearing only after a `--watch`
-   * reload has no invoker and is skipped (restart to boot it).
-   */
   edgeInvokers?: LambdaUrlInvokerMap;
-  /**
-   * Readers for `s3-deployed` origins, keyed by origin id (issue #405). Built
-   * once at boot (one S3 client per deployed-S3 origin) and NOT recreated on a
-   * `--watch` reload — like {@link lambdaInvokers}. The reloaded distribution's
-   * matching origin is re-annotated to `s3-deployed` so it dispatches to the
-   * same boot-time reader; an origin promoted to deployed-S3 only after a reload
-   * has no reader and is served as 502 (restart to bind it).
-   */
   s3OriginReaders?: Map<string, S3OriginReader>;
-  /**
-   * Booted servers for `web-function` origins, keyed by the
-   * `AWS::Lambda::WebFunctionEndpoint` logical id (go-to-k/cdkd#5516). Built
-   * once at boot and NOT recreated on a `--watch` reload — like
-   * {@link lambdaInvokers}; an endpoint origin appearing only after a reload has
-   * no server and is served as 502 (restart to boot it).
-   */
   webFunctionOrigins?: Map<string, WebFunctionOriginTarget>;
 }
 
-/** Start the local CloudFront server and resolve once it is listening. */
 export async function startCloudFrontServer(
   options: StartCloudFrontServerOptions
 ): Promise<StartedCloudFrontServer> {
   const logger = getLogger().child('cloudfront');
-  // Mutable cell so `--watch` can swap the routing model under the live socket.
-  // The Lambda invokers are boot-time only (warm containers), so they live
-  // outside the swappable distribution cell.
   const lambdaInvokers: LambdaUrlInvokerMap = options.lambdaInvokers ?? new Map();
   const edgeInvokers: LambdaUrlInvokerMap = options.edgeInvokers ?? new Map();
   const s3OriginReaders: Map<string, S3OriginReader> = options.s3OriginReaders ?? new Map();
@@ -177,7 +118,6 @@ export async function startCloudFrontServer(
   };
 }
 
-/** The per-request pipeline: behavior match -> viewer-request -> origin -> viewer-response. */
 async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -200,10 +140,6 @@ async function handleRequest(
     return;
   }
 
-  // CloudFront answers a CORS preflight at the edge from the behavior's
-  // ResponseHeadersPolicy — before the origin. Reproduce that: a matching
-  // OPTIONS preflight short-circuits with the canonical 204 + CORS headers.
-  // A non-matching / non-preflight OPTIONS falls through to the origin.
   if (behavior.cors) {
     const preflight = matchPreflight(
       { method: req.method ?? 'GET', headers: nodeHeadersToRecord(req.headers) },
@@ -224,7 +160,6 @@ async function handleRequest(
   };
   const clientIp = req.socket.remoteAddress ?? '127.0.0.1';
 
-  // Build the viewer-request event and run the viewer-request CloudFront Function.
   let requestEvent = buildViewerRequestEvent({
     method: req.method ?? 'GET',
     uri,
@@ -244,8 +179,6 @@ async function handleRequest(
     requestEvent = { ...requestEvent, request: outcome.request };
   }
 
-  // The mutable Lambda@Edge request state, seeded from the CloudFront Function's
-  // (possibly rewritten) request so the edge stages see its changes.
   let edgeInput: EdgeRequestInput = {
     clientIp,
     method: requestEvent.request.method,
@@ -254,8 +187,6 @@ async function handleRequest(
     headers: cfHeadersToRawMap(requestEvent.request.headers),
   };
 
-  // Lambda@Edge viewer-request, then origin-request — either may short-circuit
-  // with a generated response or rewrite the request that reaches the origin.
   for (const eventType of ['viewer-request', 'origin-request'] as const) {
     const assoc =
       eventType === 'viewer-request'
@@ -287,15 +218,12 @@ async function handleRequest(
     edgeInput = outcome.request;
   }
 
-  // Resolve + serve from the behavior's origin (using the edge-rewritten request).
   const origin = distribution.origins.get(behavior.targetOriginId);
   const originResult = await serveFromOrigin(origin, {
     uri: edgeInput.uri,
     querystring: edgeInput.querystring,
     method: edgeInput.method,
     headers: rawMapToIncomingHeaders(edgeInput.headers),
-    // Buffered lazily — only a Lambda Function URL / Web Function origin reads
-    // it; an includeBody edge stage may have already cached it on edgeInput.body.
     readBody: () =>
       edgeInput.body !== undefined ? Promise.resolve(edgeInput.body) : readRequestBody(req),
     sourceIp: clientIp,
@@ -312,8 +240,6 @@ async function handleRequest(
   let finalBody = originResult.body;
   const setCookies = [...(originResult.setCookies ?? [])];
 
-  // Lambda@Edge origin-response runs over the origin response (before the
-  // viewer-response stage), then may modify status / headers / body.
   if (behavior.lambdaEdge?.originResponse) {
     const r = await runEdgeResponseStage(
       behavior.lambdaEdge.originResponse,
@@ -336,8 +262,6 @@ async function handleRequest(
     }
   }
 
-  // viewer-response: a CloudFront Function then a Lambda@Edge function (both can
-  // run on the same event type — CloudFront runs the Function first).
   if (behavior.viewerResponse) {
     const responseEvent = buildViewerResponseEvent(requestEvent, {
       statusCode: finalStatus,
@@ -369,7 +293,6 @@ async function handleRequest(
     }
   }
 
-  // Collect Set-Cookie from the flat header map (it can't carry multiples).
   for (const name of Object.keys(finalHeaders)) {
     if (name.toLowerCase() === 'set-cookie') {
       setCookies.push(finalHeaders[name]!);
@@ -392,13 +315,6 @@ async function handleRequest(
   res.end(finalBody);
 }
 
-/**
- * Apply the behavior's ResponseHeadersPolicy to a response whose headers are
- * already set, last, as CloudFront does on the way to the viewer: the remove
- * list first, then the security / custom headers (each honoring its Override),
- * then the CORS headers (the policy wins, mirroring CorsConfig.OriginOverride;
- * a no-op without an allowed Origin).
- */
 function applyResponseHeadersPolicy(
   res: ServerResponse,
   behavior: ResolvedBehavior,
@@ -422,7 +338,6 @@ function applyResponseHeadersPolicy(
   }
 }
 
-/** Run a Lambda@Edge response-stage function, returning the modified response (or undefined when no invoker). */
 async function runEdgeResponseStage(
   assoc: { functionLogicalId: string },
   eventType: 'origin-response' | 'viewer-response',
@@ -457,7 +372,6 @@ async function runEdgeResponseStage(
   );
 }
 
-/** Write a Lambda@Edge generated response (request-stage short-circuit), incl. CORS. */
 function writeEdgeResponse(
   res: ServerResponse,
   result: EdgeResponseResult,
@@ -465,8 +379,6 @@ function writeEdgeResponse(
   req: IncomingMessage,
   logger: ReturnType<typeof getLogger>
 ): void {
-  // Drain any unread request body so a short-circuit on a keep-alive
-  // connection does not stall the next request on the socket.
   if (!req.readableEnded) req.resume();
   res.statusCode = result.statusCode;
   setHeadersSafely(res, result.headers, logger);
@@ -474,14 +386,13 @@ function writeEdgeResponse(
     try {
       res.setHeader('set-cookie', result.setCookies);
     } catch {
-      /* best-effort */
+      /** best-effort */
     }
   }
   applyResponseHeadersPolicy(res, behavior, req, logger);
   res.end(result.body);
 }
 
-/** Convert a CloudFront-Function header map (`{name: CfValue}`) into the raw `{name: string[]}` form. */
 function cfHeadersToRawMap(cf: Record<string, CfValue>): Record<string, string[]> {
   const out: Record<string, string[]> = {};
   for (const [name, val] of Object.entries(cf)) {
@@ -491,7 +402,6 @@ function cfHeadersToRawMap(cf: Record<string, CfValue>): Record<string, string[]
   return out;
 }
 
-/** Convert a raw `{name: string[]}` header map into Node's `IncomingHttpHeaders` shape. */
 function rawMapToIncomingHeaders(headers: Record<string, string[]>): IncomingMessage['headers'] {
   const out: Record<string, string | string[]> = {};
   for (const [name, values] of Object.entries(headers)) {
@@ -500,10 +410,6 @@ function rawMapToIncomingHeaders(headers: Record<string, string[]>): IncomingMes
   return out;
 }
 
-/**
- * Convert Node's `IncomingMessage.headers` (`Record<string, string | string[]>`)
- * to the lowercased `Record<string, string[]>` shape `matchPreflight` expects.
- */
 function nodeHeadersToRecord(headers: IncomingMessage['headers']): Record<string, string[]> {
   const out: Record<string, string[]> = {};
   for (const [name, value] of Object.entries(headers)) {
@@ -513,7 +419,6 @@ function nodeHeadersToRecord(headers: IncomingMessage['headers']): Record<string
   return out;
 }
 
-/** Read the full request body into a Buffer. */
 function readRequestBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise<Buffer>((resolveBody, rejectBody) => {
     const chunks: Buffer[] = [];
@@ -523,13 +428,6 @@ function readRequestBody(req: IncomingMessage): Promise<Buffer> {
   });
 }
 
-/**
- * Set response headers, skipping any whose name / value Node rejects (invalid
- * HTTP token, CR/LF injection) rather than throwing an opaque 500. A CloudFront
- * Function can return an arbitrary header map; a malformed entry should fail
- * loudly on that one header, not the whole response. CR/LF is stripped from
- * values defensively before the set.
- */
 function setHeadersSafely(
   res: ServerResponse,
   headers: Record<string, string>,
@@ -546,12 +444,10 @@ function setHeadersSafely(
   }
 }
 
-/** The origin-serve result before viewer-response runs. */
 interface OriginResult {
   statusCode: number;
   headers: Record<string, string>;
   body: Buffer;
-  /** Set-Cookie values emitted alongside the flat header map (Lambda origins). */
   setCookies?: string[];
 }
 
@@ -560,7 +456,6 @@ interface ServeFromOriginArgs {
   querystring: string;
   method: string;
   headers: IncomingMessage['headers'];
-  /** Lazily buffer the request body — called only by a Lambda Function URL / Web Function origin. */
   readBody: () => Promise<Buffer>;
   sourceIp: string;
   distribution: ResolvedDistribution;
@@ -601,7 +496,6 @@ async function serveFromOrigin(
     };
   }
 
-  // A Web Function endpoint origin: forward to the booted revision server.
   if (origin.kind === 'web-function') {
     const target = args.webFunctionOrigins.get(origin.endpointLogicalId);
     if (!target) return undefined;
@@ -627,7 +521,6 @@ async function serveFromOrigin(
     };
   }
 
-  // A deployed-S3 origin: read the bucket from real S3 on demand (issue #405).
   if (origin.kind === 's3-deployed') {
     const reader = args.s3OriginReaders.get(origin.originId);
     if (!reader) return undefined;
@@ -691,11 +584,6 @@ function originUnavailableMessage(
   );
 }
 
-/**
- * Pick the cache behavior for a URI: the first `CacheBehaviors[]` entry (in
- * declared order) whose path pattern matches, else the default behavior. The
- * default behavior is the entry with no `pathPattern`.
- */
 export function matchBehavior(
   behaviors: readonly ResolvedBehavior[],
   uri: string
@@ -729,7 +617,6 @@ function cfResponseBody(response: CfResponse): Buffer {
   return response.body.encoding === 'base64' ? Buffer.from(data, 'base64') : Buffer.from(data);
 }
 
-/** Flatten a CloudFront header map (`{ name: { value } }`) to `{ name: value }`. */
 function cfHeadersToPlain(
   cf: Record<string, CfValue>,
   base: Record<string, string>

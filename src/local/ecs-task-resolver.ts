@@ -54,75 +54,22 @@ import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { displayIdent } from '../utils/ident-display.js';
 import { isIamRoleArn } from '../utils/role-arn.js';
 
-/**
- * Result of resolving a `cdkl run-task <target>` argument back to a
- * concrete `AWS::ECS::TaskDefinition` in the synthesized assembly. The
- * shape mirrors what the ECS API + the CFn template expose so the runner
- * can directly translate each field into `docker run` flags / `docker
- * network` lifecycle calls without re-walking the template.
- *
- * Phase 1: no AWS-side ECS API calls are needed to build this — every
- * field is template-derived. `Secrets[].valueFrom` resolution happens
- * separately in `ecs-secrets-resolver.ts` so this module stays free of
- * AWS SDK imports.
- */
 export interface ResolvedEcsTask {
-  /** Stack the task definition belongs to. */
   stack: StackInfo;
-  /** Logical id of the AWS::ECS::TaskDefinition resource. */
   taskDefinitionLogicalId: string;
-  /** Raw template entry — kept for future feature additions. */
   resource: TemplateResource;
-  /**
-   * Task family. Falls back to the logical id when not declared (CDK auto-
-   * generates a family in this case but only at deploy time; locally we
-   * surface the logical id so logs are still identifiable).
-   */
   family: string;
-  /**
-   * Default `bridge`. `awsvpc` is mapped to `bridge` locally with a warn
-   * because docker cannot emulate ENI-per-task; `host` and `none` pass
-   * through unchanged.
-   */
   networkMode: 'bridge' | 'awsvpc' | 'host' | 'none';
   /**
-   * Resolved task role ARN. Surfaced as either:
-   *   - a flat string ARN passed through verbatim from the template, OR
-   *   - the deployed role's ARN when the `TaskRoleArn` is a `Ref` /
-   *     `Fn::GetAtt` against an `AWS::IAM::Role` in the same stack and the
-   *     state source's record holds that role (go-to-k/cdkd#6223), OR
-   *   - a synth-time placeholder of the shape
-   *     `arn:${AWS::Partition}:iam::${AWS::AccountId}:role/<RoleLogicalId>`
-   *     for the same reference with no such record ({@link taskRoleUnresolved}
-   *     is then set). The CLI substitutes the placeholders lazily via STS
-   *     `GetCallerIdentity` when (and only when) `--assume-task-role` is used
-   *     in its bare form.
-   *   - `undefined` when the template's `TaskRoleArn` is missing OR is an
-   *     intrinsic that doesn't reference a same-stack IAM Role (e.g.
-   *     points at a non-IAM-Role resource type or is an unsupported
-   *     intrinsic shape — see `resolveRoleArn`).
+   * A role with no state record gets a placeholder ARN; `${AWS::Partition}` / `${AWS::AccountId}`
+   * are filled from STS by the CLI.
    */
   taskRoleArn?: string;
-  /**
-   * Set when {@link taskRoleArn} is the placeholder built from the role's
-   * LOGICAL id, with why no state record named the deployed role: the ARN is
-   * right only if the role's name is its logical id (go-to-k/cdkd#6223).
-   */
   taskRoleUnresolved?: { logicalId: string; reason: TaskRoleUnresolvedReason };
-  /** Resolved execution role ARN. Follows the same shape as `taskRoleArn`. */
   executionRoleArn?: string;
   containers: ResolvedEcsContainer[];
   volumes: ResolvedEcsVolume[];
-  /**
-   * `RuntimePlatform.CpuArchitecture` + `OperatingSystemFamily`. Only
-   * `X86_64` / `ARM64` + `LINUX` are routed in v1; other values pass
-   * through unchanged but the docker-runner only honors the arch field.
-   */
   runtimePlatform?: { cpuArchitecture: 'X86_64' | 'ARM64'; operatingSystemFamily: 'LINUX' };
-  /**
-   * Resolution warnings (e.g. `awsvpc` → `bridge` map) the caller may
-   * want to surface at startup. Non-fatal — the runner still proceeds.
-   */
   warnings: string[];
 }
 
@@ -132,30 +79,10 @@ export interface ResolvedEcsContainer {
   command?: string[];
   entryPoint?: string[];
   workingDirectory?: string;
-  /** Literal-only env vars; intrinsic-valued entries are dropped (matches `cdkl invoke` v1). */
   environment: Record<string, string>;
-  /**
-   * Env keys whose value resolved to a decrypted `SecureString` SSM
-   * parameter (issue #99). The runner unions these into the
-   * value-from-process-env set so the secret never lands on the
-   * `docker run` argv.
-   */
   sensitiveEnvKeys: string[];
-  /** SecretArn entries. Resolved to real values by `ecs-secrets-resolver.ts`. */
   secrets: { name: string; valueFrom: string }[];
-  /**
-   * Names of `Secrets` entries dropped because their intrinsic `ValueFrom`
-   * could not be resolved (no state source). Not fetched, but a value
-   * `--env-vars` supplies for one is still a secret: the runner keeps it off
-   * the `docker run` argv (issue #848). Absent when nothing was dropped.
-   */
   droppedSecretNames?: string[];
-  /**
-   * Container port mappings. `name` (mirrors the CFn `Name` field) is
-   * surfaced for Service Connect resolution (Phase 3 of #262 / Issue
-   * #460) — the resolver matches `ServiceConnectConfiguration.Services[].PortName`
-   * against this field.
-   */
   portMappings: {
     name?: string;
     containerPort: number;
@@ -165,7 +92,6 @@ export interface ResolvedEcsContainer {
   mountPoints: { sourceVolume: string; containerPath: string; readOnly: boolean }[];
   dependsOn: { containerName: string; condition: 'START' | 'COMPLETE' | 'SUCCESS' | 'HEALTHY' }[];
   links: string[];
-  /** Default true per AWS docs — when not set, the container is treated as essential. */
   essential: boolean;
   healthCheck?: {
     command: string[];
@@ -178,27 +104,15 @@ export interface ResolvedEcsContainer {
   privileged?: boolean;
   readonlyRootFilesystem?: boolean;
   ulimits: { name: string; softLimit: number; hardLimit: number }[];
-  /**
-   * Non-fatal warnings produced while parsing this container — typically
-   * intrinsic-valued env vars or secret ValueFrom entries that could not
-   * be substituted against state. The CLI prints these so the user
-   * understands why an expected env / secret is missing.
-   */
   warnings: string[];
-  /** An intrinsic-valued env var was dropped because no state source was given. */
   droppedEnvWithoutState?: boolean;
   /**
-   * `Command` / `EntryPoint` / `HealthCheck.Command` elements that did not
-   * resolve to a string (issue #961). Each keeps its POSITION in the resolved
-   * array as an empty placeholder; {@link assertEcsTaskCommandsResolved}
-   * refuses the run before any container starts, because running without the
-   * element runs a different command than the deployed task. Absent when
-   * every element resolved.
+   * Unresolved argv elements keep their position as '' placeholders; the run must be refused
+   * before any container starts.
    */
   unresolvedCommandElements?: UnresolvedCommandElement[];
 }
 
-/** One container argv element that did not resolve (issue #961). */
 export interface UnresolvedCommandElement {
   field: 'Command' | 'EntryPoint' | 'HealthCheck.Command';
   index: number;
@@ -209,34 +123,13 @@ export type ResolvedEcsImage =
   | { kind: 'cdk-asset'; assetHash?: string }
   | { kind: 'ecr'; uri: string; account: string; region: string }
   | { kind: 'public'; uri: string }
-  /**
-   * Issue #847 — the image names a same-stack `AWS::ECR::Repository` whose
-   * URI cannot be resolved without deployed state (no state source, or the
-   * repository is absent from it). It is a deployed-registry pin like `ecr`,
-   * so `--image-override` can replace it with a local build; a container
-   * left uncovered fails with `unresolvedReason` before anything starts
-   * (`assertEcsTaskImagesResolvable`).
-   */
   | { kind: 'same-stack-ecr'; repoLogicalId: string; unresolvedReason: string }
-  /**
-   * Any other image the resolver cannot resolve (an `Fn::Join` it cannot walk,
-   * e.g. a state lacking the repository's record; an unparseable `Image`; a
-   * placeholder that survived substitution). Deferred like `same-stack-ecr`, so
-   * `--image-override` can replace it whatever the state source;
-   * `assertEcsTaskImagesResolvable` raises `unresolvedReason` for a container
-   * no override covers (go-to-k/cdkd#8418).
-   */
   | { kind: 'unresolved'; unresolvedReason: string };
 
 export interface ResolvedEcsVolume {
   name: string;
   kind: 'host' | 'docker';
-  /** Absolute host path for a bind mount. Undefined → docker anonymous volume. */
   hostPath?: string;
-  /**
-   * `DockerVolumeConfiguration`. When set, the volume is realized via
-   * `docker volume create` rather than a bind mount.
-   */
   dockerVolumeConfig?: {
     scope: 'task' | 'shared';
     autoprovision?: boolean;
@@ -254,28 +147,12 @@ export class EcsTaskResolutionError extends Error {
   }
 }
 
-/**
- * The reason a container's image cannot run as-is, or `undefined` when it can.
- * Every image kind the resolver defers carries one.
- */
 export function unresolvedImageReason(image: ResolvedEcsImage): string | undefined {
   return image.kind === 'same-stack-ecr' || image.kind === 'unresolved'
     ? image.unresolvedReason
     : undefined;
 }
 
-/**
- * Issue #847 — refuse a task whose container image is still unresolved
- * ({@link ResolvedEcsImage} `same-stack-ecr` or `unresolved`, go-to-k/cdkd#8418)
- * and that no `--image-override` covers.
- * `coveredContainers` names the containers whose image an override replaces.
- * Throws {@link EcsTaskResolutionError} carrying each uncovered container's
- * reason (the "needs deployed state" message the resolver used to throw
- * directly), so the failure lands before any network or container exists.
- *
- * Host-side use case: a host that resolves a task / service itself and runs
- * it through `runEcsTask` calls this after its own `--image-override` pass.
- */
 export function assertEcsTaskImagesResolvable(
   task: Pick<ResolvedEcsTask, 'containers'>,
   coveredContainers: ReadonlySet<string> | ReadonlyMap<string, unknown> = new Set()
@@ -289,114 +166,21 @@ export function assertEcsTaskImagesResolvable(
   if (reasons.length > 0) throw new EcsTaskResolutionError(reasons.join('\n'));
 }
 
-/**
- * The partition table + its lookup now live in `./intrinsic-image.js`,
- * which is the ONE home for them in this package (issue #575,
- * go-to-k/cdkd#1821: a second copy behind
- * `derivePseudoParametersFromRegion` there had drifted three rows behind
- * this one, so a `us-isof-` / `eu-isoe-` / `eusc-` region resolved
- * commercial on that path). `intrinsic-image.ts` is a leaf module and
- * this file already imports from it, so the reverse direction would be
- * an import cycle.
- *
- * `derivePartitionAndUrlSuffix` is re-exported so the existing importers
- * (`local-invoke.ts`, `ecs-service-emulator.ts`, `local-run-task.ts`,
- * `local-start-api.ts`) keep working unchanged. `PARTITION_TABLE` is NOT
- * inherited traffic -- it did not exist before this change -- and is
- * carried along only so the pair stays reachable from one module; its
- * sole consumer today is the test asserting the two names resolve to the
- * SAME objects rather than to a second copy.
- */
 export { PARTITION_TABLE, derivePartitionAndUrlSuffix } from './intrinsic-image.js';
 
-/**
- * Optional substitution data fed into `parseContainerImage`. Closes issue
- * #264 — container `Image` fields shaped as `Fn::Sub` against AWS pseudo
- * parameters (`${AWS::AccountId}` / `${AWS::Region}` / `${AWS::Partition}` /
- * `${AWS::URLSuffix}`) and / or same-stack `AWS::ECR::Repository` refs are
- * resolvable at runtime when the caller can supply the account ID + region
- * (Tier 1, no state needed) and optionally the host state-recorded
- * `physicalId` map (Tier 2, `--from-state`).
- *
- * The CLI command resolves both blocks lazily — STS is only invoked when
- * at least one container's `Image` references the pseudo parameters — and
- * passes the resolved shape here. The resolver itself stays pure and
- * synchronous.
- */
-/**
- * Substitution context for ECS resolution. Re-exported alias for the
- * shared `ImageResolutionContext` in `intrinsic-image.ts` (extracted
- * in issue #286 Gap 2 when `lambda-resolver.ts` needed the same
- * resolver). The shared type carries `pseudoParameters` (Tier 1) +
- * `stateResources` (Tier 2). `stateResources` is consumed by:
- *   - Image (PR #267): `${<LogicalId>}` against an `AWS::ECR::Repository`
- *     and the `Fn::GetAtt: [<Repo>, 'RepositoryUri']` shape.
- *   - Environment / Secrets (issue #291): intrinsic-valued
- *     `Environment[].Value` and `Secrets[].ValueFrom` entries
- *     (`Ref` / `Fn::GetAtt` / `Fn::Sub` / `Fn::Join`) are substituted
- *     via `state-resolver.ts`'s `substituteAgainstState`.
- * Existing consumers (`src/cli/commands/local-run-task.ts`) import the
- * alias; new code should reach for `ImageResolutionContext` directly.
- */
 export type EcsImageResolutionContext = ImageResolutionContext;
 
-/**
- * Parse a `target` argument into (optional stack pattern, path-or-id).
- * Mirrors `lambda-resolver.parseTarget` exactly — same accepted forms,
- * same single-stack auto-detect rule.
- */
 export interface ParsedEcsTarget {
   stackPattern: string | null;
   pathOrId: string;
   isPath: boolean;
 }
 
-/**
- * Walk the matched stack's template and report whether any container's
- * `Image` field needs Tier 1 (pseudo-parameter) or Tier 2 (state-recorded
- * ECR Repository) substitution. The CLI uses this to make the STS /
- * state-load calls lazy — flat strings / cdk-asset shapes / Fn::Sub bodies
- * with no recognized placeholders skip both calls entirely.
- *
- * The probe is per-stack rather than per-target because we don't run the
- * full target resolver until the substitution context is built; cheap
- * O(resources) scan over the template's task definitions is sufficient.
- */
 export interface EcsImageResolutionNeeds {
-  /** Any `Fn::Sub` body references an `AWS::*` pseudo parameter. */
   needsPseudoParameters: boolean;
-  /**
-   * Any `Fn::Sub` body references an `AWS::ECR::Repository` logical ID,
-   * OR any `Fn::GetAtt: [<Repo>, 'RepositoryUri' | 'Arn']` is present.
-   */
   needsStateResources: boolean;
-  /**
-   * Any container's `Environment[].Value` OR `Secrets[].ValueFrom` is
-   * an intrinsic (`Ref` / `Fn::GetAtt` / `Fn::Sub` / `Fn::Join`); OR
-   * any task's `Volumes[].Host.SourcePath` is an intrinsic (Gap 6 of
-   * #286); OR any task's `TaskRoleArn` / `ExecutionRoleArn` is a
-   * `Fn::Sub` / `Fn::Join` intrinsic (Gap 5 of #286). The CLI uses
-   * this flag to gate `--from-state` state loading + pseudo-parameter
-   * resolution. Without `--from-state` these entries either drop with
-   * warnings (env / secret / role ARN) or hard-error (volume source
-   * path — silent drop would mount an empty anonymous volume).
-   */
   needsEnvOrSecretSubstitution: boolean;
-  /**
-   * Any container's `Environment[].Value` OR `Secrets[].ValueFrom` is a
-   * cross-stack intrinsic (top-level `Fn::ImportValue` /
-   * `Fn::GetStackOutput`). Issue #454 — gates the cross-stack resolver
-   * construction inside the `--from-state` flow so literal +
-   * same-stack-intrinsic env maps don't pay the extra S3-client / index-
-   * load cost.
-   */
   needsCrossStackResolver: boolean;
-  /**
-   * Any task's `TaskRoleArn` is a `Ref` / `Fn::GetAtt` against a same-stack
-   * `AWS::IAM::Role`, whose deployed name only the state record holds
-   * (go-to-k/cdkd#6223). The CLI loads state for it on the bare
-   * `--assume-task-role` path only.
-   */
   needsTaskRoleState: boolean;
 }
 
@@ -422,7 +206,6 @@ export function detectEcsImageResolutionNeeds(stack: StackInfo): EcsImageResolut
       if (need.pseudo) needsPseudoParameters = true;
       if (need.state) needsStateResources = true;
       if (containerHasIntrinsicEnvOrSecret(co)) needsEnvOrSecretSubstitution = true;
-      // An intrinsic argv element resolves against state too (issue #961).
       const argv = containerArgvElements(co);
       if (argv.some((v) => v !== null && typeof v === 'object')) {
         needsEnvOrSecretSubstitution = true;
@@ -436,7 +219,6 @@ export function detectEcsImageResolutionNeeds(stack: StackInfo): EcsImageResolut
         needsCrossStackResolver = true;
       }
     }
-    // Volumes[].Host.SourcePath as a CFn intrinsic (Gap 6 of #286).
     const rawVolumes = props['Volumes'];
     if (Array.isArray(rawVolumes)) {
       for (const v of rawVolumes) {
@@ -446,14 +228,10 @@ export function detectEcsImageResolutionNeeds(stack: StackInfo): EcsImageResolut
         }
       }
     }
-    // A same-stack role's deployed name is only in the state record
-    // (go-to-k/cdkd#6223). Its own flag: the CLI loads state for it only on
-    // the bare `--assume-task-role` path, the one reader of the task role.
+    // Own flag: the CLI loads state for it only on the bare --assume-task-role path.
     if (sameStackRoleLogicalId(props['TaskRoleArn'], resources) !== undefined) {
       needsTaskRoleState = true;
     }
-    // TaskRoleArn / ExecutionRoleArn as a Fn::Sub / Fn::Join intrinsic
-    // (Gap 5 of #286). Ref / Fn::GetAtt shapes are `needsTaskRoleState`'s.
     if (
       isFnJoinOrSubIntrinsic(props['TaskRoleArn']) ||
       isFnJoinOrSubIntrinsic(props['ExecutionRoleArn'])
@@ -470,12 +248,6 @@ export function detectEcsImageResolutionNeeds(stack: StackInfo): EcsImageResolut
   };
 }
 
-/**
- * Returns true when any `Environment[].Value` or `Secrets[].ValueFrom`
- * is, or nests, an `Fn::ImportValue` / `Fn::GetStackOutput` intrinsic.
- * Issue #454 — gates cross-stack resolver construction so literal +
- * same-stack-intrinsic env / secret maps don't pay the extra cost.
- */
 function containerHasCrossStackEnvOrSecret(c: Record<string, unknown>): boolean {
   const env = c['Environment'];
   if (Array.isArray(env)) {
@@ -496,10 +268,6 @@ function containerHasCrossStackEnvOrSecret(c: Record<string, unknown>): boolean 
   return false;
 }
 
-/**
- * Every element of a container's `Command` / `EntryPoint` /
- * `HealthCheck.Command` (issue #961).
- */
 function containerArgvElements(c: Record<string, unknown>): unknown[] {
   const health = c['HealthCheck'];
   const lists = [
@@ -512,24 +280,14 @@ function containerArgvElements(c: Record<string, unknown>): unknown[] {
   return lists.flatMap((l) => (Array.isArray(l) ? (l as unknown[]) : []));
 }
 
-/** Which containers {@link prefetchEcsStateAttributes} reads for. */
 export interface EcsPrefetchScope {
-  /** Only these task definitions (logical IDs); every one when absent. */
   taskDefinitions?: ReadonlySet<string> | undefined;
-  /** Only the containers this accepts (by name); every one when absent. */
   container?: ((name: string) => boolean) | undefined;
 }
 
 /**
- * `resources` with the `Fn::GetAtt` attributes `stack`'s ECS containers
- * substitute read back through `provider` (go-to-k/cdk-local#1063): every
- * `Environment[].Value`, `Secrets[].ValueFrom` and argv element
- * (`Command` / `EntryPoint` / `HealthCheck.Command`) of the containers `scope`
- * selects. An argv element that reads a secret-capable attribute is left out:
- * it is refused before substitution (`secretAttributeRead`), so its value is
- * never needed. The image, task role and volume paths are not read back: each
- * resolves from the record's physical ID. Returns `resources` itself when
- * nothing is read.
+ * Secret-capable argv reads are skipped here: they are refused before substitution, so never
+ * needed.
  */
 export async function prefetchEcsStateAttributes(
   provider: LocalStateProvider | undefined,
@@ -568,13 +326,6 @@ export async function prefetchEcsStateAttributes(
   return prefetchStateAttributes(provider, resources, values);
 }
 
-/**
- * The task definition(s) an ECS command `target` names in `stack`: the task
- * definition itself (`run-task`), or the one a service references
- * (`start-service` / `start-alb`). `undefined` when the target does not
- * resolve here; the caller then reads for every task definition (the resolver
- * reports the miss itself). Never throws.
- */
 export function ecsTargetTaskDefinitions(
   target: string | undefined,
   stack: StackInfo
@@ -606,21 +357,10 @@ export function ecsTargetTaskDefinitions(
   }
 }
 
-/**
- * A value only the async cross-stack path can resolve: an `Fn::ImportValue` /
- * `Fn::GetStackOutput` at the top level or nested at any depth inside
- * `Fn::Join` / `Fn::Sub` / ... (issue #962).
- */
 function isCrossStackIntrinsic(value: unknown): boolean {
   return containsCrossStackIntrinsic(value);
 }
 
-/**
- * Detect whether a Volume entry has an intrinsic-valued `Host.SourcePath`.
- * Used by `detectEcsImageResolutionNeeds` (Gap 6 of #286) to trigger
- * state-load + pseudo-parameter resolution under `--from-state` when the
- * SourcePath is built via `cdk.Fn.sub(...)` / `cdk.Fn.join(...)`.
- */
 function volumeHasIntrinsicSourcePath(v: unknown): boolean {
   if (!v || typeof v !== 'object') return false;
   const host = (v as Record<string, unknown>)['Host'];
@@ -631,24 +371,12 @@ function volumeHasIntrinsicSourcePath(v: unknown): boolean {
   return typeof sp === 'object';
 }
 
-/**
- * Detect whether a value is an `Fn::Sub` / `Fn::Join` intrinsic. Used by
- * `detectEcsImageResolutionNeeds` to flag role-ARN intrinsic shapes
- * (Gap 5 of #286) that need `--from-state` + pseudo-parameter
- * substitution. `Ref` / `Fn::GetAtt` shapes resolve to a placeholder
- * ARN without state and are intentionally excluded here.
- */
 function isFnJoinOrSubIntrinsic(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   const obj = value as Record<string, unknown>;
   return 'Fn::Join' in obj || 'Fn::Sub' in obj;
 }
 
-/**
- * Returns true when any `Environment[].Value` or `Secrets[].ValueFrom`
- * is an intrinsic (non-literal). Used to gate `--from-state` state
- * loading at the CLI layer — issue #291.
- */
 function containerHasIntrinsicEnvOrSecret(c: Record<string, unknown>): boolean {
   const env = c['Environment'];
   if (Array.isArray(env)) {
@@ -683,7 +411,6 @@ function inspectImageForSubstitutions(
   if (!image || typeof image !== 'object') return { pseudo: false, state: false };
   const obj = image as Record<string, unknown>;
 
-  // Fn::GetAtt direct shape against an ECR::Repository — Tier 2 only.
   const getAtt = obj['Fn::GetAtt'];
   if (getAtt !== undefined) {
     let lid: string | undefined;
@@ -694,11 +421,6 @@ function inspectImageForSubstitutions(
     }
   }
 
-  // Fn::Join body: recursively walk every element for references that
-  // would trigger Tier 1 (pseudo) / Tier 2 (state) needs. CDK 2.x
-  // synthesizes `ContainerImage.fromEcrRepository(repo)` as a Fn::Join
-  // containing nested Fn::Select / Fn::Split over the repo's Arn GetAtt
-  // plus a Ref to the repo and `Ref: AWS::URLSuffix`.
   const join = obj['Fn::Join'];
   if (Array.isArray(join) && join.length === 2 && Array.isArray(join[1])) {
     const scan: { pseudo: boolean; state: boolean } = { pseudo: false, state: false };
@@ -706,7 +428,6 @@ function inspectImageForSubstitutions(
     if (scan.pseudo || scan.state) return scan;
   }
 
-  // Fn::Sub body: scan every `${...}` placeholder.
   let sub: string | undefined;
   const subRaw = obj['Fn::Sub'];
   if (typeof subRaw === 'string') sub = subRaw;
@@ -730,13 +451,6 @@ function inspectImageForSubstitutions(
   return { pseudo, state };
 }
 
-/**
- * Recursive needs probe used by `inspectImageForSubstitutions` for the
- * `Fn::Join` shape: walk every nested intrinsic and flag whether a
- * `Ref: AWS::*` pseudo parameter is reachable (Tier 1 needed) or a
- * `Ref` / `Fn::GetAtt` against an `AWS::ECR::Repository` is reachable
- * (Tier 2 needed).
- */
 function inspectIntrinsicNeeds(
   node: unknown,
   resources: Record<string, TemplateResource>,
@@ -767,9 +481,6 @@ function inspectIntrinsicNeeds(
     return;
   }
 
-  // For every other intrinsic shape, descend into its arguments so a
-  // `Fn::Select` / `Fn::Split` / `Fn::Join` / `Fn::Sub` wrapper does
-  // not hide a reference deeper in the tree.
   for (const value of Object.values(obj)) {
     inspectIntrinsicNeeds(value, resources, scan);
   }
@@ -797,17 +508,6 @@ export function parseEcsTarget(target: string): ParsedEcsTarget {
   return { stackPattern: null, pathOrId: target, isPath: false };
 }
 
-/**
- * Resolve a parsed target against the synthesized stacks. Throws
- * `EcsTaskResolutionError` with an actionable message (listing every
- * available task definition in the matched stack) on any miss.
- *
- * Optional `context` (issue #264): when the caller can supply AWS
- * pseudo-parameter values (Tier 1) and / or host state-recorded resources
- * (Tier 2), `Fn::Sub`-shaped ECR image URIs that reference
- * `${AWS::AccountId}` / `${AWS::Region}` / a same-stack
- * `AWS::ECR::Repository` are substituted before classification.
- */
 export function resolveEcsTaskTarget(
   target: string,
   stacks: StackInfo[],
@@ -922,11 +622,6 @@ function extractTaskDefinitionProperties(
     );
   }
 
-  // Issue #544 — `ProxyConfiguration` (custom App Mesh / Envoy bootstrap)
-  // is NOT honored by `cdkl start-service` / `cdkl run-task`
-  // in v1. Design § 2 hard-rejects custom Envoy bootstrap; locally we
-  // run the user's containers without the configured proxy and surface
-  // a warn so users aren't surprised by the missing sidecar.
   if (props['ProxyConfiguration']) {
     warnings.push(
       `Task definition ${displayIdent(logicalId)} declares 'ProxyConfiguration' (custom Envoy / App Mesh bootstrap), ` +
@@ -938,23 +633,16 @@ function extractTaskDefinitionProperties(
   const resources = stack.template.Resources ?? {};
 
   const subContext = buildSubstitutionContextFromImageContext(context);
-  // Mixed mode can make the record's roles the wrong side's (go-to-k/cdkd#6223):
-  // drop its IAM roles only, so a `Fn::Join` / `Fn::Sub` role ARN over pseudo
-  // parameters or other records still resolves.
-  // With the record's provenance known (#1054), a role value resolves against
-  // the records served from the REAL copy only, whatever their type or the
-  // intrinsic reaching them (Ref, GetAtt, Sub, Join, a custom resource's
-  // attribute): the role is assumed in real AWS.
+  // Mixed mode: the role is assumed in real AWS, so it must not resolve against emulator-copy
+  // records.
   const provenance = { realSideLogicalIds: context?.stateRealSideLogicalIds };
   const emulatorCopy = (id: string): boolean =>
     subContext?.resources[id] !== undefined && stateRecordIsEmulatorCopy(provenance, id);
   const dropRole = (id: string, r: { resourceType: string }): boolean =>
     emulatorCopy(id) ||
     (r.resourceType === 'AWS::IAM::Role' && context?.ignoreStateForRoles === true);
-  // Template parameters carry no provenance (an SSM value read where the
-  // workload's SSM calls go, a nested stack's value flattened from its
-  // parent's records), so a role resolves without them once provenance is
-  // known; the sink guard (`mixedModeRoleRefusal`) backs every other route.
+  // Template parameters carry no provenance, so a role resolves without them once provenance is
+  // known.
   const provenanceKnown = stateProvenanceKnown(provenance);
   const roleSubContext = subContext
     ? {
@@ -963,10 +651,8 @@ function extractTaskDefinitionProperties(
           Object.entries(subContext.resources).filter(([id, r]) => !dropRole(id, r))
         ),
         ...(provenanceKnown && { parameters: {}, sensitiveParameters: new Set<string>() }),
-        // Mixed mode: the role is assumed in real AWS, so its account and
-        // partition stay placeholders, filled from the REAL caller later
-        // (`forRole`), never the emulator account the env's pseudo parameters
-        // carry.
+        // Mixed mode: account and partition stay placeholders, filled from the real caller, never
+        // the emulator account.
         ...(getActiveWorkloadAwsWiring()?.mixed !== undefined && {
           pseudoParameters: {
             ...subContext.pseudoParameters,
@@ -997,14 +683,11 @@ function extractTaskDefinitionProperties(
     parseContainerDefinition(c, idx, logicalId, resources, stack, context)
   );
 
-  // Surface per-container warnings (e.g. dropped intrinsic env vars /
-  // secrets) on the task-level `warnings` array so the CLI prints them.
   for (const ctr of containers) {
     for (const w of ctr.warnings) {
       warnings.push(`Container ${displayIdent(ctr.name)}: ${w}`);
     }
   }
-  // No state source and a resource-referencing env var dropped: one hint.
   if (containers.some((c) => c.droppedEnvWithoutState)) {
     const hint = takeAwsEmulatorStateSourceHint();
     if (hint) warnings.push(hint);
@@ -1015,7 +698,6 @@ function extractTaskDefinitionProperties(
     ? rawVolumes.map((v, idx) => parseVolume(v, idx, logicalId, subContext))
     : [];
 
-  // dependsOn must reference an existing container name.
   const containerNames = new Set(containers.map((c) => c.name));
   for (const c of containers) {
     for (const d of c.dependsOn) {
@@ -1078,14 +760,9 @@ function parseContainerDefinition(
 
   const image = parseContainerImage(c['Image'], name, taskLogicalId, resources, stack, context);
 
-  // Mixed mode: this container's own exceptions pick its names (#905).
   const containerContext = contextForContainer(context, name);
   const subContext = buildSubstitutionContextFromImageContext(containerContext);
 
-  // An argv element that does not resolve is RECORDED, not dropped: dropping
-  // it ran a different command (`--bucket` with no value, issue #961). The
-  // CLI refuses the run via `assertEcsTaskCommandsResolved` once the
-  // cross-stack post-pass has had its chance at the element.
   const unresolvedCommandElements: UnresolvedCommandElement[] = [];
   const argv = (raw: unknown, field: UnresolvedCommandElement['field']): string[] | undefined =>
     resolveArgvArray(raw, field, subContext, containerContext, unresolvedCommandElements);
@@ -1105,20 +782,14 @@ function parseContainerDefinition(
       const value = e['Value'];
       if (!key) continue;
       if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-        // Own-key writes: an env var named `__proto__` must not be
-        // dropped by Object.prototype's setter (issue #769).
+        // Own-key writes: Object.prototype's setter would drop an env var named `__proto__`.
         defineOwnKey(environment, key, String(value));
         continue;
       }
-      // Intrinsic-valued entry. With `--from-state` we try to substitute
-      // against state + pseudo parameters (closes #291); without it the
-      // value is dropped and a warn is surfaced via the task's
-      // `warnings` array (matches PR 1 `cdkl invoke` semantics).
       if (subContext) {
         const { result: sub, consumedSensitive } = resolveWithSensitivity(value, subContext);
         if (sub.kind === 'literal') {
           defineOwnKey(environment, key, String(sub.value));
-          // SecureString-backed value — keep it off the `docker run` argv (#99).
           if (consumedSensitive) sensitiveEnvKeys.push(key);
           continue;
         }
@@ -1142,15 +813,10 @@ function parseContainerDefinition(
       const sName = pickString(e['Name']);
       const valueFromRaw = e['ValueFrom'];
       if (!sName) continue;
-      // Literal string ValueFrom (pre-resolved, or fromSecretCompleteArn).
       if (typeof valueFromRaw === 'string' && valueFromRaw.length > 0) {
         secrets.push({ name: sName, valueFrom: valueFromRaw });
         continue;
       }
-      // Intrinsic-valued (`Ref` / `Fn::GetAtt` / `Fn::Join` / `Fn::Sub`).
-      // With `--from-state` substitute against deployed state + pseudo
-      // parameters; without it, drop the secret and warn — the user's
-      // workaround is `fromSecretCompleteArn` (literal ARN at synth time).
       if (subContext) {
         const { result: sub, sensitive } = substituteWithSensitivity(valueFromRaw, subContext);
         if (sub.kind === 'literal' && typeof sub.value === 'string' && sub.value.length > 0) {
@@ -1301,14 +967,6 @@ function parseContainerDefinition(
   return out;
 }
 
-/**
- * Resolve a container argv array (`Command` / `EntryPoint` /
- * `HealthCheck.Command`). ECS resolves every element at deploy time, so an
- * intrinsic element is substituted against state as `Environment` is
- * (issue #961). One that cannot be resolved keeps its POSITION as an empty
- * placeholder and is recorded in `unresolved`; the run is refused before any
- * container starts, so the placeholder never reaches docker.
- */
 function resolveArgvArray(
   raw: unknown,
   field: UnresolvedCommandElement['field'],
@@ -1325,9 +983,6 @@ function resolveArgvArray(
       return '';
     }
     if (isCrossStackIntrinsic(element)) {
-      // The sync substitution cannot answer a cross-stack reference; the
-      // async post-pass (`applyCrossStackResolverToTask`) resolves it, or
-      // replaces this reason with its own.
       unresolved.push({ field, index, reason: CROSS_STACK_ARGV_REASON });
       return '';
     }
@@ -1352,21 +1007,11 @@ function resolveArgvArray(
   });
 }
 
-/**
- * The value cdkd-shaped state records in place of a `NoEcho` custom
- * resource's attribute. Serving it would run the command with `***` as an
- * argument.
- */
 const STATE_SECRET_MASK = '***';
 
 /**
- * Why an argv element must not be resolved because it reads a SECRET from
- * state, or `undefined` when it reads none. State records some secrets in
- * plaintext (`AWS::IAM::AccessKey`'s `SecretAccessKey`, an AppSync API key,
- * whatever a custom resource returned) and a `NoEcho` custom resource's
- * attribute as the mask; an argv element
- * lands on the `docker run` command line, positional and unredacted, so
- * either one is refused rather than served (issue #961).
+ * State holds some secrets in plaintext, and argv lands on the `docker run` command line, so
+ * secret reads are refused.
  */
 function secretAttributeRead(
   element: unknown,
@@ -1377,13 +1022,7 @@ function secretAttributeRead(
     const recorded = record?.attributes;
     const stored = recorded && Object.hasOwn(recorded, attribute) ? recorded[attribute] : undefined;
     const type = typeof record?.resourceType === 'string' ? record.resourceType : '';
-    if (
-      // The rule `deployedFillMayBeSecret` keeps off the argv for Lambda env: a
-      // credential name or table entry, a custom resource (an `AwsCustomResource`
-      // reading a SecureString records the plaintext), a nested stack's output.
-      isSecretCapableGetAtt(type, attribute) ||
-      stored === STATE_SECRET_MASK
-    ) {
+    if (isSecretCapableGetAtt(type, attribute) || stored === STATE_SECRET_MASK) {
       return (
         `reads ${displayIdent(logicalId)}.${displayIdent(attribute)}, an attribute that is or may be a secret, which ` +
         `${getEmbedConfig().binaryName} will not put on the docker run command line; ` +
@@ -1395,13 +1034,8 @@ function secretAttributeRead(
 }
 
 /**
- * Why an argv element must not go through the cross-stack post-pass because a
- * `Fn::GetAtt` logical ID / attribute name or a `Fn::Sub` template is itself
- * built from an `Fn::ImportValue` / `Fn::GetStackOutput`, or `undefined`.
- * {@link substituteAgainstStateAsync} substitutes a nested cross-stack value
- * BEFORE the sync pass, so such an element would read whichever same-stack
- * attribute the export names, past {@link secretAttributeRead}, which sees
- * only literal reads. CloudFormation refuses both shapes (issue #967).
+ * The async pass substitutes nested cross-stack values first, so a computed GetAtt/Sub target
+ * would bypass secretAttributeRead.
  */
 function computedAttributeRead(node: unknown): string | undefined {
   if (node === null || typeof node !== 'object') return undefined;
@@ -1431,11 +1065,6 @@ function computedAttributeRead(node: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * A well-formed Secrets Manager secret or SSM parameter ARN: what a `Secrets`
- * `ValueFrom` names, a pointer the secrets resolver reads with the caller's
- * credentials, never the secret itself.
- */
 const SECRET_POINTER_ARN =
   /^arn:aws(?:-[a-z]+)*:(?:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@!-]+(?::[A-Za-z0-9/_+=.@-]*:[A-Za-z0-9/_+=.@-]*:[A-Za-z0-9/_+=.@-]*)?|ssm:[a-z0-9-]+:\d{12}:parameter\/[A-Za-z0-9/_.-]+)$/;
 
@@ -1443,15 +1072,7 @@ function isSecretPointerArn(value: string): boolean {
   return SECRET_POINTER_ARN.test(value);
 }
 
-/**
- * Why a `Secrets` `ValueFrom` that resolved to `value` is refused, or
- * `undefined` to keep it (go-to-k/cdk-local#1063). A `ValueFrom` built from a
- * sensitive value ({@link substituteWithSensitivity}: a secret-capable
- * attribute such as a nested stack output, or a sensitive parameter) is kept
- * only when it is a Secrets Manager / SSM ARN, a pointer: anything else may be
- * the secret itself, which the secrets resolver would echo in its error. The
- * reason never quotes the value.
- */
+/** Never quote the value: it may be the secret itself. */
 function sensitiveValueFromReason(sensitive: boolean, value: string): string | undefined {
   if (!sensitive || isSecretPointerArn(value)) return undefined;
   return (
@@ -1460,12 +1081,6 @@ function sensitiveValueFromReason(sensitive: boolean, value: string): string | u
   );
 }
 
-/**
- * Re-word the sync pass's "dropped" warning for `Secrets` entry `name` (the
- * container's line and the task's copy) with `reason`, and keep the name in
- * `droppedSecretNames`: its ValueFrom resolved to a producer stack's secret,
- * or to a value that could not be checked (go-to-k/cdkd#6339).
- */
 function redropSecret(
   task: ResolvedEcsTask,
   container: ResolvedEcsContainer,
@@ -1490,20 +1105,12 @@ const CROSS_STACK_ARGV_REASON =
   'a cross-stack reference (Fn::ImportValue / Fn::GetStackOutput): it resolves only from a state source ' +
   'with the producer stack deployed';
 
-/**
- * The argv string for a substitution result, or why it cannot be one. A
- * value built from a SecureString parameter, or one carrying a
- * `{{resolve:...}}` dynamic reference, is refused: an argv element lands on
- * the `docker run` command line, where any local process can read it, and
- * passing the token instead would run a different command (issue #961).
- */
 function argvValue(
   sub: StateSubstitutionResult,
   consumedSensitive: boolean
 ): { value: string } | { reason: string } {
-  // Sensitivity first: an unresolved reason can quote a value built from a
-  // SecureString (an export name `x-${SecureParam}` that no stack exports),
-  // and the reason is printed when the run is refused.
+  // Check sensitivity first: an unresolved reason can quote a SecureString value, and the reason
+  // is printed.
   if (consumedSensitive) {
     return {
       reason:
@@ -1516,8 +1123,6 @@ function argvValue(
   const value = sub.value;
   if (typeof value === 'number' || typeof value === 'boolean') return { value: String(value) };
   if (value === STATE_SECRET_MASK) {
-    // A masked value handed across (an exports index persisting a NoEcho
-    // output) would run the command with `***` as an argument.
     return { reason: 'resolved to the secret mask (***), not the deployed value' };
   }
   if (containsDynamicReference(value)) {
@@ -1531,17 +1136,6 @@ function argvValue(
   return { value };
 }
 
-/**
- * Refuse the run when any container argv element (`Command` / `EntryPoint` /
- * `HealthCheck.Command`) is still unresolved after the sync pass and the
- * cross-stack post-pass: running without it runs a different command than
- * the deployed task (issue #961). Every element of every container is named,
- * so one run reports them all.
- *
- * Host-side use case: a host that resolves a task / service itself and runs
- * it through `runEcsTask` calls this before any credential or container work;
- * the runner also refuses such a task before it touches docker.
- */
 export function assertEcsTaskCommandsResolved(
   task: Pick<ResolvedEcsTask, 'containers' | 'taskDefinitionLogicalId'>
 ): void {
@@ -1562,12 +1156,6 @@ export function assertEcsTaskCommandsResolved(
   );
 }
 
-/**
- * Map the ECS image-resolution context's `stateResources` +
- * `pseudoParameters` into the shape `substituteAgainstState` expects
- * (closes #291). Returns `undefined` when state has not been loaded —
- * the caller falls back to the pre-PR literal-only path.
- */
 function buildSubstitutionContextFromImageContext(
   context: EcsImageResolutionContext | undefined
 ): SubstitutionContext | undefined {
@@ -1585,43 +1173,7 @@ function buildSubstitutionContextFromImageContext(
   return subContext;
 }
 
-/**
- * Parse the `Image` field of an ECS container definition.
- *
- * Three shapes:
- *   - `<account>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>` — ECR, in any
- *     host form `ECR_REGISTRY_HOST_FORMS` lists (FIPS / dual-stack too) and any
- *     partition. Pulled through `pullEcrImage` (cross-account / cross-region
- *     below).
- *   - `Fn::Sub` / `Fn::Join` / `Ref` referencing a `Code.fromAsset`-style
- *     CDK asset image. Surfaces `kind: 'cdk-asset'` with the optional
- *     asset hash so the runner can route through `docker-build.ts`.
- *   - Any other public URI (`public.ecr.aws/...`, `docker.io/...`,
- *     `nginx:latest`, etc.) — `kind: 'public'`, runner does a `docker pull`.
- *
- * Two-tier substitution (issue #264):
- *   - **Tier 1** — when `context.pseudoParameters` is populated, AWS pseudo
- *     parameters in `Fn::Sub` bodies (`${AWS::AccountId}` / `${AWS::Region}` /
- *     `${AWS::Partition}` / `${AWS::URLSuffix}`) are substituted before
- *     regex matching. The CLI resolves these via STS + region env once
- *     per invocation.
- *   - **Tier 2** — when `context.stateResources` is populated
- *     (`--from-state`), `${<LogicalId>}` placeholders that resolve to an
- *     `AWS::ECR::Repository` are substituted with the state-recorded
- *     `physicalId`, and `Fn::GetAtt: [<Repo>, 'RepositoryUri']` shapes
- *     are resolved via the same state record.
- *
- * Cross-account / cross-region pull (#455): `pullEcrImage` auto-detects
- * cross-account from `sts:GetCallerIdentity` and authenticates against
- * the URI's region directly. Pass `--ecr-role-arn <arn>` when the caller
- * does not already have cross-account `ecr:GetAuthorizationToken` /
- * `ecr:BatchGetImage` access on the target repository.
- *
- * Never throws on an image it cannot resolve: it returns `same-stack-ecr` or
- * `unresolved` carrying the error, so `--image-override` can replace it on
- * every state source, and {@link assertEcsTaskImagesResolvable} raises it only
- * for a container no override covers (go-to-k/cdkd#8418).
- */
+/** Must not throw on an unresolvable image, so --image-override can still replace it. */
 function parseContainerImage(
   raw: unknown,
   containerName: string,
@@ -1630,11 +1182,6 @@ function parseContainerImage(
   _stack: StackInfo,
   context?: EcsImageResolutionContext
 ): ResolvedEcsImage {
-  // Tier 2: handle `Fn::GetAtt: [<Repo>, 'RepositoryUri']` directly — it
-  // produces a complete `<acct>.dkr.ecr.<region>.amazonaws.com/<name>` URI
-  // we can match against the ECR regex below. The tag is whatever the
-  // template provides; for the bare GetAtt shape there is none, which is
-  // unusual but we surface the resulting tagless URI rather than guess.
   const getAttImage = tryResolveImageGetAtt(raw, resources, context);
   if (getAttImage?.kind === 'resolved') {
     return classifyResolvedImage(getAttImage.uri);
@@ -1643,13 +1190,8 @@ function parseContainerImage(
     return sameStackEcrImage(containerName, taskLogicalId, getAttImage.repoLogicalId, context);
   }
 
-  // Issue #271: CDK 2.x synthesizes `ContainerImage.fromEcrRepository(repo)`
-  // as a `Fn::Join` that builds the ECR URI from nested `Fn::Select` /
-  // `Fn::Split` over the repository's `Arn` GetAtt plus a `Ref` to the
-  // repo and `Ref: AWS::URLSuffix`. The repository's account-id and
-  // region are only available from deployed-stack state (recorded at
-  // deploy time), so this shape inherently requires loading state via
-  // `--from-cfn-stack` (Tier 2).
+  // CDK synthesizes `ContainerImage.fromEcrRepository(repo)` as `Fn::Join` over the repo's Arn
+  // GetAtt, its Ref and URLSuffix.
   const joinResolved = tryResolveImageFnJoin(raw, resources, context);
   if (joinResolved.kind === 'resolved') {
     return classifyResolvedImage(joinResolved.uri);
@@ -1679,9 +1221,6 @@ function parseContainerImage(
     );
   }
 
-  // CDK asset shape: contains the bootstrap-assets repo placeholder. The
-  // tail `:<hash>` is the asset hash (same shape used by Lambda container
-  // images — see `getDockerImageBySourceHash`).
   if (flat.includes('cdk-hnb659fds-container-assets-')) {
     const hashMatch = /:([a-f0-9]{8,})$/.exec(flat);
     const out: ResolvedEcsImage = { kind: 'cdk-asset' };
@@ -1689,16 +1228,10 @@ function parseContainerImage(
     return out;
   }
 
-  // Substitute pseudo parameters + same-stack ECR Ref placeholders into
-  // the flat string when context is supplied. Pure string-rewrite —
-  // unresolved placeholders pass through verbatim so the post-walk
-  // diagnostics below can route to the precise error message.
   const substituted = substituteImagePlaceholders(flat, resources, context);
 
-  // Unresolved `${...}` placeholders survived substitution. Surface a
-  // precise hint BEFORE the ECR regex match — otherwise a leftover
-  // `${MyRepo}` in the path portion would still match the host-portion
-  // regex and silently produce a broken URI for `docker pull` to fail on.
+  // Check before the ECR regex: a leftover `${X}` in the path would still match the host and yield
+  // a broken URI.
   if (substituted.includes('${')) {
     const unresolvedRepoRef = findUnresolvedEcrRepositoryRef(substituted, resources);
     if (unresolvedRepoRef) {
@@ -1712,17 +1245,12 @@ function parseContainerImage(
           'Workaround: build the image locally (ContainerImage.fromAsset) or pin a public image.'
       );
     }
-    // Some other placeholder survived (e.g. a Parameter ref). Surface as
-    // a generic resolver failure rather than letting it slip through as
-    // a "public" image.
     return unresolvedImage(
       `Container ${displayIdent(containerName)} in task ${displayIdent(taskLogicalId)} has an Image with unresolved \${...} placeholders (${displayUntrustedValue(substituted)}). ` +
         `${getEmbedConfig().cliName} only resolves AWS pseudo parameters and same-stack AWS::ECR::Repository refs.`
     );
   }
 
-  // Account-scoped ECR repo, in any of the host forms AWS serves (plain /
-  // FIPS / dual-stack / dual-stack FIPS) and any partition (issue #760).
   const ecrHost = parseEcrRegistryHost(substituted);
   if (ecrHost) {
     return { kind: 'ecr', uri: substituted, account: ecrHost.accountId, region: ecrHost.region };
@@ -1731,24 +1259,10 @@ function parseContainerImage(
   return { kind: 'public', uri: substituted };
 }
 
-/**
- * Any other image the resolver cannot turn into something to pull or build.
- * Returned rather than thrown for the same reason as {@link sameStackEcrImage}:
- * whether the original image resolves is decided by whether an override
- * replaces the container, never by which state source was passed — a state
- * that lacks the repository's record left the `Fn::Join` unresolvable and
- * threw before the override applied (go-to-k/cdkd#8418).
- */
 function unresolvedImage(unresolvedReason: string): ResolvedEcsImage {
   return { kind: 'unresolved', unresolvedReason };
 }
 
-/**
- * Issue #847 — the image for a same-stack ECR repository the resolver cannot
- * turn into a URI. Returned rather than thrown so `--image-override` can
- * replace it; {@link assertEcsTaskImagesResolvable} raises `unresolvedReason`
- * for a container no override covers.
- */
 function sameStackEcrImage(
   containerName: string,
   taskLogicalId: string,
@@ -1766,12 +1280,6 @@ function sameStackEcrImage(
   };
 }
 
-/**
- * When the flat string still contains `${X}` after substitution, check
- * whether `X` (or `X.<attr>`) names a same-stack `AWS::ECR::Repository`.
- * Returns the logical ID of the offending repo for a precise error
- * message; `undefined` otherwise.
- */
 function findUnresolvedEcrRepositoryRef(
   substituted: string,
   resources: Record<string, TemplateResource>
@@ -1788,11 +1296,6 @@ function findUnresolvedEcrRepositoryRef(
   return undefined;
 }
 
-/**
- * Classify a fully-substituted image URI (Tier 1 / Tier 2 produced a
- * concrete string) into the `ResolvedEcsImage` shape. Splits out so the
- * `Fn::GetAtt` path can share the regex-match branches.
- */
 function classifyResolvedImage(uri: string): ResolvedEcsImage {
   if (uri.includes('cdk-hnb659fds-container-assets-')) {
     const hashMatch = /:([a-f0-9]{8,})$/.exec(uri);
@@ -1807,14 +1310,6 @@ function classifyResolvedImage(uri: string): ResolvedEcsImage {
   return { kind: 'public', uri };
 }
 
-/**
- * Handle the discrete `Fn::GetAtt: [<Repo>, 'RepositoryUri']` /
- * `'<Repo>.RepositoryUri'` shape against state-recorded resources. CDK
- * occasionally emits this instead of `Fn::Sub` when the user writes
- * `ContainerImage.fromEcrRepository(repo, tag)` and the tag is a literal.
- * Returns the resolved URI string on hit, `undefined` on miss (the caller
- * falls through to `extractImageString` for `Fn::Sub` / `Fn::Join` / `Ref`).
- */
 function tryResolveImageGetAtt(
   raw: unknown,
   resources: Record<string, TemplateResource>,
@@ -1850,9 +1345,6 @@ function tryResolveImageGetAtt(
 
   const cached = context?.stateResources?.[logicalId]?.attributes?.[attr];
   if (typeof cached === 'string' && cached.length > 0) return { kind: 'resolved', uri: cached };
-  // Issue #847 — a `RepositoryUri` GetAtt with no state-recorded value is the
-  // same unresolvable same-stack pin as the `Fn::Join` shape. (`Arn` is not an
-  // image URI, so it keeps falling through to the unparseable-Image error.)
   if (attr === 'RepositoryUri') return { kind: 'needs-state', repoLogicalId: logicalId };
   return undefined;
 }
@@ -1875,13 +1367,6 @@ function extractImageString(value: unknown): string | undefined {
   }
   return undefined;
 }
-
-// `tryResolveImageFnJoin` (plus supporting helpers `findEcrRepositoryRefInTree` /
-// `resolveImageIntrinsic` / `resolveImageIntrinsicAny`) and the
-// `FnJoinResolveOutcome` type were extracted to `intrinsic-image.ts` so
-// `lambda-resolver.ts` can reuse them for container Lambdas (`Code.ImageUri`).
-// Both call sites import the shared helper at the top of their respective
-// resolver. See issue #286 Gap 2 and PR #280 for the original ECS shape.
 
 function parseVolume(
   raw: unknown,
@@ -1939,19 +1424,7 @@ function parseVolume(
     return { name, kind: 'docker', dockerVolumeConfig: cfg };
   }
 
-  // Host bind mount (or anonymous when SourcePath unset).
-  // SourcePath may be a flat string OR a CFn intrinsic (`Fn::Sub` /
-  // `Fn::Join` / `Ref`) — CDK emits the intrinsic shape when the user
-  // builds the path via `cdk.Fn.sub(...)` / `cdk.Fn.join(...)` (verified
-  // via real `cdk synth` against `new ecs.Ec2TaskDefinition({ volumes:
-  // [{ name, host: { sourcePath: cdk.Fn.sub('...') } }] })`). When state
-  // + pseudo parameters are available (`--from-state` flow on
-  // `cdkl run-task` already populates the context for env / secret
-  // / image resolution), we substitute the intrinsic in place via the
-  // same `substituteAgainstState` helper. Unresolvable intrinsics
-  // hard-error — a Host bind mount with a missing path is not safe to
-  // proxy as an anonymous volume (the container would silently see an
-  // empty mount instead of the data it expects). Closes Gap 6 of #286.
+  // An unresolvable SourcePath must hard-error: an anonymous volume would silently mount empty.
   const host = v['Host'];
   if (host && typeof host === 'object') {
     const rawSourcePath = (host as Record<string, unknown>)['SourcePath'];
@@ -1964,20 +1437,6 @@ function parseVolume(
   return { name, kind: 'host' };
 }
 
-/**
- * Resolve a volume `Host.SourcePath` value to a flat host-path string.
- * Handles flat strings (pre-PR behavior) and the CFn intrinsic shapes
- * (`Fn::Sub` / `Fn::Join` / `Ref` / `Fn::GetAtt`) that CDK emits when
- * the user builds the path via `cdk.Fn.sub(...)` / `cdk.Fn.join(...)`.
- * Returns `undefined` when the field is absent or empty (anonymous
- * volume — the legacy path); throws `EcsTaskResolutionError` when the
- * intrinsic cannot be resolved against the supplied context.
- *
- * The hard-error on unresolvable intrinsics matches the upstream
- * pre-Gap-6 behavior (which silently dropped the SourcePath and produced
- * an anonymous volume) only on the failure mode — but now with a precise
- * actionable message instead of mysteriously empty mounts at runtime.
- */
 function resolveVolumeSourcePath(
   raw: unknown,
   volumeName: string,
@@ -1998,10 +1457,8 @@ function resolveVolumeSourcePath(
         `Pass --from-state to substitute it against the deployed state + AWS pseudo parameters.`
     );
   }
-  // A host path lands on the `docker run -v` argv and in this module's
-  // messages: one built from a sensitive value (a secret-capable attribute or
-  // a sensitive parameter) is refused, as an argv element's is
-  // (go-to-k/cdk-local#1063). The value is never quoted.
+  // The host path lands on `docker run -v` argv and in messages: refuse sensitive values and never
+  // quote them.
   const { result: sub, sensitive } = substituteWithSensitivity(raw, subContext);
   if (sensitive) {
     throw new EcsTaskResolutionError(
@@ -2018,33 +1475,14 @@ function resolveVolumeSourcePath(
   );
 }
 
-/**
- * Synth-time placeholder marker used in the account-id segment of an ARN
- * when the role's account cannot be known statically (the role is defined
- * inline as an `AWS::IAM::Role` in the same stack). The CLI replaces this
- * with the live account via STS `GetCallerIdentity` lazily — only when
- * `--assume-task-role` is used in its bare form and the resolved ARN
- * still contains this marker.
- */
 export const TASK_ROLE_ACCOUNT_PLACEHOLDER = '${AWS::AccountId}';
 
-/**
- * The partition segment's placeholder in the same ARN (go-to-k/cdkd#6223): the
- * CLI fills it in from the same `GetCallerIdentity` answer, whose ARN carries
- * the partition, so an `aws-cn` / `aws-us-gov` role is not named `arn:aws:`.
- */
 export const TASK_ROLE_PARTITION_PLACEHOLDER = '${AWS::Partition}';
 
-/** `arn:${partition}:iam::${account}:role<path><name>`, both placeholders unfilled. */
 function placeholderRoleArn(pathAndName: string): string {
   return `arn:${TASK_ROLE_PARTITION_PLACEHOLDER}:iam::${TASK_ROLE_ACCOUNT_PLACEHOLDER}:role${pathAndName}`;
 }
 
-/**
- * Fill a task-role ARN's placeholders from the caller's `GetCallerIdentity`
- * answer: the account, and the partition read off the caller's own ARN (`aws`
- * when it has none).
- */
 export function fillTaskRolePlaceholders(
   arn: string,
   account: string,
@@ -2059,18 +1497,12 @@ export function fillTaskRolePlaceholders(
     .join(partition);
 }
 
-/** Whether `arn` still carries a placeholder only `GetCallerIdentity` can fill. */
 export function hasTaskRolePlaceholder(arn: string): boolean {
   return (
     arn.includes(TASK_ROLE_ACCOUNT_PLACEHOLDER) || arn.includes(TASK_ROLE_PARTITION_PLACEHOLDER)
   );
 }
 
-/**
- * The logical id of the same-stack `AWS::IAM::Role` a role-ARN value points
- * at (`Ref` or `Fn::GetAtt [<LogicalId>, 'Arn']`), or `undefined` when the
- * value is any other shape or names no `AWS::IAM::Role` in `resources`.
- */
 export function sameStackRoleLogicalId(
   value: unknown,
   resources: Record<string, TemplateResource>
@@ -2083,9 +1515,7 @@ export function sameStackRoleLogicalId(
   } else if ('Fn::GetAtt' in obj) {
     const arg = obj['Fn::GetAtt'];
     if (Array.isArray(arg) && typeof arg[0] === 'string') {
-      // Accept `[<LogicalId>, 'Arn']`; other attribute names (rare on IAM
-      // Role refs) fall through to undefined since the ARN we emit is always
-      // the role ARN shape.
+      // Only `Arn` (or no attribute) is accepted: the emitted ARN is always the role ARN.
       const attr = typeof arg[1] === 'string' ? arg[1] : '';
       if (attr === '' || attr === 'Arn') refLogicalId = arg[0];
     }
@@ -2094,43 +1524,18 @@ export function sameStackRoleLogicalId(
   return resources[refLogicalId]?.Type === 'AWS::IAM::Role' ? refLogicalId : undefined;
 }
 
-/**
- * Why a same-stack role's ARN is the placeholder built from its LOGICAL id
- * rather than its deployed name (go-to-k/cdkd#6223):
- *
- * - `no-state` — no state record was read for the lookup.
- * - `no-record` — the record has no entry for the role (or one carrying
- *   neither an `Arn` nor a physical id).
- * - `path-not-literal` — the record holds only the role's name
- *   (`--from-cfn-stack`) and the template's `Path` is not a literal IAM path,
- *   so the ARN cannot be built from it.
- */
 export type TaskRoleUnresolvedReason =
   | 'no-state'
   | 'no-record'
   | 'path-not-literal'
-  /** AWS Emulator mixed mode: the role's record is the emulator copy's (#1054); no ARN. */
   | 'emulator-copy';
 
-/** A resolved role ARN plus, for the logical-id placeholder, why it was used. */
 interface RoleArnResolution {
   arn?: string;
   unresolved?: { logicalId: string; reason: TaskRoleUnresolvedReason };
 }
 
-/**
- * The deployed ARN of a same-stack role, read from the state source's record
- * of it (go-to-k/cdkd#6223). A role CDK creates without `roleName` is
- * deployed as `<Stack>-<LogicalId>-<suffix>`, so only the record knows it.
- *
- *   - A record carrying the role's `Arn` attribute (cdkd's `--from-state`):
- *     returned verbatim.
- *   - A record with only the physical id (`--from-cfn-stack`), which for an
- *     `AWS::IAM::Role` is the role NAME: the ARN is built from it plus the
- *     template's `Path` (absent means `/`; anything but a literal IAM path is
- *     refused, as the ARN would name another role), with the partition and
- *     account left as the placeholders the CLI fills in.
- */
+/** For AWS::IAM::Role the physical ID is the role name, not the ARN. */
 function roleArnFromStateRecord(
   logicalId: string,
   role: TemplateResource,
@@ -2146,44 +1551,16 @@ function roleArnFromStateRecord(
   if (name.startsWith('arn:')) return { arn: name };
   const rawPath = role.Properties?.['Path'];
   if (rawPath === undefined) return { arn: placeholderRoleArn(`/${name}`) };
-  // IAM paths start and end with `/`.
   if (typeof rawPath !== 'string' || !/^\/(?:.*\/)?$/.test(rawPath)) {
     return { reason: 'path-not-literal' };
   }
   return { arn: placeholderRoleArn(`${rawPath}${name}`) };
 }
 
-/**
- * Resolve a Task / Execution role ARN reference. Accepts:
- *
- *   - A flat string ARN — returned verbatim.
- *   - `Ref` / `Fn::GetAtt[..., 'Arn']` against an `AWS::IAM::Role` in
- *     the same stack — with a state source whose record holds the role, its
- *     DEPLOYED ARN (go-to-k/cdkd#6223, see `roleArnFromStateRecord`);
- *     otherwise a synth-time placeholder ARN of the shape
- *     `arn:${AWS::Partition}:iam::${AWS::AccountId}:role/<RoleLogicalId>`,
- *     which names the deployed role only when its name IS the logical id
- *     (`unresolved` says why it was used). The CLI fills the placeholders in
- *     lazily via STS when the bare `--assume-task-role` form is used.
- *   - `Fn::Join` / `Fn::Sub` — when the supplied substitution context
- *     can resolve every nested intrinsic to a literal (state + pseudo
- *     parameters via `--from-state` flow), the resulting flat ARN is
- *     returned. This covers the rare `iam.Role.fromRoleArn(scope, id,
- *     cdk.Fn.join(...))` pattern verified via real `cdk synth` on
- *     2026-05-12 against `iam.Role.fromRoleArn(stack, 'X', Fn.join(':',
- *     ['arn','aws','iam','',cdk.Aws.ACCOUNT_ID,'role/Name']))`.
- *     Closes Gap 5 of #286.
- *
- * The `arn` is `undefined` when the reference cannot be resolved (logical id
- * missing, non-IAM-Role target, unsupported intrinsic shape, or
- * intrinsic shape whose nested refs cannot be resolved without
- * `--from-state`).
- */
 function resolveRoleArn(
   value: unknown,
   resources: Record<string, TemplateResource>,
   subContext?: SubstitutionContext,
-  /** A role record provably the AWS Emulator copy's (#1054): no ARN, never a guess. */
   emulatorCopy: (logicalId: string) => boolean = () => false
 ): RoleArnResolution {
   if (value === undefined || value === null) return {};
@@ -2192,8 +1569,7 @@ function resolveRoleArn(
   const obj = value as Record<string, unknown>;
 
   const refLogicalId = sameStackRoleLogicalId(value, resources);
-  // No ARN and no warning here: resolution runs on every run, role flag or
-  // not; a bare role flag refuses it, naming this cause.
+  // No warning here: resolution runs even without a role flag.
   if (refLogicalId !== undefined && emulatorCopy(refLogicalId)) {
     return { unresolved: { logicalId: refLogicalId, reason: 'emulator-copy' } };
   }
@@ -2207,22 +1583,10 @@ function resolveRoleArn(
   }
   if ('Ref' in obj || 'Fn::GetAtt' in obj) return {};
 
-  // `Fn::Join` / `Fn::Sub` — `iam.Role.fromRoleArn(stack, id,
-  // cdk.Fn.join(...))` shape. Resolve via state + pseudo parameters if
-  // available; fall back to undefined (silent-drop, pre-PR behavior)
-  // when the context can't fully resolve the intrinsic — same posture
-  // as the existing Ref-to-missing-resource path.
   if ('Fn::Join' in obj || 'Fn::Sub' in obj) {
     if (!subContext) return {};
-    // A role ARN is printed (the assume line, its errors), so a secret must
-    // not build one (go-to-k/cdk-local#1063):
-    //   - a certain secret (a sensitive parameter, a credential attribute) is
-    //     refused whatever the shape: a role NAME can embed it;
-    //   - a value only SUSPECTED (any custom-resource attribute, a nested
-    //     stack output) is used when the result is a well-formed IAM role
-    //     ARN — the normal shape of a custom resource that creates or looks
-    //     up a role — and refused otherwise.
-    // A refused value is not used, and never printed.
+    // Role ARNs are printed: refuse certain secrets; suspected ones pass only as a well-formed IAM
+    // role ARN.
     const {
       result: sub,
       sensitive,
@@ -2277,24 +1641,11 @@ function notFoundError(
   return new EcsTaskResolutionError(msg.trimEnd());
 }
 
-/**
- * Resolve a `kind: 'cdk-asset'` Image entry back to the on-disk build
- * context recorded in the stack's asset manifest. Surfaces an absolute
- * path to the cdk.out asset directory + the dockerfile name so the
- * runner can hand the pair to `buildDockerImage` directly. Returns
- * `undefined` when the asset isn't in the manifest — the caller hard-
- * errors with a clear "re-synthesize" pointer.
- */
 export function buildCdkOutDir(stack: StackInfo): string | undefined {
   if (!stack.assetManifestPath) return undefined;
   return dirname(stack.assetManifestPath);
 }
 
-/**
- * Verify that a directory referenced by a docker-volume `Host.SourcePath`
- * actually exists. Surfaced as a warning rather than a hard error so
- * users can bind-mount future-created paths.
- */
 export function checkVolumeHostPath(hostPath: string): boolean {
   try {
     return existsSync(hostPath) && statSync(hostPath).isDirectory();
@@ -2303,14 +1654,6 @@ export function checkVolumeHostPath(hostPath: string): boolean {
   }
 }
 
-/**
- * The cross-stack post-pass of `run-task` and `start-service` / `start-alb`:
- * build the substitution context from the image-resolution context, resolve a
- * cross-stack value's `{{resolve:...}}` in its producer's region for the
- * container that consumes it (in AWS Emulator mixed mode, where THAT
- * container's runtime calls go: go-to-k/cdk-local#902), and apply it with
- * {@link applyCrossStackResolverToTask}.
- */
 export async function applyCrossStackValuesToTask(
   task: ResolvedEcsTask,
   crossStackResolver: CrossStackResolver,
@@ -2333,15 +1676,12 @@ export async function applyCrossStackValuesToTask(
     }),
     consumerRegion: opts.consumerRegion,
     crossStackResolver,
-    // A cross-stack value carrying a `{{resolve:...}}` token resolves against
-    // its producer's region at this boundary (issue #784).
+    // Cross-stack `{{resolve:...}}` must resolve in the producer's region.
     resolveDynamicReferences: crossStackDynamicReferenceHook(
       dynamicRefs,
       `Task ${task.taskDefinitionLogicalId} cross-stack env value`
     ),
   };
-  // Mixed mode: a container with its own routed state resolves its same-stack
-  // names against it, every field replaced (#905).
   const containerState = (name: string): ContainerSubstitutionState | undefined => {
     const own = imageContext?.containerStates;
     if (!own || !Object.hasOwn(own, name)) return undefined;
@@ -2361,7 +1701,6 @@ export async function applyCrossStackValuesToTask(
   }
 }
 
-/** The resolved argv array an unresolved element's placeholder lives in. */
 function argvTarget(
   container: ResolvedEcsContainer,
   field: UnresolvedCommandElement['field']
@@ -2371,7 +1710,6 @@ function argvTarget(
   return container.healthCheck?.command;
 }
 
-/** The template's raw argv array for `field`. */
 function rawArgv(
   c: Record<string, unknown>,
   field: UnresolvedCommandElement['field']
@@ -2386,14 +1724,12 @@ function rawArgv(
   return Array.isArray(raw) ? (raw as unknown[]) : undefined;
 }
 
-/** The state fields one container resolves against in mixed mode (#905). */
 export interface ContainerSubstitutionState {
   resources: SubstitutionContext['resources'];
   parameters: SubstitutionContext['parameters'] | undefined;
   sensitiveParameters: SubstitutionContext['sensitiveParameters'] | undefined;
 }
 
-/** `context` with its state fields REPLACED by `state` (an absent one cleared). */
 function withContainerState<T extends Omit<SubstitutionContext, 'resolveDynamicReferences'>>(
   context: T,
   state: ContainerSubstitutionState
@@ -2406,41 +1742,14 @@ function withContainerState<T extends Omit<SubstitutionContext, 'resolveDynamicR
   return out;
 }
 
-/**
- * Async post-pass that walks the resolved task's container Environment +
- * Secrets entries from the raw template (preserved in `task.resource`)
- * and re-attempts substitution via {@link substituteAgainstStateAsync}
- * against the supplied context. The sync `parseContainerDefinition`
- * pass already substituted everything the legacy resolver handles; this
- * pass picks up the additional shapes the async resolver supports —
- * specifically `Fn::ImportValue` / `Fn::GetStackOutput` (issue #454).
- *
- * Resolved entries are patched onto the container's `environment` /
- * `secrets` map AND the corresponding `warnings` entries are filtered
- * out so the CLI doesn't print a stale per-container warn for an entry
- * the post-pass successfully resolved. Entries that STILL can't resolve
- * (e.g. producer stack not deployed) keep their original warning so the
- * CLI's UX matches the sync path.
- *
- * Pure-functional on the task structure outside of in-place mutation of
- * the container's `environment` / `secrets` / `warnings` arrays. The
- * task is expected to be the same `ResolvedEcsTask` instance returned
- * by `resolveEcsTaskTarget` — the runner downstream reads from these
- * fields directly.
- */
 export async function applyCrossStackResolverToTask(
   task: ResolvedEcsTask,
   context: SubstitutionContext,
-  /**
-   * The state fields one container resolves against in place of
-   * `context`'s (AWS Emulator mixed mode, #905); `undefined` keeps them.
-   */
   containerState?: (containerName: string) => ContainerSubstitutionState | undefined
 ): Promise<void> {
   if (!context.crossStackResolver) return;
   const { resolveDynamicReferences: _envOnly, ...secretContext } = context;
-  // go-to-k/cdkd#6339: what the producer stack says is a secret, from a
-  // resolver carrying the judged variants; read before any wrapper below hides it.
+  // Read the producer secret check before any wrapper below hides it.
   const producerSecrets = crossStackSecretCheckOf(context.crossStackResolver);
   const props = task.resource.Properties ?? {};
   const rawContainers = props['ContainerDefinitions'];
@@ -2452,9 +1761,6 @@ export async function applyCrossStackResolverToTask(
     if (!raw || typeof raw !== 'object') continue;
     const c = raw as Record<string, unknown>;
     const containerName = pickString(c['Name']) ?? container.name;
-    // Mixed mode: a `{{resolve:...}}` in this container's cross-stack value is
-    // fetched where THIS container's runtime calls go, and its same-stack
-    // names are the ones its own exceptions read (#905).
     const resolveRefs = context.resolveDynamicReferences;
     const ownState = containerState?.(container.name);
     const baseContext = ownState ? withContainerState(context, ownState) : context;
@@ -2466,13 +1772,9 @@ export async function applyCrossStackResolverToTask(
         }
       : baseContext;
 
-    // Track keys the post-pass resolved so we can filter the matching
-    // entries out of `container.warnings` (which the sync pass populated
-    // with "dropped: <reason>" lines).
     const resolvedEnvKeys = new Set<string>();
     const resolvedSecretNames = new Set<string>();
 
-    // Environment[].Value
     if (Array.isArray(c['Environment'])) {
       for (const entry of c['Environment'] as unknown[]) {
         if (!entry || typeof entry !== 'object') continue;
@@ -2480,20 +1782,14 @@ export async function applyCrossStackResolverToTask(
         const key = pickString(e['Name']);
         const value = e['Value'];
         if (!key) continue;
-        // Skip literal values + entries already resolved by the sync
-        // pass (present in `container.environment`).
         if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
           continue;
         }
-        // `Object.hasOwn`, not `in`: `'__proto__' in {}` is true (#769).
+        // `Object.hasOwn`, not `in`: `'__proto__' in {}` is true.
         if (Object.hasOwn(container.environment, key)) continue;
         if (!isCrossStackIntrinsic(value)) {
-          // The sync pass already tried this — re-trying here can't
-          // produce a different outcome.
           continue;
         }
-        // A producer's secret is served value-less too, as CloudFormation
-        // accepts it in Environment (go-to-k/cdkd#6339).
         const watched = watchResolved(containerContext, producerSecrets);
         const { result: sub, consumedSensitive } = await resolveWithSensitivityAsync(
           value,
@@ -2502,7 +1798,6 @@ export async function applyCrossStackResolverToTask(
         if (sub.kind === 'literal') {
           defineOwnKey(container.environment, key, String(sub.value));
           resolvedEnvKeys.add(key);
-          // SecureString-backed value — keep it off the `docker run` argv (#99).
           if (
             (consumedSensitive || watched.seen.producerSecret !== undefined) &&
             !container.sensitiveEnvKeys.includes(key)
@@ -2513,7 +1808,6 @@ export async function applyCrossStackResolverToTask(
       }
     }
 
-    // Secrets[].ValueFrom
     if (Array.isArray(c['Secrets'])) {
       for (const entry of c['Secrets'] as unknown[]) {
         if (!entry || typeof entry !== 'object') continue;
@@ -2524,8 +1818,7 @@ export async function applyCrossStackResolverToTask(
         if (typeof valueFromRaw === 'string' && valueFromRaw.length > 0) continue;
         if (container.secrets.some((s) => s.name === sName)) continue;
         if (!isCrossStackIntrinsic(valueFromRaw)) continue;
-        // A ValueFrom is an ARN, never a value: no dynamic-reference hook, so
-        // nothing resolved to plaintext can land where an ARN is echoed (#784).
+        // No dynamic-reference hook: ValueFrom is echoed, so it must never resolve to plaintext.
         const watched = watchResolved(
           ownState ? withContainerState(secretContext, ownState) : secretContext,
           producerSecrets
@@ -2534,10 +1827,6 @@ export async function applyCrossStackResolverToTask(
           valueFromRaw,
           watched.context
         );
-        // A producer's secret is no ARN, and the secrets resolver would name it
-        // in its lookup line: it stays dropped, with this reason (go-to-k/cdkd#6339).
-        // A value that could not be checked but IS a well-formed Secrets
-        // Manager / SSM ARN is kept: an ARN is a pointer, not a bearer value.
         if (
           watched.seen.producerSecret !== undefined &&
           !(
@@ -2568,10 +1857,7 @@ export async function applyCrossStackResolverToTask(
       }
     }
 
-    // Command / EntryPoint / HealthCheck.Command elements the sync pass left
-    // unresolved (issue #961). No dynamic-reference hook, as for Secrets: a
-    // plaintext must not land on the `docker run` argv, so an element
-    // resolving to a `{{resolve:...}}` token stays unresolved.
+    // No dynamic-reference hook: plaintext must never land on the `docker run` argv.
     if (container.unresolvedCommandElements?.length) {
       const argvContext = ownState ? withContainerState(secretContext, ownState) : secretContext;
       const remaining: UnresolvedCommandElement[] = [];
@@ -2589,7 +1875,6 @@ export async function applyCrossStackResolverToTask(
           remaining.push({ ...u, reason: refusal });
           continue;
         }
-        // A producer's secret is refused the same way (go-to-k/cdkd#6339).
         const watched = watchResolved(argvContext, producerSecrets);
         const { result: sub, consumedSensitive } = await resolveWithSensitivityAsync(
           rawElement,
@@ -2622,9 +1907,6 @@ export async function applyCrossStackResolverToTask(
         }
         return true;
       });
-      // Same filter at the task-level (the per-container warnings are
-      // re-emitted onto `task.warnings` by `parseEcsTaskFromCdkResource`,
-      // prefixed with `Container <displayIdent(name)>: `).
       task.warnings = task.warnings.filter((w) => {
         for (const k of resolvedEnvKeys) {
           if (

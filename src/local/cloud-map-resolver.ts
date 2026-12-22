@@ -3,91 +3,27 @@ import { EcsTaskResolutionError } from './ecs-task-resolver.js';
 import { getEmbedConfig } from './embed-config.js';
 import { displayIdent, displayStackName } from '../utils/ident-display.js';
 
-/**
- * Phase 3 of #262 (Issue #460) — `AWS::ServiceDiscovery::*` template
- * resolver. Walks the synthesized template once and produces a
- * stack-scoped index the service runner consults at boot to know:
- *
- *   - Which `PrivateDnsNamespace` logical ids are valid registration
- *     targets, and what their `Name` (= the namespace string used in
- *     `<discoveryName>.<namespace>` DNS lookups) is.
- *   - Which `AWS::ServiceDiscovery::Service` entries the user
- *     templated, what namespace they belong to, and what discovery
- *     name they register under. (`cdkl start-service` then
- *     registers each replica of the ECS Service that has this as a
- *     `ServiceRegistry` target into the matching namespace + discovery
- *     name.)
- *
- * **Non-private namespaces hard-reject** at the resolver layer per the
- * design doc's §2 "Non-goals" table — `PublicDnsNamespace` and
- * `HttpNamespace` are out of scope for local emulation. The resolver
- * doesn't actually surface those types (they're filtered upstream), but
- * each ECS Service's `ServiceConnectConfiguration.Namespace` value (a
- * literal string `Name`, NOT a Ref / ARN, per CDK 2.x synth shape
- * verified 2026-05-22) is matched against the resolved
- * `PrivateDnsNamespace` set; an unmatched namespace surfaces as an
- * explicit error rather than silently routing to nothing.
- */
+/** CDK sets ServiceConnectConfiguration.Namespace to the literal namespace Name, not a Ref or ARN. */
 export interface ResolvedCloudMapNamespace {
-  /** AWS::ServiceDiscovery::PrivateDnsNamespace logical id. */
   logicalId: string;
-  /** Namespace name as it would be looked up in DNS, e.g. `cdkl.local`. */
   name: string;
 }
 
 export interface ResolvedCloudMapService {
-  /** AWS::ServiceDiscovery::Service logical id. */
   logicalId: string;
-  /** Logical id of the parent namespace. */
   namespaceLogicalId: string;
-  /** Resolved namespace name (denormalized for convenience). */
   namespaceName: string;
-  /** Service name, e.g. `orders`. */
   name: string;
-  /**
-   * DNS record types declared by the user. cdkl v1 emits the same
-   * `--add-host` mapping regardless of A vs SRV — both round-trip to
-   * a single IP per consumer in the docker overlay (SRV record port
-   * routing requires the DNS-sidecar option deferred from §6). The
-   * field is parsed and surfaced so a future SRV-aware DNS sidecar
-   * can consume it without re-parsing the template.
-   */
   dnsRecords: ReadonlyArray<{ type: 'A' | 'SRV'; ttlSeconds: number }>;
 }
 
-/**
- * Pure-functional walk of one stack's template. Returns the resolved
- * namespace + service index for that stack. Cross-stack references
- * (Cloud Map Service in stack A referencing a namespace in stack B
- * via `Fn::ImportValue`) are NOT supported in v1 and surface as a
- * resolver error.
- */
 export interface CloudMapIndex {
-  /** All resolved private DNS namespaces, keyed by logical id. */
   namespacesByLogicalId: Map<string, ResolvedCloudMapNamespace>;
-  /** Secondary index by namespace name (for `ServiceConnectConfiguration.Namespace` literal lookups). */
   namespacesByName: Map<string, ResolvedCloudMapNamespace>;
-  /** All resolved cloud-map services, keyed by logical id. */
   servicesByLogicalId: Map<string, ResolvedCloudMapService>;
-  /**
-   * Non-fatal warnings (e.g. an unsupported namespace type, a service
-   * that references a namespace not in this stack). Surfaced at boot
-   * so users learn what's not being emulated.
-   */
   warnings: string[];
 }
 
-/**
- * Build the `CloudMapIndex` for one stack's template. Empty index when
- * the stack declares no `AWS::ServiceDiscovery::*` resources.
- *
- * Hard-reject errors (throw `EcsTaskResolutionError`):
- *   - `AWS::ServiceDiscovery::PublicDnsNamespace` — defeats "local" semantics.
- *   - `AWS::ServiceDiscovery::HttpNamespace` — DiscoverInstances-only,
- *     no DNS, would require shimming the AWS SDK inside every container.
- *   - An `AWS::ServiceDiscovery::Service` with a `NamespaceId` that
- *     doesn't resolve to a same-stack `PrivateDnsNamespace`.
- */
 export function buildCloudMapIndex(stack: StackInfo): CloudMapIndex {
   const namespacesByLogicalId = new Map<string, ResolvedCloudMapNamespace>();
   const namespacesByName = new Map<string, ResolvedCloudMapNamespace>();
@@ -95,7 +31,6 @@ export function buildCloudMapIndex(stack: StackInfo): CloudMapIndex {
   const warnings: string[] = [];
   const resources = stack.template.Resources ?? {};
 
-  // PASS 1: namespaces first so service lookups have something to match.
   for (const [logicalId, resource] of Object.entries(resources)) {
     if (resource.Type === 'AWS::ServiceDiscovery::PublicDnsNamespace') {
       throw new EcsTaskResolutionError(
@@ -126,11 +61,6 @@ export function buildCloudMapIndex(stack: StackInfo): CloudMapIndex {
     const entry: ResolvedCloudMapNamespace = { logicalId, name };
     namespacesByLogicalId.set(logicalId, entry);
     if (namespacesByName.has(name)) {
-      // Two namespaces with the same name in the same stack. CDK's
-      // own `cluster.addDefaultCloudMapNamespace(...)` AND an
-      // explicit `new cloudmap.PrivateDnsNamespace(...)` can collide
-      // on the same name (verified via real synth). Keep the first;
-      // surface a warn so users notice.
       warnings.push(
         `Stack ${displayStackName(stack.stackName)}: two PrivateDnsNamespace resources share Name=${displayIdent(name)} ` +
           `(${displayIdent(namespacesByName.get(name)!.logicalId)} and ${displayIdent(logicalId)}). ` +
@@ -141,7 +71,6 @@ export function buildCloudMapIndex(stack: StackInfo): CloudMapIndex {
     }
   }
 
-  // PASS 2: services — needs the namespace index to resolve NamespaceId.
   for (const [logicalId, resource] of Object.entries(resources)) {
     if (resource.Type !== 'AWS::ServiceDiscovery::Service') continue;
     const props = (resource.Properties ?? {}) as Record<string, unknown>;
@@ -184,23 +113,8 @@ export function buildCloudMapIndex(stack: StackInfo): CloudMapIndex {
   return { namespacesByLogicalId, namespacesByName, servicesByLogicalId, warnings };
 }
 
-/**
- * Resolve `NamespaceId` to the parent's logical id. CDK 2.x synthesizes
- * this as `{Fn::GetAtt: ['<NsLogicalId>', 'Id']}` (verified via real
- * `cdk synth` on 2026-05-22). `Ref` is also accepted defensively
- * (returns the namespace's physical id, but inside one synth template
- * the Ref target IS the logical id we want).
- *
- * Cross-stack / intrinsic shapes that we cannot resolve at synth time
- * are hard-rejected — cdk-local would otherwise silently route to no
- * namespace and the consumer would get an unhelpful "DNS lookup failed"
- * at runtime.
- */
 function resolveNamespaceIdRef(raw: unknown, stackName: string, serviceLogicalId: string): string {
   if (typeof raw === 'string') {
-    // Defensive: literal string id. Caller will match against the
-    // namespace index and the literal is unlikely to match unless the
-    // user pre-resolved it manually — but accept rather than reject.
     return raw;
   }
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
@@ -208,9 +122,6 @@ function resolveNamespaceIdRef(raw: unknown, stackName: string, serviceLogicalId
     if (typeof obj['Ref'] === 'string') return obj['Ref'];
     const getAtt = obj['Fn::GetAtt'];
     if (Array.isArray(getAtt) && typeof getAtt[0] === 'string') {
-      // `Fn::GetAtt: ['<NsLogicalId>', 'Id']` is the CDK-canonical shape.
-      // We surface the logical id regardless of which attribute was
-      // requested — the namespace index keys on logical id.
       return getAtt[0];
     }
   }
@@ -234,7 +145,7 @@ function extractDnsRecords(
     if (!r || typeof r !== 'object') continue;
     const obj = r as Record<string, unknown>;
     const type = obj['Type'];
-    if (type !== 'A' && type !== 'SRV') continue; // AAAA / CNAME skipped per §6.
+    if (type !== 'A' && type !== 'SRV') continue;
     const ttl = obj['TTL'];
     const ttlSeconds =
       typeof ttl === 'number' && Number.isFinite(ttl) && ttl >= 0

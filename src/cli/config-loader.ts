@@ -30,17 +30,7 @@ function normalizeGlobList(value: string | string[] | undefined): string[] {
   return arr.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0);
 }
 
-/**
- * Resolve the `--app` option from CLI, `CDKL_APP` env var, or `cdk.json`.
- *
- * Priority: CLI option > `CDKL_APP` env > `cdk.json` `app` field > undefined.
- *
- * `@aws-cdk/toolkit-lib`'s `Toolkit.fromCdkApp(...)` requires the CDK app
- * command as a positional argument and does NOT auto-resolve `cdk.json`'s
- * `app` field, so cdk-local resolves it here before handing the command to
- * the toolkit. `~/.cdk.json` context is intentionally NOT read here —
- * `CdkAppMultiContext` inside `assembly-reader.ts` already merges it.
- */
+/** toolkit-lib's Toolkit.fromCdkApp does not read cdk.json's `app`, so resolve it here. */
 export function resolveApp(cliApp?: string): string | undefined {
   if (cliApp) return cliApp;
 
@@ -50,32 +40,16 @@ export function resolveApp(cliApp?: string): string | undefined {
   return loadCdkJson()?.app ?? undefined;
 }
 
-/** Resolved `cdk.json` `watch` block (include / exclude glob lists). */
 export interface CdkWatchConfig {
-  /** Globs of source paths whose changes trigger a `--watch` reload. */
   include: string[];
-  /** Globs of source paths that never trigger a reload. */
   exclude: string[];
 }
 
-/**
- * Resolve the `cdk.json` `watch` block, mirroring `cdk watch`'s
- * include / exclude semantics for `cdkl start-api --watch` source-tree
- * watching.
- *
- * Defaults when the keys are absent: `include` -> `['**']` (watch the
- * whole app directory), `exclude` -> `[]`. Unlike `cdk watch`, a missing
- * `watch` block is NOT an error — `--watch` still works against the
- * defaults. The caller layers in mandatory excludes (the synth output
- * directory, `node_modules`, `.git`) so re-synth writes never re-trigger
- * a reload and large noise directories are pruned.
- */
 export function resolveWatchConfig(): CdkWatchConfig {
   const watch = loadCdkJson()?.watch;
   const include = normalizeGlobList(watch?.include);
   return {
-    // An empty / all-invalid `include` (e.g. `[]` or `""`) would make the
-    // watcher match nothing and silently never reload — fall back to `**`.
+    // An empty `include` would match nothing and never reload, so fall back to `**`.
     include: include.length > 0 ? include : ['**'],
     exclude: normalizeGlobList(watch?.exclude),
   };

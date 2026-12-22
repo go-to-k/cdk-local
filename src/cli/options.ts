@@ -5,9 +5,6 @@ import { describeRejectedRoleArn, isIamRoleArn } from '../utils/role-arn.js';
 import { getLogger } from '../utils/logger.js';
 import { awsEmulatorEnvName } from '../local/workload-aws-wiring.js';
 
-/**
- * Parse context key=value pairs from CLI arguments into a Record.
- */
 export function parseContextOptions(contextArgs?: string[]): Record<string, string> {
   const context: Record<string, string> = {};
   if (contextArgs) {
@@ -21,15 +18,6 @@ export function parseContextOptions(contextArgs?: string[]): Record<string, stri
   return context;
 }
 
-/**
- * Options shared across every cdk-local command. Built per-call (not a
- * module-level const) so the `--role-arn` env-var hint reflects the active
- * embed config, which the command factory installs before calling this.
- *
- * `--region` is intentionally NOT in `commonOptions` — it is registered
- * separately via {@link regionOption} so a host CLI (cdkd) can swap the
- * shared option block once without losing the `--region` flag.
- */
 export function commonOptions(): Option[] {
   const { envPrefix } = getEmbedConfig();
   return [
@@ -46,11 +34,6 @@ export function commonOptions(): Option[] {
   ];
 }
 
-/**
- * `--aws-emulator` / `--ca-bundle`, registered by every command that
- * starts workload containers (inside its `add<Cmd>SpecificOptions` helper).
- * Built per-call so the env-var hint reflects the active embed config.
- */
 export function awsEndpointOptions(): Option[] {
   const envName = awsEmulatorEnvName();
   return [
@@ -68,24 +51,14 @@ export function awsEndpointOptions(): Option[] {
   ];
 }
 
-/** Add {@link awsEndpointOptions} to `cmd`. */
 export function addAwsEndpointOptions(cmd: Command): Command {
   for (const opt of awsEndpointOptions()) cmd.addOption(opt);
   return cmd;
 }
 
 /**
- * `--region` option attached to every command. The value drives both
- * host-side AWS SDK calls (STS `GetCallerIdentity` for
- * `${AWS::AccountId}` resolution, `AssumeRole` for `--assume-role`, etc.)
- * and the container's `AWS_REGION` env var. When omitted, region
- * precedence falls back to `AWS_REGION` / `AWS_DEFAULT_REGION` env,
- * then the synthesized stack region, then the `--profile`'s configured
- * region — same shape as the AWS CLI's `--region` flag (issue #245).
- *
- * Kept as a standalone export rather than baked into `commonOptions`
- * so a host CLI (cdkd) can swap the shared option block once without
- * losing this flag.
+ * Keep --region out of commonOptions, so a host CLI (cdkd) can swap that block without losing the
+ * flag.
  */
 export const regionOption = new Option(
   '--region <region>',
@@ -102,15 +75,6 @@ export const regionOption = new Option(
  */
 export const deprecatedRegionOption = regionOption;
 
-/**
- * App options. Built per-call (not a module-level const) so the `--app`
- * env-var hint reflects the active embed config.
- *
- * `--app` is optional: falls back to `${envPrefix}_APP` env var, then
- * `cdk.json` `app` field. Accepts either a shell command (e.g.
- * `"node app.ts"`) or a path to a pre-synthesized cloud assembly directory
- * (e.g. `"cdk.out"`).
- */
 export function appOptions(): Option[] {
   const { envPrefix } = getEmbedConfig();
   return [
@@ -122,19 +86,11 @@ export function appOptions(): Option[] {
   ];
 }
 
-/**
- * Commander `argParser` for a REPEATABLE single-value option: each flag takes
- * ONE value, appended to the earlier ones. A variadic `<value...>` would
- * swallow the target that follows it (`--host-port 80=8080 MySvc`), where the
- * AWS CDK CLI declares its repeatable options `nargs: 1` (go-to-k/cdk-local#1020).
- */
+/** Not variadic: `<value...>` would swallow a target that follows the flag. */
 export function collectRepeated(value: string, previous: string[] | undefined): string[] {
   return [...(previous ?? []), value];
 }
 
-/**
- * Context options. One `key=value` per flag, repeatable.
- */
 export const contextOptions = [
   new Option(
     '-c, --context <key=value>',
@@ -143,50 +99,15 @@ export const contextOptions = [
 ];
 
 /**
- * Per-Lambda + global `--assume-role` parser used by `cdkl start-api`.
- *
- * Each invocation is one of:
- *   - bare ARN — sets / overwrites the global default
- *   - `<LogicalId>=<arn>` — per-Lambda override (repeatable)
- *
- * Issue #256 Option 1's per-routed-Lambda auto-resolve mode is
- * surfaced as a SEPARATE boolean flag (`--assume-role-auto`) rather
- * than the `[arn]` optional-value shape — Commander's optional-value
- * handling silently overwrites a value-form accumulator with `true`
- * when the bare form is parsed AFTER value forms, dropping the
- * per-Lambda map. The separate flag eliminates the ordering quirk;
- * the two surfaces are then composed at boot via
- * {@link normalizeStartApiAssumeRole}, which still enforces the
- * mutually-exclusive global slot (auto-resolve + global ARN is
- * rejected).
- *
- * Resolution precedence (`effectiveAssumeRoleArn`): per-Lambda map
- * entry > global ARN > unset. Bare-auto-resolve is orthogonal — it
- * fires for any routed Lambda the map does NOT name, and is mutually
- * exclusive with the global ARN on the global slot (the boot-time
- * guard rejects bare + global together).
+ * --assume-role-auto is a separate flag: with `[arn]`, Commander overwrites the accumulated map
+ * with `true` when the bare form comes last.
  */
 export interface AssumeRoleOption {
-  /** Global ARN — last bare-arn token wins. */
   globalArn?: string;
-  /** Per-Lambda override map (`LogicalId` -> ARN). */
   perLambda: Record<string, string>;
-  /**
-   * Issue #256 Option 1 — non-breaking: `--assume-role-auto` means
-   * "auto-resolve EACH routed Lambda's own execution role per-Lambda".
-   * Mutually exclusive with `globalArn`; the per-Lambda map still
-   * wins for the named Lambda. Set by
-   * {@link normalizeStartApiAssumeRole} from the separate
-   * `--assume-role-auto` boolean flag — never set directly by
-   * {@link parseAssumeRoleToken}.
-   */
   bareAutoResolve?: boolean;
 }
 
-/**
- * The `--emulate-role-via <arn>` parser: a malformed ARN is refused at parse,
- * before any AWS call, like the `--assume-role` value forms.
- */
 export function parseEmulateRoleVia(raw: string): string {
   const arn = raw.trim();
   if (!isIamRoleArn(arn)) {
@@ -197,14 +118,6 @@ export function parseEmulateRoleVia(raw: string): string {
   return arn;
 }
 
-/**
- * `--emulate-role-via <arn>` (go-to-k/cdk-local#929), added beside the role
- * flag (`roleFlag`) of every command that assumes a workload's execution role.
- * When that AssumeRole is refused with AccessDenied (the role trusts only its
- * service principal), the role's permissions are emulated with session
- * policies (`src/utils/role-permission-emulation.ts`): an IAM user needs no
- * flag (GetFederationToken), any other caller names a role it can assume here.
- */
 export function emulateRoleViaOption(roleFlag: string): Option {
   return new Option(
     '--emulate-role-via <arn>',
@@ -217,16 +130,10 @@ export function emulateRoleViaOption(roleFlag: string): Option {
   ).argParser(parseEmulateRoleVia);
 }
 
-/** Whether a `[arn]`-form role flag asks for a role (an ARN, or the bare flag). */
 export function isRoleFlagRequested(value: string | boolean | undefined): boolean {
   return value === true || typeof value === 'string';
 }
 
-/**
- * The entry check for `--emulate-role-via`: given without the role flag
- * (absent, or `--no-assume-role`), nothing would ever read it, so say so.
- * The ARN shape is checked by {@link parseEmulateRoleVia} at parse.
- */
 export function warnIfEmulateRoleViaUnused(
   value: string | undefined,
   args: { roleFlag: string; roleRequested: boolean }
@@ -237,16 +144,6 @@ export function warnIfEmulateRoleViaUnused(
   );
 }
 
-/**
- * Shape-checks both forms against {@link isIamRoleArn}.
- *
- * This file used to own a private `IAM_ROLE_ARN_REGEX`, while three WIRE
- * resolution points asked the same question with `startsWith('arn:')` (issue
- * #607) — so "is this a role ARN?" had two answers depending on whether the
- * value came from the flag or off a `GetFunctionConfiguration` response. The
- * predicate now lives in `src/utils/role-arn.ts`, beside the AssumeRole call
- * that consumes it, and this site calls it rather than keeping a copy.
- */
 export function parseAssumeRoleToken(
   raw: string,
   previous: AssumeRoleOption | undefined
@@ -256,14 +153,6 @@ export function parseAssumeRoleToken(
 
   const eqIndex = raw.indexOf('=');
   if (eqIndex === -1) {
-    // TRIMMED, like the pair form two lines below (issue #607). The pair form
-    // has always trimmed both sides and the bare form never did, which was an
-    // inconsistency between two spellings of one flag before this change and
-    // became user-visible with it: the old regex was unanchored, so a
-    // copy-pasted `--assume-role "arn:...:role/R "` with trailing whitespace
-    // was silently accepted, and an anchored pattern rejects it. Trimming is
-    // the fix that keeps the two forms agreeing, rather than making the bare
-    // form newly stricter than the pair form for the same text.
     const bare = raw.trim();
     if (!isIamRoleArn(bare)) {
       throw new InvalidArgumentError(
@@ -290,26 +179,6 @@ export function parseAssumeRoleToken(
   return acc;
 }
 
-/**
- * Compose `--assume-role` (value-form accumulator) and the separate
- * `--assume-role-auto` boolean flag into the in-process
- * representation `localStartApiCommand` consumes downstream.
- *
- *   - both unset -> `undefined` (pass dev creds through)
- *   - only `--assume-role-auto` -> `{ perLambda: {}, bareAutoResolve: true }`
- *     (per-Lambda auto-resolve for every routed Lambda)
- *   - only `--assume-role` -> the value-form accumulator (global ARN
- *     and/or per-Lambda map) as-is
- *   - both -> accumulator with `bareAutoResolve = true` overlaid;
- *     the per-Lambda map still wins for named Lambdas, auto-resolve
- *     fills in for every Lambda the map does NOT name
- *
- * Enforces the mutual-exclusion guard: `--assume-role-auto` and a
- * global ARN (`--assume-role <arn>`) both occupy the "default for
- * every other Lambda" slot, so the combination is ambiguous and
- * rejected at boot with a clear error. The per-Lambda map IS
- * compatible with either side.
- */
 export function normalizeStartApiAssumeRole(
   raw: AssumeRoleOption | undefined,
   autoResolve: boolean
@@ -330,11 +199,6 @@ export function normalizeStartApiAssumeRole(
   return raw;
 }
 
-/**
- * Resolve the effective IAM role ARN for a given Lambda. Per-Lambda
- * override wins; otherwise the global default; otherwise `undefined`
- * (no role to assume — pass developer creds through).
- */
 export function effectiveAssumeRoleArn(
   logicalId: string,
   opt: AssumeRoleOption | undefined

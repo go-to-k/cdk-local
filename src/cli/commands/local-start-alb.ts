@@ -33,25 +33,12 @@ import {
   type PlannedFrontDoorListener,
 } from './ecs-service-emulator.js';
 
-/**
- * Factory options for {@link createLocalStartAlbCommand}.
- */
 export interface CreateLocalStartAlbCommandOptions {
   extraStateProviders?: ExtraStateProviders;
-  /** Synthesizes the CDK app in place of the built-in toolkit-lib one. */
   synthesizer?: CdkAppSynthesizer;
-  /** Embed-time branding overrides for a host wrapping this factory. */
   embedConfig?: CdkLocalEmbedConfig;
 }
 
-/**
- * Issue #86 v1 — parse `--lb-port <listenerPort>=<hostPort>` overrides into a
- * `listenerPort -> hostPort` map. The local ALB front-door binds the listener
- * port on the host by default, but a privileged listener port (e.g. 80 / 443)
- * fails to bind as non-root on macOS, so the user opts in to a non-privileged
- * host port (e.g. `--lb-port 80=8080`). Repeatable; each value is
- * `<listenerPort>=<hostPort>` with both in 1-65535.
- */
 export function parseLbPortOverrides(values: string[] | undefined): Record<number, number> {
   const out: Record<number, number> = {};
   for (const raw of values ?? []) {
@@ -78,28 +65,14 @@ export function parseLbPortOverrides(values: string[] | undefined): Record<numbe
   return out;
 }
 
-/** Parsed `--assume-host` values: one host for every listener, plus per-listener overrides. */
 export interface AssumeHostOverrides {
-  /** `--assume-host <host>`: applies to every listener without its own entry. */
   all?: string;
-  /** `--assume-host <listenerPort>=<host>`: listener port -> host. */
   byListenerPort: Record<number, string>;
 }
 
-/**
- * A DNS name or IP literal (an IPv6 one bracketed), with an optional `:port` —
- * the shape of an HTTP `Host` header value. No wildcard: the value is the Host
- * every request is treated as carrying, not a pattern.
- */
 const ASSUME_HOST_PATTERN =
   /^(?:[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
 
-/**
- * Parse the repeatable `--assume-host` values (go-to-k/cdk-local#862):
- * `<host>` applies to every listener, `<listenerPort>=<host>` to one, and a
- * per-listener entry wins over the bare one. A second bare value, or a second
- * value for the same listener port, is refused rather than silently resolved.
- */
 export function parseAssumeHostOverrides(values: string[] | undefined): AssumeHostOverrides {
   const out: AssumeHostOverrides = { byListenerPort: {} };
   const usage =
@@ -151,11 +124,6 @@ export function parseAssumeHostOverrides(values: string[] | undefined): AssumeHo
   return out;
 }
 
-/**
- * Resolve an ALB target string (`Stack/Path` display path or `Stack:LogicalId`)
- * to its stack + `AWS::ElasticLoadBalancingV2::LoadBalancer` logical id. Mirrors
- * the ECS service resolver's target grammar.
- */
 export function resolveAlbTarget(
   target: string,
   stacks: StackInfo[]
@@ -232,11 +200,6 @@ function notFound(
   );
 }
 
-/**
- * `cdkl start-alb` strategy — name the ALB, boot the ECS service(s) behind it,
- * and expose each listener via a local front-door. Mirrors how `start-api`
- * names the API and serves its backing Lambdas.
- */
 export function albStrategy(options: EcsServiceEmulatorOptions): EmulatorStrategy {
   const lbPortOverrides = parseLbPortOverrides(options.lbPort);
   const assumeHosts = parseAssumeHostOverrides(options.assumeHost);
@@ -251,10 +214,8 @@ export function albStrategy(options: EcsServiceEmulatorOptions): EmulatorStrateg
       ),
     resolveBoots: (stacks, chosenTargets) => {
       const warnings: string[] = [];
-      // Services to boot (deduped) + the per-listener host front-door plan.
       const serviceTargets = new Set<string>();
       const listeners: PlannedFrontDoorListener[] = [];
-      // hostPort -> the listener port that claimed it (to explain a collision).
       const claimedHostPorts = new Map<number, number>();
 
       for (const albTarget of chosenTargets) {
@@ -262,20 +223,12 @@ export function albStrategy(options: EcsServiceEmulatorOptions): EmulatorStrateg
         const resolution = resolveAlbFrontDoor(stack, albLogicalId);
         warnings.push(...resolution.warnings);
 
-        // Qualify a resolver target into the front-door plan's target union,
-        // carrying its forward weight. An ECS target becomes a `Stack:LogicalId`
-        // service-boot target (and is recorded as a service we must run); a
-        // Lambda target (#123) is resolved to its `ResolvedLambda` here so the
-        // front-door can boot + invoke it locally (no ECS service to run for it).
         const qualifyTarget = (t: FrontDoorForwardTarget): PlannedForwardTarget => {
           if (t.kind === 'lambda') {
             const lambda = resolveLambdaTarget(`${stack.stackName}:${t.lambdaLogicalId}`, stacks);
             return {
               kind: 'lambda',
               lambda,
-              // The local front-door has no real target-group ARN; surface the
-              // logical id (qualified) so `requestContext.elb.targetGroupArn`
-              // is stable + identifiable in handler logs.
               targetGroupArn: `${stack.stackName}:${t.targetGroupLogicalId}`,
               multiValueHeaders: t.multiValueHeaders,
               weight: t.weight,
@@ -292,9 +245,6 @@ export function albStrategy(options: EcsServiceEmulatorOptions): EmulatorStrateg
           };
         };
 
-        // Qualify a resolver action into a planned action: a forward qualifies
-        // each weighted target (ECS or Lambda); redirect / fixed-response carry
-        // no backing target.
         const qualify = (action: ResolvedListenerAction): PlannedAction => {
           if (action.kind === 'forward') {
             return { kind: 'forward', targets: action.targets.map(qualifyTarget) };
@@ -355,9 +305,6 @@ export function albStrategy(options: EcsServiceEmulatorOptions): EmulatorStrateg
 
       const boots: ServiceBoot[] = [...serviceTargets].map((target) => ({ target }));
 
-      // Warn about a `--lb-port <listenerPort>=...` override whose listener
-      // port matched NONE of the resolved front-door listeners — almost always
-      // a typo, and otherwise a silent no-op.
       const resolvedPorts = new Set(listeners.map((l) => l.listenerPort));
       for (const portStr of Object.keys(lbPortOverrides)) {
         const port = Number(portStr);
@@ -369,7 +316,6 @@ export function albStrategy(options: EcsServiceEmulatorOptions): EmulatorStrateg
         }
       }
 
-      // Same for a per-listener `--assume-host <listenerPort>=<host>`.
       for (const portStr of Object.keys(assumeHosts.byListenerPort)) {
         const port = Number(portStr);
         if (!resolvedPorts.has(port)) {
@@ -387,33 +333,11 @@ export function albStrategy(options: EcsServiceEmulatorOptions): EmulatorStrateg
       };
     },
     lbPortOverrides,
-    // Under `start-alb` every booted service is fronted by the local
-    // front-door — silence the resolver's `no local listener` hint.
     suppressLoadBalancerWarning: true,
-    // Phase 3 of issue #214 — opt the ALB strategy into the emulator's
-    // `--watch` reload pathway. The per-replica rolling primitive
-    // already updates the front-door pool atomically: each ECS replica
-    // is rolled by booting a shadow that registers a new pool entry
-    // under a bumped generation suffix, then dropping the old entry —
-    // synchronous Map mutations on the FrontDoorEndpointPool that JS's
-    // single-threaded read in `next()` cannot observe mid-mutation,
-    // so a continuous external request stream never sees an empty
-    // pool. TLS materials, JWKS cache + warn-re-emit map, Lambda-target
-    // RIE containers, and the host front-door servers are all built
-    // once in `buildFrontDoor` BEFORE the watcher is installed, so
-    // they are NOT recreated on reload (no re-issued cert, no re-
-    // fetched JWKS, no Lambda-target restart).
     supportsWatch: true,
   };
 }
 
-/**
- * `cdkl start-alb <Stack/Alb>` — Issue #86 v1. Names an
- * `AWS::ElasticLoadBalancingV2::LoadBalancer`, discovers the ECS service(s)
- * behind its HTTP `forward` listeners, boots their replicas, and stands up a
- * local front-door on each listener port that round-robins across the replicas.
- * The symmetric ALB counterpart of `start-api`.
- */
 export function createLocalStartAlbCommand(opts: CreateLocalStartAlbCommandOptions = {}): Command {
   setEmbedConfig(opts.embedConfig);
   const cmd = new Command('start-alb')
@@ -457,21 +381,6 @@ export function createLocalStartAlbCommand(opts: CreateLocalStartAlbCommandOptio
   return addCommonEcsServiceOptions(cmd);
 }
 
-/**
- * Register the option block that `start-alb` adds on top of
- * {@link addCommonEcsServiceOptions} — the flags that only make sense for an
- * ALB-fronted local emulator (front-door port mapping, TLS termination,
- * authenticate-* gating). Shared between `cdkl start-alb` and any host CLI
- * (e.g. cdkd's `local start-alb`) that wraps {@link runEcsServiceEmulator}
- * with the ALB strategy, so adding or renaming an ALB-only flag here
- * propagates to every embedder without duplicate `.addOption(...)` blocks.
- *
- * Calling order only affects `--help` presentation (Commander parses
- * insertion-order-independent). The host-CLI convention is host-specific
- * options first, then this helper, then {@link addCommonEcsServiceOptions}
- * — host flags / ALB flags / common flags grouped in three `--help`
- * clusters. Chainable: returns `cmd`.
- */
 export function addAlbSpecificOptions(cmd: Command): Command {
   addImageOverrideOptions(cmd);
   return cmd

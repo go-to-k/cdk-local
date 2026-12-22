@@ -79,34 +79,22 @@ import {
   watchContainerExit,
 } from '../../local/web-function-runner.js';
 
-/** Options for `cdkl start-microvm`. */
 export interface LocalStartMicrovmOptions extends LambdaContainerEnvOptions {
   app?: string;
   output: string;
   context?: string[];
   verbose?: boolean;
   roleArn?: string;
-  /** `--count <n>`: independent MicroVMs to run (default 1). */
   count: number;
-  /** `--run-hook-payload <string>`. */
   runHookPayload?: string;
-  /** `--run-hook-payload-file <path>`. */
   runHookPayloadFile?: string;
-  /** Base host port of the first MicroVM's front door (`--port`, default 0 = OS-assigned). */
   port: number;
-  /** Address the front doors listen on (`--host`, default 127.0.0.1). */
   host: string;
-  /** `--platform`; default: the image's `CpuConfigurations` architecture. */
   platform?: string;
-  /** `--no-build-cache` sets this false. */
   buildCache?: boolean;
-  /** `--proxy-port <port>` (repeatable): extra container ports the front door may route to. */
   proxyPort?: number[];
-  /** `--auto-resume`: resume a suspended MicroVM on its next request. */
   autoResume?: boolean;
-  /** `--assume-role <arn>`: the MicroVM execution role. */
   assumeRole?: string;
-  /** Default hook / readiness deadline in ms (`--timeout`). */
   timeout: number;
 }
 
@@ -134,17 +122,12 @@ function parseProxyPort(raw: string, previous: number[] | undefined): number[] {
   return [...(previous ?? []), n];
 }
 
-/** The address a probe / the printed URL uses for a wildcard bind. */
 function connectHost(host: string): string {
   if (host === '0.0.0.0') return '127.0.0.1';
   if (host === '::' || host === '[::]') return '::1';
   return host;
 }
 
-/**
- * The `--run-hook-payload` / `--run-hook-payload-file` value, refused above the
- * 16 KB `run-microvm` accepts. Exported for unit testing.
- */
 export function readRunHookPayload(
   options: Pick<LocalStartMicrovmOptions, 'runHookPayload' | 'runHookPayloadFile'>,
   readFile: (path: string) => string = (p) => readFileSync(p, 'utf-8')
@@ -177,13 +160,6 @@ export function readRunHookPayload(
   return payload;
 }
 
-/**
- * The MicroVM image as the shared Lambda container-env resolver sees it, so
- * `EnvironmentVariables` goes through the SAME pipeline `cdkl invoke` uses
- * (`--env-vars` keyed by the image's logical id or path, `--from-cfn-stack`
- * substitution, dynamic references, `--assume-role` / `--profile` / shell
- * credentials, the fallback `AWS_REGION`).
- */
 export function buildMicrovmLambdaView(
   resolved: ResolvedMicrovmImage,
   config: MicrovmImageConfig
@@ -207,7 +183,6 @@ export function buildMicrovmLambdaView(
   };
 }
 
-/** The Lambda-function runtime variables the shared resolver adds, which a MicroVM does not define. */
 const LAMBDA_RUNTIME_ENV_KEYS = [
   'AWS_LAMBDA_FUNCTION_NAME',
   'AWS_LAMBDA_FUNCTION_MEMORY_SIZE',
@@ -217,7 +192,6 @@ const LAMBDA_RUNTIME_ENV_KEYS = [
   'AWS_LAMBDA_LOG_STREAM_NAME',
 ];
 
-/** Drop the Lambda-function runtime variables the image did not declare itself. Exported for unit testing. */
 export function finalizeMicrovmEnv(
   lambdaEnv: Readonly<Record<string, string>>,
   declared: Readonly<Record<string, unknown>>
@@ -229,10 +203,6 @@ export function finalizeMicrovmEnv(
   return env;
 }
 
-/**
- * One line per cloud behavior the local run does NOT reproduce, warned ONCE at
- * boot. Exported for unit testing.
- */
 export function microvmFidelityWarnings(config: MicrovmImageConfig): string[] {
   const image = displayIdent(config.logicalId);
   const out = [
@@ -258,12 +228,6 @@ export function microvmFidelityWarnings(config: MicrovmImageConfig): string[] {
   return out;
 }
 
-/**
- * `cdkl start-microvm <target>` — run AWS Lambda MicroVMs from a CDK app's
- * `AWS::Lambda::MicrovmImage` locally (issue #835): build its Dockerfile once,
- * start `--count` containers, drive each one's hooks in the cloud's order and
- * serve each on its own local front door, until SIGINT / SIGTERM.
- */
 async function localStartMicrovmCommand(
   target: string | undefined,
   options: LocalStartMicrovmOptions,
@@ -279,10 +243,7 @@ async function localStartMicrovmCommand(
   const frontDoors = new Map<LocalMicrovm, RunningMicrovmFrontDoor>();
   const logStops: (() => void)[] = [];
   const exitWatches: ReturnType<typeof watchContainerExit>[] = [];
-  // Containers whose `docker run` returned but are not wrapped in a LocalMicrovm yet.
   const bareContainers = new Set<string>();
-  // The `docker run -d` in flight and its name, so a teardown that starts
-  // before it returns still removes (or can name) the container.
   let runInFlight: Promise<string> | undefined;
   let containerName: string | undefined;
   let artifact: MicrovmCodeArtifact | undefined;
@@ -298,13 +259,11 @@ async function localStartMicrovmCommand(
       try {
         bareContainers.add(await runInFlight);
       } catch {
-        /* docker run failed: no container */
+        /** docker run failed: no container */
       } finally {
         waitingOnRun = false;
       }
     }
-    // Each MicroVM gets its /terminate hook (bounded by its timeout) before
-    // its container is removed; containers never wrapped are removed directly.
     await Promise.allSettled(vms.map((vm) => vm.terminate()));
     for (const vm of vms) bareContainers.delete(vm.containerId);
     await Promise.allSettled([...bareContainers].map((id) => removeContainer(id)));
@@ -318,8 +277,7 @@ async function localStartMicrovmCommand(
     }
     disposeMicrovmCodeArtifact(artifact);
   };
-  // Memoized PROMISE: every caller (a failure path, a signal racing it, the
-  // last control-endpoint terminate) awaits the SAME teardown.
+  // Memoize the promise so every caller awaits the same teardown.
   const teardown = (): Promise<void> => (teardownPromise ??= doTeardown());
 
   await activateWorkloadAwsWiring(options);
@@ -383,13 +341,10 @@ async function localStartMicrovmCommand(
 
   artifact = await resolveMicrovmCodeArtifact(resolved.stack, config);
 
-  // Armed as soon as there is anything on the host to clean up.
   const shutdown = async (signal: StopSignal): Promise<void> => {
     if (shuttingDown) {
-      // A second signal. Abandon ONLY while teardown waits on an in-flight
-      // `docker run`; once it is terminating / removing containers, finish —
-      // exiting would cut short the `docker rm -f` children and leave
-      // credential-bearing containers running.
+      // Abandon on a second signal only while awaiting `docker run`; exiting during removal leaves
+      // containers with credentials.
       if (!waitingOnRun) {
         logger.info(`Received ${signal} again; still terminating the MicroVMs, please wait...`);
         return;
@@ -415,8 +370,8 @@ async function localStartMicrovmCommand(
   const recents = new Map<string, RecentOutput>();
   let allTerminated!: () => void;
   const everyVmTerminated = new Promise<void>((r) => (allTerminated = r));
-  // Only once ALL `--count` MicroVMs exist: while MicroVM i is still in
-  // `docker run`, the earlier ones being terminated is not "every MicroVM".
+  // Require all --count MicroVMs to exist: earlier ones can terminate while a later one is still
+  // in `docker run`.
   const checkAllTerminated = (): void => {
     if (vms.length === options.count && vms.every((v) => v.state() === 'terminated')) {
       allTerminated();
@@ -478,7 +433,6 @@ async function localStartMicrovmCommand(
       const containerId = await runInFlight;
       runInFlight = undefined;
       bareContainers.add(containerId);
-      // A signal while `docker run` was in flight: its teardown removes it.
       if (teardownPromise) return await forever();
       const recent = new RecentOutput();
       recents.set(containerId, recent);
@@ -498,8 +452,6 @@ async function localStartMicrovmCommand(
           ports: hostPorts,
           config,
           timeoutMs: options.timeout,
-          // Its front door stays up answering 503 until the process ends,
-          // as a terminated MicroVM's endpoint stops serving.
           onTerminated: checkAllTerminated,
         },
         { isAlive: async () => !exited }
@@ -562,19 +514,10 @@ async function localStartMicrovmCommand(
 
 export interface CreateLocalStartMicrovmCommandOptions {
   extraStateProviders?: ExtraStateProviders;
-  /** Synthesizes the CDK app in place of the built-in toolkit-lib one. */
   synthesizer?: CdkAppSynthesizer;
-  /** Embed-time branding overrides for a host wrapping this factory. */
   embedConfig?: CdkLocalEmbedConfig;
 }
 
-/**
- * `cdkl start-microvm <target>` — run AWS Lambda MicroVMs from an
- * `AWS::Lambda::MicrovmImage` locally: the code artifact's Dockerfile built
- * once, `--count` containers each driven through `/ready`, `/validate` and
- * `/run`, each behind its own front door (port routing, header stripping and a
- * suspend / resume / terminate control endpoint).
- */
 export function createLocalStartMicrovmCommand(
   opts: CreateLocalStartMicrovmCommandOptions = {}
 ): Command {
@@ -605,11 +548,6 @@ export function createLocalStartMicrovmCommand(
   return cmd;
 }
 
-/**
- * Register the option block `cdkl start-microvm` adds on top of the shared
- * common / app / context helpers. Shared with any host CLI wrapping this
- * factory, so a new `start-microvm`-only flag lands here once. Chainable.
- */
 export function addStartMicrovmSpecificOptions(cmd: Command): Command {
   addAwsEndpointOptions(cmd);
   return cmd

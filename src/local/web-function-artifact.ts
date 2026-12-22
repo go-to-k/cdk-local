@@ -15,66 +15,36 @@ import {
   type BucketDeploymentObjectKeyResolution,
 } from './s3-object-asset.js';
 
-/**
- * A web function revision's code, as `cdkl start-web-function` runs it — seam 1
- * of the two that keep a new code source out of the command (issue #831). Only
- * `planWebFunctionContainer` (web-function-runner) and
- * {@link disposeWebFunctionArtifact} switch on `kind`; the command never reads
- * an artifact's fields. A container-image source becomes a new member here plus
- * one arm in each, and the target resolver, the env and the serve loop stay.
- */
 export type WebFunctionArtifact = WebFunctionZipArtifact | WebFunctionImageArtifact;
 
-/** A zip bundle from `CodeConfig.S3Object`, matched to a file asset in cdk.out. */
 export interface WebFunctionZipArtifact {
   kind: 'zip';
-  /** `RuntimeConfig.Runtime`, looked up in the runtime table by the caller. */
   runtime: string;
-  /** The bundle's package root on the host, bind-mounted read-only. */
   codeDir: string;
-  /** Set when `codeDir` was extracted from a `.zip` asset; the caller removes it. */
   tmpDir?: string;
-  /** The matched asset's manifest key (its source hash), for the boot log. */
   assetHash: string;
 }
 
-/**
- * RESERVED for a container-image `CodeConfig` source. No resolver produces it
- * yet; `planWebFunctionContainer` refuses it with a clear error, so adding the
- * source later is a change to the resolver and that one function's arm, not to
- * the command.
- */
 export interface WebFunctionImageArtifact {
   kind: 'image';
   imageUri: string;
 }
 
-/** The `BuildConfig` of a revision, parsed before any file is touched. */
 export interface WebFunctionCodeConfig {
   runtime: string;
   s3Object: {
     bucket: unknown;
-    /** The asset object key: the literal `Key`, or the selected BucketDeployment source's key. */
     key: string;
     versionId?: string;
-    /** Set when `Key` was `Fn.select(index, <deployment>.objectKeys)` of an `extract: false` deployment. */
     deployment?: { logicalId: string; index: number };
   };
 }
 
-/** The `CodeConfig` keys this version resolves. Anything else fails naming the key. */
 const SUPPORTED_CODE_CONFIG_KEYS: readonly string[] = ['S3Object'];
 
 /**
- * Parse a revision's `BuildConfig` into its runtime and code source. Fails on a
- * `CodeConfig` key cdk-local does not know — naming it, never ignoring it — and
- * on an `S3Object.Key` that is not a literal string (a CDK asset's key always
- * is, so that is a bucket/key from outside this app), with one exception: given
- * the revision's stack `template`, a key of
- * `Fn::Select [i, Fn::GetAtt [<BucketDeployment>, SourceObjectKeys]]` on an
- * `extract: false` deployment resolves to that deployment's i-th source asset
- * key, since the deployment copies that zip unchanged (go-to-k/cdkd#5515).
- * Without `template` such a key fails like any other non-literal one.
+ * An `extract: false` BucketDeployment copies the source zip unchanged, so its i-th source asset
+ * is the bundle.
  */
 export function parseWebFunctionBuildConfig(
   revisionLogicalId: string,
@@ -150,10 +120,6 @@ export function parseWebFunctionBuildConfig(
   };
 }
 
-/**
- * The asset key behind `Fn.select(i, deployment.objectKeys)`, or the refusal
- * naming why that source has no single local bundle.
- */
 function bucketDeploymentSourceKey(
   subject: string,
   r: BucketDeploymentObjectKeyResolution
@@ -196,14 +162,6 @@ function bucketDeploymentSourceKey(
   }
 }
 
-/**
- * Resolve a revision's code to a local artifact. Today: the `S3Object` matched
- * against the stack's cdk.out file assets, its source directory (or an
- * extracted copy of a `.zip` source) ready to bind-mount.
- *
- * An `S3Object` that matches no local asset FAILS naming the bucket and key —
- * cdk-local does not download deployed code for a web function.
- */
 export async function resolveWebFunctionArtifact(
   stack: StackInfo,
   revisionLogicalId: string,
@@ -275,17 +233,12 @@ export async function resolveWebFunctionArtifact(
   };
 }
 
-/**
- * Release what {@link resolveWebFunctionArtifact} created on the host (a zip's
- * extracted temp dir). Idempotent and best-effort; the per-kind knowledge lives
- * here so the command never inspects an artifact's fields.
- */
 export function disposeWebFunctionArtifact(artifact: WebFunctionArtifact | undefined): void {
   if (artifact?.kind !== 'zip' || artifact.tmpDir === undefined) return;
   try {
     if (existsSync(artifact.tmpDir)) rmSync(artifact.tmpDir, { recursive: true, force: true });
   } catch {
-    /* best-effort */
+    /** best-effort */
   }
 }
 
@@ -295,7 +248,6 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-/** A template value for an error line: a literal as itself, an intrinsic as JSON. */
 function describeValue(value: unknown): string {
   if (typeof value === 'string') return displayUntrustedValue(value);
   let json: string | undefined;

@@ -5,75 +5,38 @@ import { StudioEventBus, type StudioTargetKind } from './studio-events.js';
 import { formatAuthority } from '../utils/url-authority.js';
 import { isLoopbackHostname, isWildcardHostname } from '../utils/loopback-host.js';
 
-// Re-exported so this module's existing importers keep their spelling; the
-// ONE implementation, shared with `utils/aws-proxy`, is `utils/loopback-host`
-// (issue go-to-k/cdk-local#666).
 export { isLoopbackHostname, isWildcardHostname };
 
-/** Config for {@link startStudioProxy}. */
 export interface StudioProxyConfig {
-  /** The shared event bus; `invocation` start/end events are emitted onto it. */
   bus: StudioEventBus;
-  /** Serve target id the proxied traffic belongs to. */
   target: string;
-  /** The served target's kind (the timeline row's per-kind affordance). */
   kind: StudioTargetKind;
-  /** Upstream base URL to forward to, e.g. `http://127.0.0.1:51234`. */
   upstream: string;
-  /** Listen host. Defaults to `127.0.0.1` (localhost-only). */
   host?: string;
-  /** Clock (injectable for tests; defaults to `Date.now`). */
   clock?: () => number;
-  /** Per-request id factory (injectable for tests). */
   idFactory?: () => string;
-  /**
-   * Max bytes of each captured request / response body retained for the
-   * timeline (the FULL body is still streamed through untouched — only
-   * the captured copy is bounded). Defaults to 64 KiB.
-   */
   maxCaptureBytes?: number;
 }
 
-/** A running studio capture proxy. */
 export interface RunningStudioProxy {
-  /** The URL the proxy listens on (hand this to the user instead of upstream). */
   url: string;
-  /** The actually-bound port. */
   port: number;
-  /** Stop the proxy and release the port. */
   close: () => Promise<void>;
 }
 
 let proxyIdCounter = 0;
 
 /**
- * Drop the brackets `URL.hostname` keeps around an IPv6 literal (`[::1]`), so
- * the host can be handed to `node:http` / `node:net`.
- *
- * Those two disagree with `URL` about the spelling: `http.request({ host:
- * '[::1]' })` fails with `ENOTFOUND` (it is looked up as a NAME), while `'::1'`
- * connects. {@link isLoopbackHostname} already tolerates the bracketed form —
- * so `--host ::1` on a serve child yields an upstream this proxy ACCEPTS and
- * then 502s every request through, which is the worst of the three outcomes.
- * Bracket-stripping is safe for every other spelling: a dotted IPv4, a name
- * and a bare hextet form carry no brackets to remove.
+ * URL.hostname keeps IPv6 brackets, but node:http / node:net need the bare address (`[::1]` gives
+ * ENOTFOUND).
  */
 function stripHostBrackets(hostname: string): string {
   return hostname.replace(/^\[/, '').replace(/\]$/, '');
 }
 
 /**
- * Rewrite the HOST TOKEN of a wildcard-bound URL to `127.0.0.1`, leaving
- * scheme, userinfo, port, path, query and fragment byte-for-byte (rather than
- * re-serialising the `URL`, which would append a `/` the child never printed).
- *
- * This is string surgery over an authority the WHATWG parser has ALREADY
- * accepted, and the two parsers do not agree on where the authority ends —
- * `\` terminates it for the parser and not for the `[/?#]` scan here, and any
- * future terminator will diverge the same way. So this is deliberately NOT the
- * decision-maker: {@link normalizeLocalUpstream} re-parses whatever comes back
- * and refuses it unless the RESULT is loopback. Returning a wrong string here
- * costs a refusal, never a foreign destination.
+ * Not the decision-maker: this split can disagree with WHATWG (e.g. `\`), so callers must re-parse
+ * and loopback-check the result.
  */
 function rewriteWildcardHostToken(upstream: string): string | undefined {
   const schemeEnd = upstream.indexOf('://');
@@ -91,39 +54,6 @@ function rewriteWildcardHostToken(upstream: string): string | undefined {
   return `${head}${userinfo}127.0.0.1${port}${tail}`;
 }
 
-/**
- * Resolve an upstream URL a serve child named into the URL studio may
- * actually use, or `undefined` when it must be refused (issue #578).
- *
- * A wildcard host is REWRITTEN to `127.0.0.1` (see
- * {@link isWildcardHostname}) and the rewritten URL is what gets adopted as
- * the endpoint and handed to the proxy, so the destination really is
- * loopback rather than merely tolerated. Everything else must already be
- * loopback; a foreign host or an unparseable URL resolves to `undefined`.
- *
- * # The answer is CHECKED, not asserted
- *
- * Whatever string this is about to return — the input verbatim, or the
- * host-token rewrite of {@link rewriteWildcardHostToken} — is re-parsed with
- * `new URL` and its `hostname` must satisfy {@link isLoopbackHostname}. That
- * single post-condition is the whole guarantee, and it is stated over the
- * VALUE HANDED BACK rather than over the value inspected on the way in, so it
- * cannot be outrun by a spelling nobody enumerated.
- *
- * It has to be, because the string surgery and the URL parser disagree about
- * where an authority ends. `http://0.0.0.0\@attacker.example/` parses to host
- * `0.0.0.0` (WHATWG treats `\` as an authority terminator) but the `[/?#]`
- * scan reads `0.0.0.0\@attacker.example` as one authority, so the rewrite
- * lands on the wrong token and produces `http://0.0.0.0\@127.0.0.1/` — which
- * re-parses to host `0.0.0.0`, NOT loopback, and is refused here. Adding `\`
- * to the cut set would close exactly that spelling and leave the next one
- * open; the post-condition closes the shape.
- *
- * Userinfo rides through byte-for-byte on the accepted path
- * (`http://tok@0.0.0.0:51234/` -> `http://tok@127.0.0.1:51234/`) — verified,
- * not assumed, since the post-condition now proves the destination that
- * string actually names.
- */
 export function normalizeLocalUpstream(upstream: string): string | undefined {
   let parsed: URL;
   try {
@@ -135,9 +65,8 @@ export function normalizeLocalUpstream(upstream: string): string | undefined {
     ? rewriteWildcardHostToken(upstream)
     : upstream;
   if (candidate === undefined) return undefined;
-  // The post-condition. A non-wildcard input re-parses to the hostname
-  // already read off `parsed`, so this is the ONLY loopback test the function
-  // needs — one check, over the returned value, on every path.
+  // Only loopback check: must run on the returned string, since the host rewrite can disagree with
+  // the URL parser.
   let confirmed: URL;
   try {
     confirmed = new URL(candidate);
@@ -147,43 +76,12 @@ export function normalizeLocalUpstream(upstream: string): string | undefined {
   return isLoopbackHostname(confirmed.hostname) ? candidate : undefined;
 }
 
-/**
- * Render an UNTRUSTED endpoint string for a human-readable message. The
- * string reached studio from a child's stdout, so it can carry control
- * characters (ANSI escapes, a bare CR) that would forge extra output, and it
- * can be arbitrarily long. Non-printable-ASCII bytes become `?` and the result
- * is length-capped, the same shape `credential-error` applies to a relayed
- * service message.
- */
+/** Input is untrusted child output: strip control chars and cap length before showing it. */
 export function describeEndpointForMessage(value: string): string {
   const flat = value.replace(/[^\x20-\x7e]/g, '?');
   return flat.length > 120 ? `${flat.slice(0, 120)}...` : flat;
 }
 
-/**
- * Start a capturing reverse proxy in front of a studio serve target
- * (decision D4a: because every request to the served port flows through
- * `cdkl studio`, the timeline observes them regardless of source —
- * browser, curl, or the in-UI pad alike).
- *
- * Each HTTP request is forwarded to `upstream` and, in parallel,
- * captured (method / path / headers / bounded body) and emitted as an
- * `invocation` start event; when the upstream response completes, an end
- * event carries the status / headers / bounded body / duration. The full
- * bodies stream through untouched — only the captured copies are bounded.
- * `Upgrade` (WebSocket) requests are bridged raw to the upstream without
- * capture so they keep working.
- *
- * Studio is a control plane over the CLI, so this proxy sits in front of
- * the long-running `cdkl start-api` child the serve manager spawned; it
- * does NOT re-implement any routing — it forwards verbatim.
- *
- * Throws SYNCHRONOUSLY (rather than rejecting) when `upstream` is unparseable
- * or names a non-loopback host (issue #578) — a refusal to attempt the proxy
- * at all, rather than a runtime failure of one. A wildcard bind address
- * (`0.0.0.0` / `::`) is not a refusal: it is rewritten to `127.0.0.1` and
- * forwarded there ({@link normalizeLocalUpstream}).
- */
 export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStudioProxy> {
   const host = config.host ?? '127.0.0.1';
   const clock = config.clock ?? Date.now;
@@ -195,14 +93,7 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
       return `req-${clock()}-${proxyIdCounter}`;
     });
 
-  // Defence in depth (issue #578). The serve manager already resolves a ready
-  // URL before it ever reaches a proxy, but this proxy is the component that
-  // actually forwards the developer's request, so it enforces the same bound
-  // itself: every caller — now and later — has to name a local upstream. A
-  // wildcard BIND address is rewritten to loopback (so the forwarded request
-  // goes to 127.0.0.1, not 0.0.0.0); anything else non-loopback is refused,
-  // which also means the guard cannot be lost by a future call site that
-  // forgets it.
+  // Security: this proxy forwards the developer's requests, so it enforces loopback itself.
   const resolvedUpstream = normalizeLocalUpstream(config.upstream);
   if (resolvedUpstream === undefined) {
     throw new Error(
@@ -221,7 +112,6 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
     const method = clientReq.method ?? 'GET';
     const label = `${method} ${path.split('?')[0]}`;
 
-    // Capture the request body (bounded) while it streams to the upstream.
     const reqBody = boundedCollector(maxCapture);
 
     config.bus.emit('invocation', {
@@ -233,10 +123,7 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
       request: { method, path, headers: { ...clientReq.headers } },
     });
 
-    // Exactly ONE end event per request — whether it ends via the upstream
-    // response, an upstream error, or a client abort. A second terminal
-    // event (e.g. upstream socket erroring AFTER the response started) would
-    // overwrite the real status on the timeline.
+    // Exactly one end event per request; a later error must not overwrite the real status.
     let ended = false;
     const emitEnd = (status: number, response: unknown): void => {
       if (ended) return;
@@ -264,11 +151,8 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
       },
       (upstreamRes) => {
         const respBody = boundedCollector(maxCapture);
-        // Strip hop-by-hop headers before forwarding: `transfer-encoding` /
-        // `connection` describe THIS connection, not the entity, and Node's
-        // client already decoded a chunked body — re-declaring it (or a
-        // stale `content-length`) can hang the client. `content-length` is
-        // end-to-end and kept.
+        // Forwarding hop-by-hop headers like `transfer-encoding` can hang the client;
+        // `content-length` is end-to-end and kept.
         clientRes.writeHead(upstreamRes.statusCode ?? 502, stripHopByHop(upstreamRes.headers));
         upstreamRes.on('data', (chunk: Buffer) => respBody.push(chunk));
         upstreamRes.pipe(clientRes);
@@ -280,11 +164,7 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
           })
         );
         upstreamRes.on('error', () => {
-          // The upstream died mid-response: terminate the client response so
-          // it does not hang half-open (a dangling client socket that the
-          // server's later closeAllConnections would destroy, surfacing as an
-          // unhandled error). pipe() does not auto-close the destination on a
-          // source error, so do it explicitly.
+          // pipe() does not close the destination on a source error; destroy it explicitly.
           if (!clientRes.writableEnded) clientRes.destroy();
           emitEnd(502, 'upstream response stream error');
         });
@@ -299,20 +179,14 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
 
     clientReq.on('data', (chunk: Buffer) => reqBody.push(chunk));
     clientReq.on('error', () => {
-      // The client hung up mid-flight — tear down the upstream and close the
-      // timeline row (499, the "client closed request" convention) so it
-      // does not dangle as pending forever.
       upstreamReq.destroy();
       emitEnd(499, 'client aborted the request');
     });
     clientReq.pipe(upstreamReq);
   });
 
-  // WebSocket / other `Upgrade` requests: bridge the raw socket to the
-  // upstream without capture so they keep working through the proxy.
-  // Hijacked upgrade sockets are detached from the server's request flow,
-  // so track them and destroy them on close() (otherwise a live WebSocket
-  // keeps the server from closing).
+  // Upgraded sockets leave the server's request flow: track and destroy them on close() or the
+  // server never closes.
   const upgradeSockets = new Set<Socket>();
   server.on('upgrade', (req, clientSocket, head) => {
     const sock = clientSocket as Socket;
@@ -341,7 +215,6 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
   });
 }
 
-/** RFC 7230 hop-by-hop headers — never forwarded across a proxy. */
 const HOP_BY_HOP = new Set([
   'connection',
   'keep-alive',
@@ -353,7 +226,6 @@ const HOP_BY_HOP = new Set([
   'upgrade',
 ]);
 
-/** Copy `headers` without the hop-by-hop ones (which describe one connection). */
 function stripHopByHop(
   headers: Record<string, string | string[] | undefined>
 ): Record<string, string | string[] | undefined> {
@@ -364,7 +236,6 @@ function stripHopByHop(
   return out;
 }
 
-/** A bounded byte collector that decodes to a (possibly truncated) utf8 string. */
 function boundedCollector(maxBytes: number): { push: (c: Buffer) => void; text: () => string } {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -392,7 +263,6 @@ function boundedCollector(maxBytes: number): { push: (c: Buffer) => void; text: 
   };
 }
 
-/** Raw-bridge an `Upgrade` request (e.g. WebSocket) to the upstream. */
 function bridgeUpgrade(
   req: IncomingMessage,
   clientSocket: Socket,
@@ -415,8 +285,8 @@ function bridgeUpgrade(
     clientSocket.destroy();
     upstream.destroy();
   };
-  // Tear down BOTH sockets when either errors OR closes — a clean half-open
-  // close (FIN, no error) on one side must not leave the peer dangling.
+  // Tear down both sockets on error or close; a clean FIN on one side must not leave the peer
+  // dangling.
   upstream.on('error', teardown);
   upstream.on('close', teardown);
   clientSocket.on('error', teardown);

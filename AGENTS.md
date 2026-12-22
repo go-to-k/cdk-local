@@ -250,6 +250,14 @@ release-PR rule: [.claude/rules/release-flow.md](.claude/rules/release-flow.md).
   `--delete-branch` trips the `'main' is already used by worktree` fatal, so
   the remote merge lands but local cleanup fails.
 
+- **Keep code comments minimal.** Write one only when a competent engineer,
+  reading the code without it, would make a WRONG change: an external quirk
+  (AWS / CloudFormation / Docker / CDK), a constraint nothing enforces
+  (ordering, sync, concurrency, secrecy, deletion safety), a non-obvious unit
+  or sentinel, a marker a checker reads. One line, two at most. Never restate
+  code, names or types, and never record history, issue / PR numbers, dates,
+  measurements, rejected alternatives, callers or covering tests: that goes in
+  the commit or PR body. Delete such comments around the code you edit.
 - **Always add unit tests for new functionality**: don't wait to be asked.
   `tests/unit/**` mirrors `src/**`. Mock external boundaries (toolkit-lib,
   docker CLI, AWS SDK) with `vi.mock` / `vi.hoisted`.
@@ -351,8 +359,8 @@ release-PR rule: [.claude/rules/release-flow.md](.claude/rules/release-flow.md).
     helper (not inline in `create<Cmd>Command`)? contract test still green?
     cdkd tracking issue filed (cat 2, REQUIRED)?
   - **New public helper / type in `src/local/**`** — exported from
-    `src/internal.ts`? JSDoc names the host-side use case? cdkd tracking issue
-    filed (cat 3, "optional — cdkd decides")?
+    `src/internal.ts`? Host-side use clear from its name or a one-line JSDoc?
+    cdkd tracking issue filed (cat 3, "optional — cdkd decides")?
   - **Behavior change** — cdkd tracking issue filed (cat 4, REQUIRED)?
     migration note in PR body?
 

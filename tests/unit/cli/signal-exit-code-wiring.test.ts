@@ -67,7 +67,7 @@ describe('signal exit codes (#893)', () => {
 
   it('invoke removes its signal listeners only after the finally cleanup', () => {
     const src = read('local-invoke.ts');
-    const fin = src.indexOf('  } finally {\n    // Keep the handlers installed');
+    const fin = src.indexOf('  } finally {\n    await cleanup();\n    if (sigintHandler)');
     expect(fin).toBeGreaterThanOrEqual(0);
     const tail = src.slice(fin);
     const c = tail.indexOf('await cleanup()');

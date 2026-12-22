@@ -3,39 +3,28 @@ import type { ResolvedWebFunction } from './web-function-resolver.js';
 import { displayIdent } from '../utils/ident-display.js';
 import { isIamRoleArn } from '../utils/role-arn.js';
 
-/** The env var a web function server reads its bind address from. */
 export const WEB_FUNCTION_HTTP_ENDPOINT_ENV = 'AWS_LAMBDA_HTTP_ENDPOINT';
 
-/** The `AuthType` cdk-local serves as the cloud does: the app authenticates requests itself. */
 export const APPLICATION_MANAGED_AUTH = 'ApplicationManaged';
 
-/** The `EndpointType` cdk-local reproduces: one endpoint in the function's home region. */
 export const HOME_REGION_ENDPOINT = 'HomeRegion';
 
-/** The parts of a revision's `ServiceConfig` the local run reads. */
 export interface WebFunctionServiceConfig {
-  /** `EnvironmentVariables` when it is an object (its values may still be intrinsics). */
   environmentVariables: Record<string, unknown> | undefined;
-  /** `EnvironmentVariables` is present but not an object (a whole-map intrinsic). */
   environmentUnreadable: boolean;
-  /** `ExecutionRoleArn` as written (a literal ARN or an intrinsic). */
   executionRoleArn: unknown;
-  /** `EgressNetworkConnectorArn`, when set. */
   egressNetworkConnectorArn: unknown;
-  /** `TimeoutSeconds` when a literal number. */
   timeoutSeconds: number | undefined;
-  /** `TelemetryConfig.LoggingConfig.LogGroup` when a literal string. */
   logGroup: string | undefined;
 }
 
-/** Read a revision's `ServiceConfig`. Pure; never throws on a missing or odd shape. */
 export function readWebFunctionServiceConfig(
   revision: ResolvedWebFunction['revision']
 ): WebFunctionServiceConfig {
   const sc = asObject(revision.Properties?.['ServiceConfig']) ?? {};
   const envRaw = sc['EnvironmentVariables'];
   const envObj = asObject(envRaw);
-  // A whole-map intrinsic (`{ "Fn::If": [...] }`) is one key, not a variable named `Fn::If`.
+  // A whole-map intrinsic (e.g. Fn::If) is not a variable named `Fn::If`.
   const envKeys = envObj ? Object.keys(envObj) : [];
   const env =
     envKeys.length === 1 && (envKeys[0] === 'Ref' || envKeys[0]!.startsWith('Fn::'))
@@ -52,16 +41,6 @@ export function readWebFunctionServiceConfig(
   };
 }
 
-/**
- * The revision as the shared Lambda container-env resolver sees it, so a web
- * function gets the SAME env pipeline `cdkl invoke` uses — `--env-vars`
- * overrides keyed by the revision's logical id or construct path,
- * `--from-cfn-stack` intrinsic substitution, `{{resolve:...}}` dynamic
- * references, `--assume-role` / `--profile` / shell credentials and the
- * fallback `AWS_REGION` — rather than a second copy of it.
- * `ServiceConfig.EnvironmentVariables` becomes `Environment.Variables`;
- * nothing else of the view is read for a web function.
- */
 export function buildWebFunctionLambdaView(
   resolved: ResolvedWebFunction,
   config: WebFunctionServiceConfig,
@@ -77,8 +56,8 @@ export function buildWebFunctionLambdaView(
         ...(config.environmentVariables !== undefined && {
           Environment: { Variables: config.environmentVariables },
         }),
-        // So a bare --assume-role resolves the GetAtt / Ref CDK always
-        // synthesizes here against the loaded state.
+        // Role lets a bare --assume-role resolve an intrinsic ExecutionRoleArn from deployed
+        // state.
         ...(config.executionRoleArn !== undefined && { Role: config.executionRoleArn }),
       },
       ...(resolved.revision.Metadata !== undefined && { Metadata: resolved.revision.Metadata }),
@@ -88,20 +67,11 @@ export function buildWebFunctionLambdaView(
     layers: [],
     runtime,
     handler: '',
-    // The bundle is mounted by the container plan, never by this view.
     codePath: null,
     architecture: 'arm64',
   };
 }
 
-/**
- * The `--assume-role` value to hand the shared resolver. A bare
- * `--assume-role` resolves the revision's own `ExecutionRoleArn` when that is a
- * literal role ARN; an intrinsic one (what CDK synthesizes) passes the bare
- * form through, where the resolver reads it from the view's `Role` against the
- * state-source flag's deployed state (`resolveTemplateRoleArnFromState`), and
- * without state warns that the ARN must be given explicitly.
- */
 export function webFunctionAssumeRole(
   assumeRole: string | boolean | undefined,
   config: WebFunctionServiceConfig
@@ -113,11 +83,8 @@ export function webFunctionAssumeRole(
 }
 
 /**
- * Turn the shared resolver's Lambda container env into a web function's: drop
- * the event-invoke variables a web function runtime does not define, name the
- * function, and set `AWS_LAMBDA_HTTP_ENDPOINT` LAST — the published port
- * depends on it, so a declared value cannot move the server. Returns the env
- * and whether a declared `AWS_LAMBDA_HTTP_ENDPOINT` was replaced.
+ * AWS_LAMBDA_HTTP_ENDPOINT is set last: a declared value must not move the server off the
+ * published port.
  */
 export function finalizeWebFunctionEnv(
   lambdaEnv: Readonly<Record<string, string>>,
@@ -142,10 +109,6 @@ export function finalizeWebFunctionEnv(
   return { env, replacedHttpEndpoint };
 }
 
-/**
- * One line per cloud behavior the local serve does NOT reproduce for this
- * revision, for the caller to warn ONCE at boot. None of them fails the run.
- */
 export function webFunctionFidelityWarnings(
   resolved: ResolvedWebFunction,
   config: WebFunctionServiceConfig

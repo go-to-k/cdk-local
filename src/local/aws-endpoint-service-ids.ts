@@ -1,16 +1,5 @@
-// The endpoint service ids the AWS SDKs read from `AWS_ENDPOINT_URL_<ID>`:
-// each AWS service's `serviceId`, uppercased, spaces as underscores
-// (`Secrets Manager` -> `SECRETS_MANAGER`). A `"real-aws"` exception on any
-// other suffix routes nothing, so `validateAwsEmulatorEnvVars` refuses it.
-//
-// Pinned, not derived: the installed `@aws-sdk/client-*` packages cover only
-// the services cdk-local itself calls. Source: the `metadata.serviceId` of
-// every `service-2.json` in the AWS SDK service models (botocore data, AWS CLI
-// v2 2.38.4). Regenerate from a newer model set when AWS adds a service;
-// `tests/unit/local/aws-endpoint-service-ids.test.ts` fences the list against
-// every installed SDK client's own `serviceId`.
+// Pinned from botocore `serviceId`s: the installed SDK clients cover only some services.
 
-/** Every AWS SDK endpoint service id (the `AWS_ENDPOINT_URL_<ID>` suffix). */
 export const AWS_ENDPOINT_SERVICE_IDS: ReadonlySet<string> = new Set([
   'ACCESSANALYZER',
   'ACCOUNT',

@@ -1,124 +1,21 @@
-/**
- * AWS API Gateway VTL (Velocity Template Language) evaluator — hand-rolled
- * minimal subset for `cdkl start-api`'s REST v1 non-AWS_PROXY
- * integrations (#457).
- *
- * Background
- * ----------
- *
- * AWS API Gateway uses VTL to map between HTTP request / response shapes
- * and integration backend (Lambda non-proxy / HTTP / MOCK / AWS service)
- * request / response shapes. The full VTL spec is large; AWS API Gateway
- * exposes a SUBSET plus three AWS-specific built-in variables (`$input`,
- * `$context`, `$util`). cdk-local implements the SUBSET that real CDK apps
- * use in practice — anything outside it surfaces a clear error rather
- * than silently producing wrong output. See the
- * `VtlEvaluationError.message` field for the exact name when something
- * is unsupported.
- *
- * Supported VTL features
- * ----------------------
- *
- *   - Variable references: `$var` / `${var}` / `$obj.field` /
- *     `$obj.field.subField` (Velocity property notation).
- *   - Method calls on built-ins: `$input.body` / `$input.json('$.path')` /
- *     `$input.path('$.path')` / `$input.params()` / `$input.params('name')` /
- *     `$input.params('header')` / `$context.*` / `$util.escapeJavaScript(x)` /
- *     `$util.base64Encode(x)` / `$util.base64Decode(x)` / `$util.urlEncode(x)` /
- *     `$util.urlDecode(x)` / `$util.parseJson(x)`.
- *   - `#set($var = expr)` directives.
- *   - `#if(cond) ... #elseif(cond) ... #else ... #end` blocks.
- *   - `#foreach($x in $list) ... #end` loops.
- *   - String / number / boolean / null literals: `"text"`, `'text'`, `42`,
- *     `3.14`, `true`, `false`, `null`.
- *   - Logical operators: `&&`, `||`, `!`.
- *   - Comparison operators: `==`, `!=`, `<`, `<=`, `>`, `>=`.
- *   - Implicit string concatenation (literal text + interpolated `$var`).
- *
- * NOT supported (intentionally)
- * -----------------------------
- *
- *   - User-defined macros (`#macro`).
- *   - `#parse` / `#include`.
- *   - Velocity's arithmetic operators (`+ - * /`) outside literal concat.
- *   - Range operator (`[1..5]`).
- *   - `$velocityCount` and other Velocity context built-ins.
- *
- * AWS API Gateway-specific bindings
- * ---------------------------------
- *
- *   `$input.body` — the raw request body as a string.
- *   `$input.json('$.path.to.field')` — JSONPath against the body,
- *     returned as a JSON-stringified value (so primitives are JSON-quoted).
- *   `$input.path('$.path.to.field')` — JSONPath against the body, returned
- *     as the native value (primitives unquoted).
- *   `$input.params()` — `{header: {...}, querystring: {...}, path: {...}}`.
- *   `$input.params('name')` — order: path > query > header (deployed
- *     behavior; AWS docs).
- *   `$input.params('header').<name>` — header lookup.
- *   `$input.params('querystring').<name>` — querystring lookup.
- *   `$input.params('path').<name>` — path-parameter lookup.
- *
- *   `$context.requestId` — synthesized per request.
- *   `$context.identity.sourceIp` — request client IP.
- *   `$context.identity.userAgent` — request user agent.
- *   `$context.httpMethod` — request method.
- *   `$context.resourcePath` — the route's pathPattern.
- *   `$context.stage` — the route's stage name (`$default` if no stage).
- *
- *   `$util.escapeJavaScript(s)` — escape `\`, `'`, `"`, `\n`, `\r`, `\t`
- *     for embedding inside a JavaScript string literal.
- *   `$util.base64Encode(s)` — base64 (no padding stripped).
- *   `$util.base64Decode(s)` — UTF-8 decode of base64.
- *   `$util.urlEncode(s)` / `$util.urlDecode(s)` — RFC 3986 encoding.
- *   `$util.parseJson(s)` — `JSON.parse(s)`.
- *
- * Mismatches between cdk-local's evaluator and AWS-deployed VTL surface as
- * `VtlEvaluationError`. Spurious whitespace / formatting differences are
- * acceptable and not in the contract.
- */
-
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { getEmbedConfig } from './embed-config.js';
 
-/**
- * Bindings available to a VTL template evaluation. Built up by
- * `buildVtlContext` from an `HttpRequestSnapshot` + `MatchedRouteContext`.
- */
 export interface VtlContext {
-  /** `$input` — the request body + parameter accessor. */
   input: VtlInput;
-  /** `$context` — request metadata (requestId, identity, etc.). */
   context: VtlRequestContext;
-  /**
-   * `$util` — utility functions (escape, base64, URL encoding, JSON parse).
-   * The `util` reference is shared across templates; pure-functional, no
-   * shared state.
-   */
   util: VtlUtil;
-  /**
-   * Additional bindings for response-side templates. The Lambda integration
-   * type binds `$inputRoot` to the parsed return value (AWS docs convention
-   * for response mapping templates).
-   */
   inputRoot?: unknown;
 }
 
-/** `$input` binding — request body + parameter accessor. */
 export interface VtlInput {
-  /** Raw request body as a string. */
   body: string;
-  /** Parsed JSON of `body` (computed lazily — read-only here). */
   jsonBody: unknown;
-  /** Header map (single-value form; comma-joined when AWS emits multi-value). */
   headers: Record<string, string>;
-  /** Query-string map (single-value form). */
   querystring: Record<string, string>;
-  /** Path-parameter map. */
   path: Record<string, string>;
 }
 
-/** `$context` binding — synthesized per request. */
 export interface VtlRequestContext {
   requestId: string;
   httpMethod: string;
@@ -130,7 +27,6 @@ export interface VtlRequestContext {
   };
 }
 
-/** `$util` binding — built-in functions. */
 export interface VtlUtil {
   escapeJavaScript(input: unknown): string;
   base64Encode(input: unknown): string;
@@ -140,7 +36,6 @@ export interface VtlUtil {
   parseJson(input: unknown): unknown;
 }
 
-/** Error thrown when a template references an unsupported VTL feature. */
 export class VtlEvaluationError extends Error {
   constructor(message: string) {
     super(message);
@@ -149,7 +44,6 @@ export class VtlEvaluationError extends Error {
   }
 }
 
-/** Built-in `$util` implementation. */
 export function buildDefaultUtil(): VtlUtil {
   const coerce = (v: unknown): string => {
     if (v == null) return '';
@@ -157,19 +51,9 @@ export function buildDefaultUtil(): VtlUtil {
     if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') {
       return String(v);
     }
-    // Object / array — JSON-stringify to avoid the `[object Object]` trap.
     try {
-      // `?? ''` is load-bearing, not defensive: `JSON.stringify` RETURNS
-      // `undefined` (it does not throw) for a function, a symbol, or an
-      // object whose `toJSON` yields undefined, and TypeScript hides that
-      // because `JSON.stringify(unknown)` selects the `any` overload. All
-      // three are reachable from a template -- `$input.json` / `$input.path`
-      // / `$input.params` are own-property FUNCTIONS on the object
-      // `buildVtlInput` returns, so `$util.parseJson($input.params)` (the
-      // call parens forgotten) hands one straight in. Without the coalesce
-      // this returns `undefined` and every `.length` / `.replace` on the
-      // result throws a TypeError, escaping as something other than the
-      // `VtlEvaluationError` a host is documented to be able to `instanceof`.
+      // `?? ''` is required: JSON.stringify returns undefined, without throwing, for functions and
+      // symbols.
       return JSON.stringify(v) ?? '';
     } catch {
       return '';
@@ -177,10 +61,7 @@ export function buildDefaultUtil(): VtlUtil {
   };
   return {
     escapeJavaScript(input) {
-      // Mirror AWS API Gateway behavior: escape backslash, single + double
-      // quote, and common control chars. Forward slash is NOT escaped
-      // (mismatches some online references; AWS-deployed behavior is the
-      // arbiter).
+      // API Gateway does not escape forward slash here.
       return coerce(input)
         .replace(/\\/g, '\\\\')
         .replace(/"/g, '\\"')
@@ -210,34 +91,8 @@ export function buildDefaultUtil(): VtlUtil {
       try {
         return JSON.parse(s);
       } catch (err) {
-        // NEVER interpolate the parser's own message here. V8 embeds a
-        // ~10-character prefix of the PARSED INPUT in `SyntaxError.message`
-        // (`Unexpected token 'h', "hunter2-my"... is not valid JSON`), and it
-        // appends `...` only past that window -- so a SHORT input is quoted
-        // in FULL rather than truncated. Under `start-api` the argument of
-        // `$util.parseJson(...)` is routinely `$input.body`, the incoming
-        // HTTP REQUEST BODY, which on a login endpoint carries the caller's
-        // password. The echo does not stop at the terminal either:
-        // `vtlFailure` in `rest-v1-integrations.ts` copies this message into
-        // the 502 RESPONSE BODY, sending the prefix back over the wire to
-        // whoever sent the request. Reported against the cdkd host as
-        // go-to-k/cdkd#2203.
-        //
-        // `err.name` is input-independent and safe as a discriminator, and
-        // the argument's LENGTH is reported because it is the one property of
-        // the input a developer can act on without being shown it. Note the
-        // length is that of the COERCED string, and `coerce` answers `''` for
-        // two different kinds of value: one `JSON.stringify` THROWS on (a
-        // circular object) and one it RETURNS `undefined` for (a function, a
-        // symbol, a `toJSON` yielding undefined). So a reported length of 0
-        // means "nothing was there to parse" and NOT necessarily "the caller
-        // sent an empty body". The count is in UTF-16 code units, unlike the
-        // sibling message in `rie-client.ts`, which counts BYTES.
-        //
-        // `'unknown'` rather than `'SyntaxError'` on the non-Error arm: that
-        // arm is unreachable today (this `JSON.parse` takes no reviver, so V8
-        // throws only a SyntaxError), and naming a class the throw was not
-        // would become a lie the moment it turns reachable.
+        // Never include the parser's message: V8 quotes the input (often a request body with
+        // passwords), and it reaches the 502 response.
         const kind = err instanceof Error ? err.name : 'unknown';
         throw new VtlEvaluationError(
           `$util.parseJson: the argument is not valid JSON (${kind}; argument length ${s.length}). ` +
@@ -249,28 +104,12 @@ export function buildDefaultUtil(): VtlUtil {
   };
 }
 
-/**
- * Public entry point — evaluate a VTL template against a context and
- * return the rendered string. Throws {@link VtlEvaluationError} on any
- * unsupported syntax or runtime failure.
- *
- * Empty / undefined templates short-circuit to an empty string, matching
- * AWS API Gateway behavior when `RequestTemplates` / `ResponseTemplates`
- * is absent for the selected content type.
- */
 export function evaluateVtl(template: string | undefined, ctx: VtlContext): string {
   if (template === undefined || template.length === 0) return '';
   const evaluator = new VtlEvaluator(ctx);
   return evaluator.evaluate(template);
 }
 
-// ===================== Internal implementation ============================
-
-/**
- * Stateful evaluator. Tokenizes + parses + renders in one pass — minimal
- * subset, so a recursive-descent walk over the template suffices. Tracks
- * a per-template scope chain for `#set` and `#foreach` bindings.
- */
 class VtlEvaluator {
   private readonly ctx: VtlContext;
   private readonly scopes: Array<Map<string, unknown>>;
@@ -286,16 +125,6 @@ class VtlEvaluator {
     return this.output.join('');
   }
 
-  /**
-   * Render a block — walks the template, interpolating `${var}` /
-   * `$var.field.method(args)` and handling `#set` / `#if` / `#foreach`
-   * directives.
-   *
-   * The walk is line-aware for directives: every `#directive` MUST start
-   * a line (after whitespace) per Velocity convention, but for ergonomics
-   * we also accept directives at the start of the template. Inline `$var`
-   * references are handled anywhere.
-   */
   private renderBlock(block: string): void {
     let i = 0;
     while (i < block.length) {
@@ -312,7 +141,6 @@ class VtlEvaluator {
         }
       }
       if (ch === '\\' && i + 1 < block.length && block[i + 1] === '$') {
-        // Escaped `\$` — emit literal `$`.
         this.output.push('$');
         i += 2;
         continue;
@@ -323,19 +151,13 @@ class VtlEvaluator {
   }
 
   private isDirectiveStart(block: string, i: number): boolean {
-    // `#` must be followed by an alpha (or `*` for comments — unsupported).
     if (i + 1 >= block.length) return false;
     const next = block[i + 1];
-    if (next === '#') return true; // single-line comment `##`
+    if (next === '#') return true;
     return next !== undefined && /[a-zA-Z]/.test(next);
   }
 
-  /**
-   * Handle one directive (`#set`, `#if`, `#foreach`, etc.) — returns the
-   * NEW index in `block` (i.e. how far we consumed past the directive).
-   */
   private handleDirective(block: string, start: number): number {
-    // Single-line `##` comment.
     if (block[start + 1] === '#') {
       const eol = block.indexOf('\n', start);
       return eol === -1 ? block.length : eol + 1;
@@ -359,9 +181,6 @@ class VtlEvaluator {
       case 'else':
       case 'elseif':
       case 'end':
-        // Bare `#else` / `#elseif` / `#end` outside their parent — caller
-        // already consumed these via `consumeUntilEnd`. If we see them
-        // here it's a template-author error.
         throw new VtlEvaluationError(`Unexpected #${name} outside of a #if / #foreach block`);
       default:
         throw new VtlEvaluationError(
@@ -370,9 +189,6 @@ class VtlEvaluator {
     }
   }
 
-  /**
-   * `#set($var = expression)` — assigns to the innermost scope.
-   */
   private handleSetDirective(block: string, after: number): number {
     const { args, end } = this.readParenArgs(block, after);
     const eq = args.indexOf('=');
@@ -392,16 +208,11 @@ class VtlEvaluator {
     return this.skipDirectiveTrailingNewline(block, end);
   }
 
-  /**
-   * `#if (cond) ... #elseif (cond) ... #else ... #end`. Renders the
-   * first true branch only; the rest are skipped (their text NOT emitted).
-   */
   private handleIfDirective(block: string, after: number): number {
     const { args: condExpr, end } = this.readParenArgs(block, after);
     let rendered = false;
     let renderedAny = false;
 
-    // Find the matching #end (with #else / #elseif handling).
     const branches: Array<{ condition: string | null; bodyStart: number; bodyEnd: number }> = [
       {
         condition: condExpr,
@@ -433,7 +244,6 @@ class VtlEvaluator {
         if (depth === 0) {
           branches[branches.length - 1]!.bodyEnd = cursor;
           const endIdx = this.skipDirectiveTrailingNewline(block, tagAfter);
-          // Render the first true branch.
           for (const branch of branches) {
             if (rendered) break;
             const truthy: boolean =
@@ -474,9 +284,6 @@ class VtlEvaluator {
     throw new VtlEvaluationError('#if without matching #end');
   }
 
-  /**
-   * `#foreach($x in $list) ... #end` — iterates a list / object's values.
-   */
   private handleForeachDirective(block: string, after: number): number {
     const { args, end } = this.readParenArgs(block, after);
     const m = /^\s*\$([a-zA-Z_][a-zA-Z_0-9]*)\s+in\s+(.+)$/.exec(args);
@@ -529,7 +336,6 @@ class VtlEvaluator {
     throw new VtlEvaluationError('#foreach without matching #end');
   }
 
-  /** Convert a value into an iterable sequence for `#foreach`. */
   private coerceToIterable(value: unknown): unknown[] {
     if (Array.isArray(value)) return value;
     if (value && typeof value === 'object') return Object.values(value as Record<string, unknown>);
@@ -537,12 +343,6 @@ class VtlEvaluator {
     return [value];
   }
 
-  /**
-   * Skip whitespace and a single trailing newline immediately after a
-   * directive — matches Velocity's "directive eats its own newline"
-   * convention. Without this rule, every `#set(...)` line in a template
-   * would leave a blank line in the output.
-   */
   private skipDirectiveTrailingNewline(block: string, after: number): number {
     let i = after;
     while (i < block.length && (block[i] === ' ' || block[i] === '\t')) i++;
@@ -551,11 +351,6 @@ class VtlEvaluator {
     return i;
   }
 
-  /**
-   * Read `(...)` arguments after a directive name. Returns the inner
-   * string + the index AFTER the closing paren. Handles nested parens
-   * inside string literals / method calls.
-   */
   private readParenArgs(block: string, after: number): { args: string; end: number } {
     let i = after;
     while (i < block.length && (block[i] === ' ' || block[i] === '\t')) i++;
@@ -593,11 +388,6 @@ class VtlEvaluator {
     return { args: block.slice(start, i), end: i + 1 };
   }
 
-  /**
-   * Handle a `$var` / `${var}` / `$obj.field.method(args)` reference.
-   * Returns the number of characters consumed (0 if not a reference —
-   * caller emits the literal `$`).
-   */
   private handleVariable(block: string, start: number): number {
     const m = /^\$(\{[^}]+\}|[a-zA-Z_][a-zA-Z_0-9]*(?:\.[a-zA-Z_][a-zA-Z_0-9]*)*)/.exec(
       block.slice(start)
@@ -607,8 +397,6 @@ class VtlEvaluator {
     const refStr = ref.startsWith('{') ? ref.slice(1, -1) : ref;
     let consumed = m[0].length;
 
-    // After the chain, look for method call `(...)`. Repeat to chain
-    // method calls (e.g. `$input.params('querystring').name`).
     let value = this.resolveReference(refStr);
     let pos = start + consumed;
     while (pos < block.length) {
@@ -617,8 +405,6 @@ class VtlEvaluator {
         value = this.callValueAsMethod(value, args, refStr);
         consumed = end - start;
         pos = end;
-        // After a method call, allow a trailing `.field` chain like
-        // `$input.params('querystring').name`.
         if (pos < block.length && block[pos] === '.') {
           const tailMatch = /^\.([a-zA-Z_][a-zA-Z_0-9]*)/.exec(block.slice(pos));
           if (tailMatch) {
@@ -638,11 +424,6 @@ class VtlEvaluator {
     return consumed;
   }
 
-  /**
-   * Resolve a dotted reference path against context + scopes. The first
-   * segment is matched against built-in roots (`input` / `context` / `util`
-   * / `inputRoot`) and the scope chain in order.
-   */
   private resolveReference(path: string): unknown {
     const parts = path.split('.');
     const first = parts[0]!;
@@ -653,7 +434,6 @@ class VtlEvaluator {
     else if (first === 'util') base = this.ctx.util;
     else if (first === 'inputRoot') base = this.ctx.inputRoot;
     else {
-      // Walk scope chain from innermost outward.
       let found = false;
       for (let i = this.scopes.length - 1; i >= 0; i--) {
         const scope = this.scopes[i]!;
@@ -664,17 +444,12 @@ class VtlEvaluator {
         }
       }
       if (!found) {
-        // Unknown variable returns `null` (Velocity convention — silent).
         return null;
       }
     }
     return rest.reduce<unknown>((acc, seg) => lookupField(acc, seg), base);
   }
 
-  /**
-   * Invoke a value as a method — used after a `$ref(args)` shape. The
-   * value must be a function or a special-cased built-in.
-   */
   private callValueAsMethod(value: unknown, argsRaw: string, refPath: string): unknown {
     if (typeof value !== 'function') {
       throw new VtlEvaluationError(
@@ -686,11 +461,6 @@ class VtlEvaluator {
     return fn(...args);
   }
 
-  /**
-   * Parse a comma-separated argument list — recursively evaluates each
-   * expression. Handles string literals, numbers, booleans, and nested
-   * `$var` refs.
-   */
   private parseArgList(raw: string): unknown[] {
     const trimmed = raw.trim();
     if (trimmed.length === 0) return [];
@@ -723,10 +493,6 @@ class VtlEvaluator {
     return parts.map((p) => this.evaluateExpression(p.trim()));
   }
 
-  /**
-   * Evaluate a sub-expression (string literal / number / boolean / null /
-   * `$ref` / `$ref.field`). Tiny grammar — no arithmetic operators.
-   */
   private evaluateExpression(expr: string): unknown {
     const trimmed = expr.trim();
     if (trimmed.length === 0) return null;
@@ -735,7 +501,6 @@ class VtlEvaluator {
     if (trimmed === 'false') return false;
     if (trimmed === 'null') return null;
 
-    // String literal — single or double quotes.
     if (
       (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
       (trimmed.startsWith("'") && trimmed.endsWith("'"))
@@ -743,15 +508,11 @@ class VtlEvaluator {
       return this.unescapeStringLiteral(trimmed.slice(1, -1));
     }
 
-    // Number literal.
     if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
       return Number(trimmed);
     }
 
-    // Variable reference (potentially with method call). Reuse the
-    // variable handler by reading the whole thing.
     if (trimmed.startsWith('$')) {
-      // Strip optional `${...}` wrapping.
       const refMatch = /^\$(\{[^}]+\}|[a-zA-Z_][a-zA-Z_0-9]*(?:\.[a-zA-Z_][a-zA-Z_0-9]*)*)$/.exec(
         trimmed
       );
@@ -760,7 +521,6 @@ class VtlEvaluator {
         const refPath = refStr.startsWith('{') ? refStr.slice(1, -1) : refStr;
         return this.resolveReference(refPath);
       }
-      // Has trailing `(args)` — call the reference.
       const callMatch = /^\$([a-zA-Z_][a-zA-Z_0-9]*(?:\.[a-zA-Z_][a-zA-Z_0-9]*)*)\((.*)\)$/.exec(
         trimmed
       );
@@ -786,13 +546,8 @@ class VtlEvaluator {
       .replace(/\\'/g, "'");
   }
 
-  /**
-   * Evaluate a `#if` / `#elseif` condition expression. Supports `&&`,
-   * `||`, `!`, comparison ops, and bare value tests (truthy/falsy).
-   */
   private evaluateCondition(expr: string): boolean {
     const trimmed = expr.trim();
-    // Tokenize at top-level `&&` / `||`.
     const orParts = splitTopLevel(trimmed, '||');
     if (orParts.length > 1) {
       return orParts.some((p) => this.evaluateCondition(p));
@@ -804,11 +559,9 @@ class VtlEvaluator {
     if (trimmed.startsWith('!')) {
       return !this.evaluateCondition(trimmed.slice(1).trim());
     }
-    // Parenthesised expression.
     if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
       return this.evaluateCondition(trimmed.slice(1, -1));
     }
-    // Comparison operators.
     for (const op of ['==', '!=', '<=', '>=', '<', '>'] as const) {
       const parts = splitTopLevel(trimmed, op);
       if (parts.length === 2) {
@@ -817,16 +570,10 @@ class VtlEvaluator {
         return compareValues(lhs, rhs, op);
       }
     }
-    // Bare value test — truthy unless null / false / empty string / 0.
     const value = this.evaluateExpression(trimmed);
     return isTruthy(value);
   }
 
-  /**
-   * Convert a value to its template output form. Mirrors Velocity's
-   * `toString` convention: `null` → empty string; objects → JSON; numbers
-   * / booleans → standard.
-   */
   private stringifyForOutput(value: unknown): string {
     if (value === null || value === undefined) return '';
     if (typeof value === 'string') return value;
@@ -835,18 +582,11 @@ class VtlEvaluator {
   }
 }
 
-// ===================== Helpers ============================================
-
-/**
- * Look up `field` on `obj`. Returns `null` for missing fields (Velocity
- * silent-undefined convention).
- */
 function lookupField(obj: unknown, field: string): unknown {
   if (obj == null) return null;
   if (typeof obj === 'object') {
     const rec = obj as Record<string, unknown>;
     if (Object.prototype.hasOwnProperty.call(rec, field)) return rec[field];
-    // Allow camelCase / dot-style lookups against AWS-shape contexts.
     return null;
   }
   return null;
@@ -890,7 +630,6 @@ function compareValues(
 ): boolean {
   if (op === '==') return looseEqual(lhs, rhs);
   if (op === '!=') return !looseEqual(lhs, rhs);
-  // Number / string comparison — coerce strings to numbers when possible.
   const a = typeof lhs === 'number' ? lhs : Number(lhs);
   const b = typeof rhs === 'number' ? rhs : Number(rhs);
   if (Number.isFinite(a) && Number.isFinite(b)) {
@@ -919,23 +658,7 @@ function compareValues(
   }
 }
 
-/**
- * `==` / `!=` semantics for the VTL evaluator. Mirrors Apache Velocity's
- * lenient equality: same-type primitives compare via `===`; nested objects
- * / arrays compare structurally via canonical JSON; cross-type pairs (the
- * common case in AWS API Gateway templates, e.g. `#if($x == "true")` where
- * `$x` is a boolean from `$input.json('$.flag')`) fall back to comparing
- * each side coerced through {@link safeStringify}. The cross-type fall-back
- * is what Velocity itself does in this context, NOT JavaScript's
- * `==` operator (which has its own well-known foot-guns around `null` /
- * `undefined` / `NaN`). See the Velocity reference for the canonical
- * semantics: <https://velocity.apache.org/engine/2.0/vtl-reference.html#a3.4.4.RelationalOperators>
- * (look for the "Equivalent" / "Not Equivalent" rows).
- *
- * Both `null` and `undefined` collapse to a single sentinel — two
- * unset variables are considered equal. This matches Velocity's lenient
- * `null` handling (Issue (#507) item 8).
- */
+/** Velocity equality, not JS `==`: null equals undefined; cross-type pairs compare as strings. */
 function looseEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (a == null || b == null) return a == null && b == null;
@@ -943,10 +666,6 @@ function looseEqual(a: unknown, b: unknown): boolean {
     if (typeof a === 'object') return JSON.stringify(a) === JSON.stringify(b);
     return false;
   }
-  // Cross-type compare: AWS templates often write `$x == "true"` where
-  // `$x` is a boolean; fall back to string compare. Use a defensive
-  // stringifier that JSON-encodes objects rather than the default
-  // `[object Object]` trap.
   return safeStringify(a) === safeStringify(b);
 }
 
@@ -955,8 +674,6 @@ function safeStringify(v: unknown): string {
   if (typeof v === 'string') return v;
   if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return String(v);
   try {
-    // See `coerce` above: `JSON.stringify` RETURNS `undefined` for a
-    // function / symbol / `toJSON`-returning-undefined rather than throwing.
     return JSON.stringify(v) ?? '';
   } catch {
     return '';
@@ -973,36 +690,6 @@ function isTruthy(v: unknown): boolean {
   return true;
 }
 
-/**
- * Build a `VtlInput` binding from an HTTP request snapshot + matched
- * route context. `$input` exposes the body + parameter accessors used by
- * AWS API Gateway's VTL templates.
- *
- * `params()` returns the union of header / querystring / path maps;
- * `params(name)` resolves first against path, then querystring, then
- * header (matches AWS-deployed precedence).
- *
- * `json(jsonPath)` returns a JSON-stringified slice of the parsed body;
- * `path(jsonPath)` returns the raw native value (primitives unquoted).
- *
- * Case-sensitivity contract (Issue (#507) item 5; mirrored on the write
- * side by `rest-v1-integrations.ts` `resolveRequestParameterValue` /
- * `applyRequestParameters`):
- *
- *   - `$input.params('<name>')` resolves PATH (case-sensitive) →
- *     QUERYSTRING (case-sensitive, last-wins on duplicates) → HEADER
- *     (case-insensitive — first the input's pre-lowercased map, then a
- *     last-resort case-insensitive scan; multi-value duplicates are
- *     comma-joined by the http-server before reaching VTL).
- *   - `$input.params('header')` / `$input.params('querystring')` /
- *     `$input.params('path')` return the raw category maps without
- *     case-folding the keys further.
- *
- * JSONPath support is minimal: supports `$` (root), `$.field`,
- * `$.field.subField`, `$.array[0]`. AWS supports more (filter
- * expressions, recursive descent); cdk-local surfaces a clear error on
- * unsupported expressions rather than silently producing wrong output.
- */
 export function buildVtlInput(
   body: string,
   headers: Record<string, string>,
@@ -1027,18 +714,7 @@ export function buildVtlInput(
       }
     }
     if (jsonBodyParseError && opts?.throwOnParseError) {
-      // Issue (#507) item 7: `$input.json(...)` against a non-JSON body
-      // surfaces a `VtlEvaluationError` (AWS API Gateway returns
-      // 400 + `{"message": "Invalid JSON request body"}` here; cdk-local's
-      // dispatcher catches the error and returns 502 + the template + reason
-      // in the body, which is the closest local approximation given that
-      // the existing dispatch path treats every VtlEvaluationError as a
-      // template-failure 502 — see `vtlFailure` in
-      // `rest-v1-integrations.ts`). `$input.path(...)` keeps the pre-fix
-      // null-on-parse-failure behavior because it returns a native value
-      // and consumers (e.g. `#if(!$input.path('$.x'))`) often expect that
-      // shape; `$input.json(...)` is the documented entry point for
-      // JSON-stringified slices and AWS only fails THIS surface.
+      // Only $input.json throws on a non-JSON body; $input.path deliberately yields null.
       throw new VtlEvaluationError(
         '$input.json(...) cannot be evaluated: request body is not valid JSON. ' +
           'On AWS API Gateway this surface returns HTTP 400 with {"message":"Invalid JSON request body"}; ' +
@@ -1047,20 +723,15 @@ export function buildVtlInput(
     }
     return jsonBodyCache;
   }
-  // `$input.json('$.path')` — JSON-stringified. Throws VtlEvaluationError
-  // when the body is non-empty and not valid JSON (Issue (#507) item 7).
   function jsonFn(...args: unknown[]): string {
     const expr = args.length > 0 ? String(args[0]) : '$';
     const val = applyJsonPath(lazyJson({ throwOnParseError: true }), expr);
     return JSON.stringify(val ?? null);
   }
-  // `$input.path('$.path')` — native value. Returns `null` when the body
-  // is not valid JSON (matches AWS's lenient native-path semantics).
   function pathFn(...args: unknown[]): unknown {
     const expr = args.length > 0 ? String(args[0]) : '$';
     return applyJsonPath(lazyJson(), expr);
   }
-  // `$input.params()` / `$input.params('name')`.
   function paramsFn(...args: unknown[]): unknown {
     if (args.length === 0) {
       return { header: headers, querystring, path: pathParams };
@@ -1069,11 +740,9 @@ export function buildVtlInput(
     if (arg === 'header') return headers;
     if (arg === 'querystring') return querystring;
     if (arg === 'path') return pathParams;
-    // params('<name>') — AWS precedence: path, querystring, header.
     if (Object.prototype.hasOwnProperty.call(pathParams, arg)) return pathParams[arg];
     if (Object.prototype.hasOwnProperty.call(querystring, arg)) return querystring[arg];
     if (Object.prototype.hasOwnProperty.call(headers, arg)) return headers[arg];
-    // Case-insensitive header lookup as a last resort.
     const lowerArg = arg.toLowerCase();
     for (const [k, v] of Object.entries(headers)) {
       if (k.toLowerCase() === lowerArg) return v;
@@ -1088,44 +757,14 @@ export function buildVtlInput(
     headers,
     querystring,
     path: pathParams,
-    // Method-call surface — Velocity treats these as zero-arg property
-    // accessors when no parens are used. We expose them as functions so
-    // `$input.json('$')` works; `$input.body` is a plain string already.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     ...({ json: jsonFn, path: pathFn, params: paramsFn } as any),
   } as VtlInput;
 }
 
 /**
- * Minimal JSONPath evaluator. Supports `$`, `$.field`, `$.field.sub`,
- * `$.array[index]`. Unsupported syntax throws so the user sees a clear
- * pointer to the gap.
- *
- * The five throws below quote the offending expression, and `vtlFailure` in
- * `rest-v1-integrations.ts` copies that message into the 502 response body.
- * Issue #555 reviewed that and DELIBERATELY LEFT it — do not re-raise it as
- * an echo of caller request data. Two reasons, and the second is the one
- * that settles it:
- *
- *   1. `expr` is normally the developer's own template text — the literal
- *      inside `$input.json('$.foo')`. It becomes caller-controllable only
- *      when a template deliberately routes a request value into the
- *      expression, e.g. `$input.json($input.params('p'))`.
- *   2. Even then, the 502 goes back to the CALLER WHO SUPPLIED that value,
- *      so it discloses nothing that caller did not already send. (Note the
- *      `template` field `vtlFailure` puts beside `reason` is the template
- *      SOURCE, not its render — so in that case this message is the one
- *      place the value appears, and the argument has to rest on the
- *      recipient rather than on the value being present anyway.)
- *      Withholding it would cost the developer the only pointer they have
- *      to the unsupported syntax.
- *
- * The difference from `$util.parseJson`'s catch above is the SIZE of what
- * would be echoed, not its provenance: there the withheld material is the
- * whole request body, which on a login endpoint is the caller's password,
- * while here it is one path expression out of the developer's template.
- * Both are the caller's own data returned to the caller; only one of them
- * is worth withholding.
+ * Errors quoting `expr` in the 502 body is deliberate: it is one path expression, returned to the
+ * caller.
  */
 export function applyJsonPath(root: unknown, expr: string): unknown {
   const trimmed = expr.trim();
@@ -1141,7 +780,6 @@ export function applyJsonPath(root: unknown, expr: string): unknown {
     const c = trimmed[i]!;
     if (c === '.') {
       i++;
-      // Property access: `.field`.
       const m = /^[a-zA-Z_][a-zA-Z_0-9]*/.exec(trimmed.slice(i));
       if (!m) {
         throw new VtlEvaluationError(
@@ -1187,11 +825,6 @@ export function applyJsonPath(root: unknown, expr: string): unknown {
   return cursor;
 }
 
-/**
- * Build a `$context` binding from a request snapshot + matched route.
- * The mapping mirrors what AWS API Gateway exposes (see AWS docs:
- * https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-mapping-template-reference.html).
- */
 export function buildVtlRequestContext(args: {
   requestId: string;
   httpMethod: string;

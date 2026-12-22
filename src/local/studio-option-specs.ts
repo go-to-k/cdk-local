@@ -1,28 +1,6 @@
-/**
- * Per-target run-option descriptors for `cdkl studio` (issue #301 slice 2).
- *
- * Each runnable target kind exposes a small set of per-run options the UI
- * renders as controls (in the composer) and the server turns into child
- * CLI args. This descriptor table is the SINGLE source of truth: the
- * embedded UI reads it (serialized into the page) to render the right
- * control per option, and {@link buildPerRunArgs} reads the same table to
- * build + validate the argv fragment appended to the spawned child. Adding
- * an option = one entry here; the UI and the arg builder both pick it up.
- *
- * These are PER-TARGET / PER-RUN options (vary per invoke / serve), as
- * opposed to the session-global flags (`--from-cfn-stack` / `--assume-role`)
- * which live on `cdkl studio` itself (see `studio-child-args.ts`).
- *
- * Values flow from the browser as `Record<flag, value>` keyed by the
- * option's `flag`. studio spawns children WITHOUT a shell (argv array), so
- * each value is a discrete argv element — there is no shell-injection
- * surface; the child command still does its own deep validation.
- */
-
 import type { StudioTargetKind } from './studio-events.js';
 import { defineOwnKey } from '../utils/own-keys.js';
 
-/** A boolean flag — rendered as a checkbox; emits the bare flag when true. */
 export interface BooleanOptionSpec {
   flag: string;
   kind: 'boolean';
@@ -30,28 +8,17 @@ export interface BooleanOptionSpec {
   help?: string;
 }
 
-/** A single-value flag — rendered as an input; emits `flag <value>`. */
 export interface ScalarOptionSpec {
   flag: string;
   kind: 'scalar';
   label: string;
   placeholder?: string;
-  /** `'number'` renders a numeric input; defaults to text. */
   inputType?: 'text' | 'number';
-  /**
-   * Only show / emit this option when the named boolean flag is on. The gate
-   * boolean MUST appear earlier in the same kind's array — the UI renders
-   * specs in order and wires the gate from the already-rendered checkbox.
-   */
+  /** The gate boolean MUST appear earlier in the same kind's array. */
   showWhen?: string;
   help?: string;
 }
 
-/**
- * A repeatable `left<sep>right` flag (e.g. `--host-port 80=8080`) — rendered
- * as an add-row list of paired inputs; emits one `flag left<sep>right` per
- * non-empty row.
- */
 export interface RepeatPairOptionSpec {
   flag: string;
   kind: 'repeat-pair';
@@ -62,17 +29,10 @@ export interface RepeatPairOptionSpec {
   help?: string;
 }
 
-/**
- * A key/value env-var editor (rendered like an add-row pair list). Unlike
- * `repeat-pair`, this does NOT emit a repeated flag — `--env-vars` takes a
- * FILE path, so the rows are materialized server-side into a SAM-shape JSON
- * temp file passed as `--env-vars <tempfile>` (see {@link resolveEnvVars}).
- */
 export interface EnvKvOptionSpec {
   flag: string;
   kind: 'env-kv';
   label: string;
-  /** Display-only separator between key and value (e.g. `=`). */
   sep: string;
   leftPlaceholder: string;
   rightPlaceholder: string;
@@ -85,20 +45,13 @@ export type OptionSpec =
   | RepeatPairOptionSpec
   | EnvKvOptionSpec;
 
-/** A `repeat-pair` row value as the UI posts it. */
 export interface PairValue {
   left: string;
   right: string;
 }
 
-/** Per-run option values keyed by option `flag`, as the UI posts them. */
 export type OptionValues = Record<string, boolean | string | PairValue[]>;
 
-/**
- * The per-kind option table. Kinds absent here (or with an empty list) have
- * no per-run options — the UI shows just the primary control (the event
- * composer for `lambda`, a bare Start for a serve).
- */
 export const OPTION_SPECS: Partial<Record<StudioTargetKind, OptionSpec[]>> = {
   lambda: [
     {
@@ -254,9 +207,6 @@ export const OPTION_SPECS: Partial<Record<StudioTargetKind, OptionSpec[]>> = {
       help: 'Overlay the task container env vars — add KEY=VALUE rows or paste a JSON object.',
     },
   ],
-  // Task definitions run single-shot via `run-task` (issue #366). No
-  // --max-tasks (one task), but the declared container ports can be published
-  // and the container env overlaid, same as a service.
   'ecs-task': [
     {
       flag: '--host-port',
@@ -276,10 +226,6 @@ export const OPTION_SPECS: Partial<Record<StudioTargetKind, OptionSpec[]>> = {
       help: 'Overlay the task container env vars — add KEY=VALUE rows or paste a JSON object.',
     },
   ],
-  // CloudFront distribution serve (start-cloudfront, issue #367). TLS mirrors
-  // alb; --origin points a distribution origin at a local directory when the
-  // BucketDeployment source can't be resolved automatically. The host/port are
-  // bound by the serve-manager (portArgs); --watch is the session-global flag.
   cloudfront: [
     { flag: '--tls', kind: 'boolean', label: 'TLS (terminate HTTPS locally)' },
     {
@@ -317,21 +263,10 @@ export const OPTION_SPECS: Partial<Record<StudioTargetKind, OptionSpec[]>> = {
   ],
 };
 
-/** True when `value` is a non-empty trimmed string. */
 function nonEmptyStr(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '';
 }
 
-/**
- * Build the per-run argv fragment for a target `kind` from the UI-posted
- * option `values`, validating each value against {@link OPTION_SPECS}.
- *
- * Throws on an unknown flag (a value keyed to an option the kind does not
- * declare) or a type mismatch (e.g. a string where a boolean is expected) so
- * a malformed UI / curl body fails loudly rather than spawning a child with
- * a bogus arg. A `scalar` with `showWhen` is dropped unless its gate boolean
- * is on. Empty / blank values are omitted.
- */
 export function buildPerRunArgs(
   kind: StudioTargetKind,
   values: OptionValues | undefined
@@ -363,23 +298,18 @@ export function buildPerRunArgs(
       if (value !== '' && typeof value !== 'string') {
         throw new Error(`Option '${spec.flag}' must be a string.`);
       }
-      // A showWhen-gated scalar is only emitted when its gate boolean is on.
       if (spec.showWhen && values[spec.showWhen] !== true) continue;
       if (nonEmptyStr(value)) args.push(spec.flag, value.trim());
       continue;
     }
 
     if (spec.kind === 'env-kv') {
-      // env-kv emits NO direct arg — `--env-vars` takes a file, so the value
-      // is materialized into a temp file by the caller (see resolveEnvVars).
-      // Validate only that the value is a KV-row array or a JSON string.
       if (!Array.isArray(value) && typeof value !== 'string') {
         throw new Error(`Option '${spec.flag}' must be KEY/VALUE rows or a JSON string.`);
       }
       continue;
     }
 
-    // repeat-pair
     if (!Array.isArray(value)) {
       throw new Error(`Option '${spec.flag}' must be an array of { left, right } rows.`);
     }
@@ -388,7 +318,6 @@ export function buildPerRunArgs(
         throw new Error(`Option '${spec.flag}' rows must be objects.`);
       }
       const { left, right } = row as PairValue;
-      // Skip blank rows; require BOTH sides when a row is partially filled.
       if (!nonEmptyStr(left) && !nonEmptyStr(right)) continue;
       if (!nonEmptyStr(left) || !nonEmptyStr(right)) {
         throw new Error(
@@ -401,22 +330,6 @@ export function buildPerRunArgs(
   return args;
 }
 
-/**
- * Materialize the `env-kv` option for a target `kind` into the SAM-shape
- * object `--env-vars` expects (one level of nesting). The caller writes the
- * returned object to a temp JSON file and passes `--env-vars <file>` to the
- * child. Returns `undefined` when there is no env-kv option / no values.
- *
- * Two input forms (both produced by the UI's KV / JSON toggle):
- * - **KV rows** (`PairValue[]`) -> a flat `{KEY: value}` map wrapped as
- *   `{ Parameters: {...} }` (the SAM global scope — applies to the target).
- * - **JSON string** -> parsed; a full SAM-shape object (a `Parameters` key or
- *   any nested-object value) is used as-is, while a flat `{KEY: "value"}`
- *   object is wrapped in `{ Parameters: {...} }`.
- *
- * Throws on malformed JSON / a non-object so a bad value fails as a clean
- * boundary error rather than writing garbage to the temp file.
- */
 export function resolveEnvVars(
   kind: StudioTargetKind,
   values: OptionValues | undefined
@@ -431,7 +344,6 @@ export function resolveEnvVars(
     const flat: Record<string, string> = {};
     for (const row of value) {
       const { left, right } = (row ?? {}) as PairValue;
-      // Own-key write: a row keyed `__proto__` must not vanish (issue #769).
       if (nonEmptyStr(left))
         defineOwnKey(flat, left.trim(), typeof right === 'string' ? right : '');
     }
@@ -451,11 +363,7 @@ export function resolveEnvVars(
       throw new Error('Env vars JSON must be a JSON object.');
     }
     const obj = parsed as Record<string, unknown>;
-    // A full SAM-shape object (a `Parameters` key, or any nested-object value
-    // keyed by logical id) is used verbatim; a flat string map is wrapped.
-    // This relies on env VALUES being strings — an object value can only be a
-    // per-logical-id env map (a flat map with an object value is malformed for
-    // `--env-vars` either way), so "has an object value" reliably means SAM.
+    // Env values are strings, so any object value means a per-logical-id SAM shape.
     const isSamShape =
       'Parameters' in obj || Object.values(obj).some((v) => typeof v === 'object' && v !== null);
     return isSamShape ? obj : { Parameters: obj };

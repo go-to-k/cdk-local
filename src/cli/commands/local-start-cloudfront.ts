@@ -95,7 +95,6 @@ import { webFunctionFidelityWarnings } from '../../local/web-function-service-co
 import type { WebFunctionOriginTarget } from '../../local/cloudfront-web-function-origin.js';
 import { WebFunctionServe, prepareWebFunctionServe } from './web-function-serve.js';
 
-/** Error thrown by `cdkl start-cloudfront` for target / option problems. */
 export class LocalStartCloudFrontError extends CdkLocalError {
   constructor(message: string, cause?: Error) {
     super(message, 'LOCAL_START_CLOUDFRONT_ERROR', cause);
@@ -110,80 +109,29 @@ interface LocalStartCloudFrontOptions {
   profile?: string;
   roleArn?: string;
   context?: string[];
-  /** Bind port (default 0 = auto-allocate). */
   port: string;
-  /** Bind host (default 127.0.0.1). */
   host: string;
-  /** Repeatable `--origin <id>=<dir>` override. */
   origin?: string[];
-  /** Repeatable `--kvs-file <kvsLogicalId>=<file.json>` local KeyValueStore map. */
   kvsFile?: string[];
-  /**
-   * `--cache-origin` — keep a deployed-S3 origin's fetched objects in memory
-   * for the session (a read-through cache) instead of re-`GetObject`-ing on
-   * every request (issue #405 follow-up). Cleared on each `--watch` reload.
-   */
   cacheOrigin?: boolean;
-  /** Opt-in to real TLS termination. */
   tls?: boolean;
   tlsCert?: string;
   tlsKey?: string;
-  /** Hot-reload on CDK source changes. */
   watch: boolean;
-  /**
-   * Commander resolves `--no-pull` to `pull = false` (default `true`); when
-   * false, skip `docker pull` for a Lambda Function URL origin's base image.
-   */
   pull?: boolean;
-  /**
-   * `--from-cfn-stack [name]` — bind a Lambda Function URL origin's backing
-   * Lambda to a deployed CloudFormation stack so its intrinsic env vars
-   * resolve to deployed physical IDs (issue #380). Off for a pure-S3
-   * distribution (no AWS call).
-   */
   fromCfnStack?: string | boolean;
-  /** `--stack-region <region>` — CFn client region for `--from-cfn-stack`. */
   stackRegion?: string;
-  /**
-   * `--assume-role [arn]` — assume the Function URL origin Lambda's deployed
-   * execution role and inject the STS creds into its container.
-   */
   assumeRole?: string | boolean;
-  /**
-   * `--emulate-role-via <arn>`: when the role flag's AssumeRole is refused with
-   * AccessDenied, emulate the role's permissions by assuming THIS role with the
-   * execution role's policies as session policies (go-to-k/cdk-local#929).
-   */
   emulateRoleVia?: string;
-  /**
-   * `--env-vars <file>` — SAM-shape env overrides for the Lambda Function URL
-   * and Web Function endpoint origins' containers (go-to-k/cdk-local#863).
-   */
   envVars?: string;
 }
 
-/** Factory options for {@link createLocalStartCloudFrontCommand}. */
 export interface CreateLocalStartCloudFrontCommandOptions {
-  /** Embed-time branding overrides for a host wrapping this factory. */
   embedConfig?: CdkLocalEmbedConfig;
-  /** Synthesizes the CDK app in place of the built-in toolkit-lib one. */
   synthesizer?: CdkAppSynthesizer;
-  /**
-   * Additional state-source factories a host CLI can inject so its own
-   * `--from-state`-style source is picked up by the deployed-state resolution
-   * paths (the KVS resolver, the deployed-S3 origin resolver, and the Function
-   * URL origin / Lambda@Edge container env). Absent =>
-   * cdk-local's built-in `--from-cfn-stack` only.
-   */
   extraStateProviders?: ExtraStateProviders;
 }
 
-/**
- * Parse the repeatable `--origin <originId>=<dir>` overrides into a map. Each
- * value points one of the distribution's origins at a local directory — the
- * escape hatch for when cdk-local cannot resolve the BucketDeployment source
- * automatically (content uploaded out of band, or a non-CDK bucket).
- */
 export function parseOriginOverrides(values: string[] | undefined): Map<string, string> {
   const out = new Map<string, string>();
   for (const raw of values ?? []) {
@@ -198,15 +146,6 @@ export function parseOriginOverrides(values: string[] | undefined): Map<string, 
   return out;
 }
 
-/**
- * Parse the repeatable `--kvs-file <key>=<file.json>` overrides into a
- * map. Each entry backs a CloudFront Function's `cf.kvs()` reads with a local
- * JSON map instead of the deployed store — the AWS-free escape hatch for KVS,
- * symmetric with `--origin <id>=<dir>`. The key is a KeyValueStore handle —
- * its `AWS::CloudFront::KeyValueStore` resource logical id, its construct path,
- * or its bare construct id — resolved to a logical id by
- * {@link normalizeKvsFileKeys} once the template is known.
- */
 export function parseKvsFileOverrides(values: string[] | undefined): Map<string, string> {
   const out = new Map<string, string>();
   for (const raw of values ?? []) {
@@ -221,25 +160,18 @@ export function parseKvsFileOverrides(values: string[] | undefined): Map<string,
   return out;
 }
 
-/** A KeyValueStore resource identity, indexed for `--kvs-file` key matching. */
 interface KvsStoreIdentity {
   logicalId: string;
-  /** The L1 `aws:cdk:path`, e.g. `App/RoutesKvs/Resource` (absent if unsynthed). */
   cdkPath?: string;
-  /** The construct path the user thinks in, e.g. `App/RoutesKvs` (no `/Resource`). */
   constructPath?: string;
-  /** The bare construct id, the last `constructPath` segment, e.g. `RoutesKvs`. */
   constructId?: string;
 }
 
-/** Index every `AWS::CloudFront::KeyValueStore` in a template for key matching. */
 function collectKvsStoreIdentities(template: CloudFormationTemplate): KvsStoreIdentity[] {
   const out: KvsStoreIdentity[] = [];
   for (const [logicalId, resource] of Object.entries(template.Resources ?? {})) {
     if (resource.Type !== 'AWS::CloudFront::KeyValueStore') continue;
     const cdkPath = readCdkPath(resource) || undefined;
-    // CDK synthesizes the L1 path as `<...>/<construct>/Resource`; strip the
-    // trailing `/Resource` so the construct path is what the user wrote in CDK.
     const constructPath = cdkPath?.endsWith('/Resource')
       ? cdkPath.slice(0, -'/Resource'.length)
       : cdkPath;
@@ -254,19 +186,6 @@ function collectKvsStoreIdentities(template: CloudFormationTemplate): KvsStoreId
   return out;
 }
 
-/**
- * Resolve the `--kvs-file` keys (a logical id, a construct path, or a bare
- * construct id) to `AWS::CloudFront::KeyValueStore` resource logical ids, so the
- * binding layer — which matches strictly by logical id — finds them. Mirrors the
- * construct-path ergonomics the `start-cloudfront` target argument already has,
- * removing the need to synth + grep the template for the hash-suffixed logical
- * id (issue #465).
- *
- * Match priority per key: exact logical id, then exact construct path (the
- * `aws:cdk:path` with or without the synthesized `/Resource` leaf), then bare
- * construct id. A key matching no store, or a bare id matching more than one,
- * throws a {@link LocalStartCloudFrontError} listing the candidates.
- */
 export function normalizeKvsFileKeys(
   kvsFiles: Map<string, string>,
   template: CloudFormationTemplate
@@ -284,7 +203,6 @@ export function normalizeKvsFileKeys(
 
   const out = new Map<string, string>();
   for (const [key, filePath] of kvsFiles) {
-    // Priority order: exact logical id -> exact construct path -> bare id.
     const tiers: KvsStoreIdentity[][] = [
       stores.filter((s) => s.logicalId === key),
       stores.filter((s) => s.constructPath === key || s.cdkPath === key),
@@ -308,14 +226,6 @@ export function normalizeKvsFileKeys(
   return out;
 }
 
-/**
- * Resolve + attach the `cf` KeyValueStore module to every KVS-reading
- * CloudFront Function in the distribution (run after each synth, initial +
- * `--watch` reload). A `--kvs-file` map wins; otherwise `--from-cfn-stack`
- * resolves the deployed store's ARN from state and `cf.kvs().get()` reads it
- * via the `GetKey` API. Unresolved associations log an actionable WARN (the
- * runtime then fails the read with the same guidance).
- */
 export async function attachKvsModules(
   distribution: ResolvedDistribution,
   stacks: StackInfo[],
@@ -326,8 +236,6 @@ export async function attachKvsModules(
 ): Promise<void> {
   const stack = stacks.find((s) => s.stackName === distribution.stackName);
   const synthRegion = stack?.region;
-  // Accept a logical id, construct path, or bare construct id for the --kvs-file
-  // key; normalize to the logical id the binding layer matches on (issue #465).
   const kvsFiles = stack
     ? normalizeKvsFileKeys(parseKvsFileOverrides(options.kvsFile), stack.template)
     : parseKvsFileOverrides(options.kvsFile);
@@ -337,8 +245,6 @@ export async function attachKvsModules(
         const provider = createLocalStateProvider(
           options as unknown as LocalStateSourceOptions,
           distribution.stackName,
-          // The --profile's region when nothing else names one, as every
-          // other command resolves it.
           await resolveCfnFallbackRegion(
             options as unknown as LocalStateSourceOptions,
             synthRegion
@@ -354,10 +260,8 @@ export async function attachKvsModules(
         }
         const physicalId = record?.resources[kvsLogicalId]?.physicalId;
         if (!physicalId) return undefined;
-        // `ListStackResources` returns the store's NAME (the `Ref` value) as its
-        // physical id, NOT the ARN. The data-plane `GetKey` needs the ARN (which
-        // embeds the store's UUID), so look the name up via the CloudFront
-        // control plane. A literal-ARN physical id (defensive) is used directly.
+        // ListStackResources gives the store's NAME as its physical id, but the data-plane GetKey
+        // needs the ARN.
         if (physicalId.startsWith('arn:')) {
           const id = idFromArn(physicalId);
           return { arn: physicalId, ...(id !== undefined && { id }) };
@@ -377,11 +281,6 @@ export async function attachKvsModules(
   for (const warning of warnings) logger.warn(warning);
 }
 
-/**
- * Resolve a CloudFront target string (`Stack/Path` display path or
- * `Stack:LogicalId`) to its stack + `AWS::CloudFront::Distribution` logical id.
- * Mirrors the ALB / ECS resolver target grammar.
- */
 export function resolveCloudFrontTarget(
   target: string,
   stacks: StackInfo[]
@@ -454,34 +353,18 @@ function notFound(
   );
 }
 
-/**
- * Boot one warm RIE container per unique Lambda Function URL origin in the
- * distribution (issue #376), returning the runners + an invoker map keyed by
- * backing-function logical id for {@link startCloudFrontServer}. Returns empty
- * collections when the distribution has no Function URL origin — start-cloudfront
- * then stays pure-local (no Docker). Booted once at start-up; NOT re-run on a
- * `--watch` reload (the warm containers keep their boot-time image).
- */
 export async function bootLambdaUrlOrigins(
   distribution: ResolvedDistribution,
   stacks: StackInfo[],
   opts: {
     containerHost: string;
     skipPull: boolean;
-    /**
-     * State-source + assume-role + profile options threaded into the shared
-     * {@link resolveLambdaContainerEnv} so a Function URL origin Lambda gets
-     * its declared env vars + `--from-cfn-stack` deployed values + an
-     * `--assume-role` execution role, exactly like `cdkl invoke` (issue #380).
-     */
     envOptions: LambdaContainerEnvOptions;
     profileCredentials?: ResolvedProfileCredentials;
-    /** The host's extra state providers, so a host flag (e.g. `--from-state`) reaches the env (#699). */
     extraStateProviders?: ExtraStateProviders;
     /**
-     * Receives each runner as soon as it is created, before its `start()`
-     * (go-to-k/cdk-local#973), so a start-up signal stops a runner whose boot
-     * is still in flight.
+     * Must receive each runner before its start(), so a start-up signal can stop a boot still in
+     * flight.
      */
     runnerSink?: FrontDoorLambdaRunner[];
   }
@@ -489,7 +372,6 @@ export async function bootLambdaUrlOrigins(
   const logger = getLogger();
   const invokers: LambdaUrlInvokerMap = new Map();
   const runners: FrontDoorLambdaRunner[] = [];
-  // Unique backing functions across all lambda-url origins.
   const functionLogicalIds = new Set<string>();
   for (const origin of distribution.origins.values()) {
     if (origin.kind === 'lambda-url') functionLogicalIds.add(origin.functionLogicalId);
@@ -497,12 +379,9 @@ export async function bootLambdaUrlOrigins(
   for (const functionLogicalId of functionLogicalIds) {
     let runner: FrontDoorLambdaRunner;
     try {
-      // Qualify with the distribution's own stack: a bare logical id is refused
-      // as soon as the assembly holds a second stack (#798).
+      // Keep the stack qualifier: a bare logical id is refused when the assembly holds a second
+      // stack.
       const lambda = resolveLambdaTarget(`${distribution.stackName}:${functionLogicalId}`, stacks);
-      // Resolve the container env (declared env vars + --from-cfn-stack state
-      // substitution + --assume-role / shell creds) the same way `cdkl invoke`
-      // does, so the Function URL Lambda reaches its deployed resources.
       const containerEnv = await resolveLambdaContainerEnv(
         lambda,
         opts.envOptions,
@@ -524,8 +403,6 @@ export async function bootLambdaUrlOrigins(
       );
       await runner.start();
     } catch (err) {
-      // A lambda-url origin is essential to the distribution; if its backing
-      // Lambda cannot be booted, stop the runners already started and fail.
       await Promise.all(runners.map((r) => r.stop().catch(() => undefined)));
       throw new LocalStartCloudFrontError(
         `Failed to boot the Lambda Function URL origin's backing function ${displayIdent(functionLogicalId)}: ` +
@@ -539,11 +416,7 @@ export async function bootLambdaUrlOrigins(
   return { invokers, runners };
 }
 
-/**
- * Tear down every serve in `serves`, including any appended while the
- * teardowns run (a boot loop that went on to the next endpoint), so a start-up
- * signal leaves no web function container behind.
- */
+/** Must also tear down serves appended while the teardowns run. */
 export async function drainWebFunctionServes(serves: WebFunctionServe[]): Promise<void> {
   let done = 0;
   while (done < serves.length) {
@@ -553,11 +426,7 @@ export async function drainWebFunctionServes(serves: WebFunctionServe[]): Promis
   }
 }
 
-/**
- * {@link drainWebFunctionServes} for the Function URL / Lambda@Edge runners:
- * stops every runner in `runners`, including any appended while the stops run
- * (go-to-k/cdk-local#973). `stop()` waits for a `docker run` in flight.
- */
+/** Must also stop runners appended while the stops run. */
 export async function drainLambdaRunners(runners: FrontDoorLambdaRunner[]): Promise<void> {
   let done = 0;
   while (done < runners.length) {
@@ -567,20 +436,8 @@ export async function drainLambdaRunners(runners: FrontDoorLambdaRunner[]): Prom
   }
 }
 
-/** CloudFront's readiness deadline for a Web Function endpoint origin's server, in ms. */
 const WEB_FUNCTION_ORIGIN_READY_TIMEOUT_MS = 60_000;
 
-/**
- * Boot one server container per unique Lambda Web Function endpoint origin in
- * the distribution (go-to-k/cdkd#5516): the revision the endpoint's weights
- * pick, run exactly as `start-web-function` runs it (its `ServiceConfig`
- * environment, its code from cdk.out, the same credential / state-source env
- * resolution) on an OS-assigned port. Returns the serves + a target map keyed
- * by endpoint logical id for {@link startCloudFrontServer}; empty when the
- * distribution has no such origin. A server that cannot be booted stops the
- * ones already started and fails start-up, like a Function URL origin. Booted
- * once at start-up; NOT re-run on a `--watch` reload.
- */
 export async function bootWebFunctionOrigins(
   distribution: ResolvedDistribution,
   stacks: StackInfo[],
@@ -590,11 +447,10 @@ export async function bootWebFunctionOrigins(
     envOptions: LambdaContainerEnvOptions;
     profileCredentials?: ResolvedProfileCredentials;
     extraStateProviders?: ExtraStateProviders;
-    /** Readiness deadline per server; default 60s. */
     timeoutMs?: number;
     /**
-     * Receives each serve BEFORE it starts, so a caller's signal handler can
-     * tear down a boot still in progress (the container is not `--rm`).
+     * Must receive each serve BEFORE it starts, so a signal can tear down a boot in progress (the
+     * container is not --rm).
      */
     sink?: WebFunctionServe[];
   }
@@ -610,7 +466,6 @@ export async function bootWebFunctionOrigins(
   for (const endpointLogicalId of endpointLogicalIds) {
     try {
       if (serves.length === 0) await ensureDockerAvailable();
-      // Qualify with the distribution's own stack, as for a Function URL origin (#798).
       const resolved = resolveWebFunctionTarget(
         `${distribution.stackName}:${endpointLogicalId}`,
         stacks
@@ -640,7 +495,6 @@ export async function bootWebFunctionOrigins(
       const address = await serve.start();
       if (!address) throw new Error('the server was stopped while starting');
       targets.set(endpointLogicalId, address);
-      // A server that exits on its own leaves its routes answering 502; say why.
       void serve.exited?.then((code) => {
         if (serve.tornDown) return;
         logger.warn(
@@ -649,8 +503,6 @@ export async function bootWebFunctionOrigins(
         );
       });
     } catch (err) {
-      // An endpoint origin is essential to the distribution, as a Function URL
-      // origin is: stop the servers already started and fail.
       await Promise.all(serves.map((s) => s.teardown().catch(() => undefined)));
       throw new LocalStartCloudFrontError(
         `Failed to boot the Lambda Web Function endpoint origin ${displayIdent(endpointLogicalId)}: ` +
@@ -662,16 +514,6 @@ export async function bootWebFunctionOrigins(
   return { targets, serves };
 }
 
-/**
- * Boot one warm RIE container per unique Lambda@Edge function across the
- * distribution's behaviors (issue #400), returning the runners + an invoker map
- * keyed by backing-function logical id for {@link startCloudFrontServer}. Each
- * function gets the SAME container env as a direct `cdkl invoke` (declared env
- * vars + `--from-cfn-stack` substitution + `--assume-role` creds) via the shared
- * {@link resolveLambdaContainerEnv}. A function that cannot be booted is
- * warn-and-skipped (its edge stage will not run); booted once at start-up, NOT
- * rebuilt on a `--watch` reload.
- */
 export async function bootLambdaEdgeFunctions(
   distribution: ResolvedDistribution,
   stacks: StackInfo[],
@@ -680,13 +522,7 @@ export async function bootLambdaEdgeFunctions(
     skipPull: boolean;
     envOptions: LambdaContainerEnvOptions;
     profileCredentials?: ResolvedProfileCredentials;
-    /** The host's extra state providers, so a host flag (e.g. `--from-state`) reaches the env (#699). */
     extraStateProviders?: ExtraStateProviders;
-    /**
-     * Receives each runner as soon as it is created, before its `start()`
-     * (go-to-k/cdk-local#973), so a start-up signal stops a runner whose boot
-     * is still in flight.
-     */
     runnerSink?: FrontDoorLambdaRunner[];
   }
 ): Promise<{ invokers: LambdaUrlInvokerMap; runners: FrontDoorLambdaRunner[] }> {
@@ -708,8 +544,6 @@ export async function bootLambdaEdgeFunctions(
   }
   for (const functionLogicalId of functionLogicalIds) {
     try {
-      // Qualify with the distribution's own stack: a bare logical id is refused
-      // as soon as the assembly holds a second stack (#798).
       const lambda = resolveLambdaTarget(`${distribution.stackName}:${functionLogicalId}`, stacks);
       const containerEnv = await resolveLambdaContainerEnv(
         lambda,
@@ -734,7 +568,6 @@ export async function bootLambdaEdgeFunctions(
       runners.push(runner);
       invokers.set(functionLogicalId, (event) => runner.invoke(event));
     } catch (err) {
-      // Non-fatal: the distribution can still serve without this edge stage.
       logger.warn(
         `Could not boot Lambda@Edge function ${displayIdent(functionLogicalId)}; its stage will be skipped: ${
           err instanceof Error ? err.message : String(err)
@@ -746,12 +579,8 @@ export async function bootLambdaEdgeFunctions(
 }
 
 /**
- * The options bag a Function URL origin / Lambda@Edge container's env is
- * resolved from: cdk-local's own state-source + assume-role keys, plus every
- * host-injected field when the host registered extra state providers — the
- * provider's activation key (a host's `--from-state`) and the companion
- * fields its factory reads would otherwise be dropped by the allow-list, and
- * the host's provider would never be selected (go-to-k/cdk-local#699).
+ * Host providers need their own option fields carried over; an allow-list alone would never select
+ * them.
  */
 export function buildLambdaEnvOptions(
   options: LocalStartCloudFrontOptions,
@@ -769,12 +598,7 @@ export function buildLambdaEnvOptions(
   };
 }
 
-/**
- * The env options a Lambda@Edge container is resolved from: the shared ones
- * minus `--env-vars`. Lambda@Edge functions cannot carry environment variables
- * in AWS (CloudFront refuses the association), so an override would run the
- * edge stage in a state the deployed distribution never has.
- */
+/** Drops --env-vars: AWS refuses environment variables on Lambda@Edge functions. */
 export function lambdaEdgeEnvOptions(
   envOptions: LambdaContainerEnvOptions
 ): LambdaContainerEnvOptions {
@@ -783,12 +607,6 @@ export function lambdaEdgeEnvOptions(
   return out;
 }
 
-/**
- * The options both Lambda boot paths ({@link bootLambdaUrlOrigins},
- * {@link bootLambdaEdgeFunctions}) take: container host, pull policy, the env
- * options from {@link buildLambdaEnvOptions}, and the host's extra state
- * providers so a host flag reaches the container env (go-to-k/cdk-local#699).
- */
 export function buildLambdaBootOptions(
   options: LocalStartCloudFrontOptions,
   profileCredentials: ResolvedProfileCredentials | undefined,
@@ -809,7 +627,6 @@ export function buildLambdaBootOptions(
   };
 }
 
-/** Emit boot-time WARNs for parts of the distribution cdk-local does not serve. */
 export function warnUnsupported(
   distribution: ResolvedDistribution,
   extraStateProviders?: ExtraStateProviders
@@ -824,25 +641,12 @@ export function warnUnsupported(
     } else if (origin.kind === 's3-unresolved') {
       logger.warn(
         `Origin ${displayIdent(origin.originId)} is an S3 origin with no resolvable local source (no BucketDeployment found, or its source could not be located in the cloud assembly). ` +
-          // Name the host's state flags too: under a host CLI, its own
-          // `--from-state` is a remedy as well (go-to-k/cdkd#4967).
           `Pass ${stateSourceFlagNames(extraStateProviders).join(' or ')} to serve the deployed bucket from real S3 on demand, or point it at a local directory with --origin ${origin.originId}=<dir>. Requests routed to it return 502.`
       );
     }
   }
 }
 
-/**
- * WARN once at boot when `--cache-origin` is set but `--from-cfn-stack` is not.
- * `--cache-origin` only feeds the deployed-S3 read-through reader, which is built
- * exclusively under `--from-cfn-stack` (see {@link resolveDeployedS3Origins}); a
- * local-BucketDeployment / `--origin <id>=<dir>` distribution serves from disk and
- * never caches. So without the state flag the flag is a silent no-op — surface that
- * (loud-but-non-fatal, like the ECR-pin / intrinsic-env-drop WARNs) so the user is
- * not misled into thinking caching is active. Not an error: `--cache-origin` is
- * harmless on its own, and in `cdkl studio` the `--from-cfn-stack` binding is
- * editable per-session, so a hard failure here would be brittle.
- */
 export function warnUnusedCacheOrigin(
   options: LocalStartCloudFrontOptions,
   extraStateProviders?: ExtraStateProviders
@@ -859,11 +663,6 @@ export function warnUnusedCacheOrigin(
   }
 }
 
-/**
- * Warn that `--env-vars` does nothing when the distribution has no origin it
- * applies to (a Lambda Function URL or Web Function endpoint origin), rather
- * than dropping the file silently (go-to-k/cdk-local#863).
- */
 export function warnUnusedEnvVars(
   distribution: ResolvedDistribution,
   options: LocalStartCloudFrontOptions
@@ -881,22 +680,6 @@ export function warnUnusedEnvVars(
   }
 }
 
-/**
- * Promote each S3 origin with no local BucketDeployment source (`s3-unresolved`)
- * to a deployed-S3 read-through origin (issue #405), building one
- * {@link S3OriginReader} per origin. This is the front/back-split path: the CDK
- * repo defines the distribution + bucket but the static files were uploaded out
- * of band, so there is nothing in the cloud assembly to serve locally. Under
- * `--from-cfn-stack` (or a host's extra state provider), the bucket's physical NAME is resolved from deployed state
- * (`ListStackResources`) and the reader serves it from real S3 on demand.
- *
- * Returns the readers (keyed by origin id, handed to the server) + the
- * origin-id -> bucket-name map (re-applied on each `--watch` reload via
- * {@link annotateDeployedS3Origins}, since the pure resolver re-emits the origin
- * as `s3-unresolved`). A no-op without an active state source or when the bucket's
- * physical id is not in state (the origin stays `s3-unresolved` -> the existing
- * boot WARN + 502, with `--origin <id>=<dir>` as the escape hatch).
- */
 export async function resolveDeployedS3Origins(
   distribution: ResolvedDistribution,
   stacks: StackInfo[],
@@ -912,9 +695,6 @@ export async function resolveDeployedS3Origins(
 
   const stack = stacks.find((s) => s.stackName === distribution.stackName);
   const synthRegion = stack?.region;
-  // The S3 origins are read on the host with clients routed per service
-  // (`service: 'S3'`), so in AWS Emulator mixed mode their names resolve per
-  // service too: from real AWS when S3 is excepted, else from the emulator.
   const provider = createLocalStateProvider(
     options as unknown as LocalStateSourceOptions,
     distribution.stackName,
@@ -927,31 +707,21 @@ export async function resolveDeployedS3Origins(
   } finally {
     provider?.dispose();
   }
-  // The bucket's region for the S3 client: explicit --stack-region / --region
-  // wins, else the synth region, else the region the state record was found
-  // in (an env-agnostic stack has no synth region).
   const region = options.stackRegion ?? options.region ?? synthRegion ?? record?.region;
-  // The deployed distribution's physical id (for the GetDistributionConfig
-  // fallback) — `ListStackResources` records it under the distribution's
-  // logical id.
   const distributionId = record?.resources[distribution.logicalId]?.physicalId;
 
   for (const origin of [...distribution.origins.values()]) {
     if (origin.kind !== 's3-unresolved') continue;
 
-    // Resolve the bucket NAME in priority order (issue #405 + follow-up):
     let bucketName: string | undefined;
     let via: string;
     if (origin.bucketLogicalId !== undefined) {
-      // Same-stack CDK bucket: ListStackResources records the NAME as its physical id.
       bucketName = record?.resources[origin.bucketLogicalId]?.physicalId;
       via = 'deployed state';
     } else if (origin.bucketName !== undefined) {
-      // External / imported bucket whose name is literal in the DomainName.
       bucketName = origin.bucketName;
       via = "the origin's DomainName";
     } else if (origin.deployedConfigOnly && distributionId) {
-      // Bucket name is a pure intrinsic -> read the deployed distribution config.
       bucketName = await resolveDeployedOriginBucket({
         distributionId,
         originId: origin.originId,
@@ -959,9 +729,9 @@ export async function resolveDeployedS3Origins(
       });
       via = 'GetDistributionConfig';
     } else {
-      continue; // nothing to resolve from
+      continue;
     }
-    if (!bucketName) continue; // unresolved -> leave as-is (warnUnsupported handles it)
+    if (!bucketName) continue;
 
     readers.set(
       origin.originId,
@@ -985,13 +755,6 @@ export async function resolveDeployedS3Origins(
   return { readers, buckets };
 }
 
-/**
- * Re-apply the boot-time deployed-S3 promotion to a freshly re-synthed
- * distribution on a `--watch` reload: the pure resolver re-emits the origin as
- * `s3-unresolved`, so rewrite it back to `s3-deployed` (same bucket name) so it
- * dispatches to the boot-time reader. The S3 readers themselves are boot-time
- * only (like the Function URL origin containers), so nothing is rebuilt here.
- */
 export function annotateDeployedS3Origins(
   distribution: ResolvedDistribution,
   buckets: Map<string, string>
@@ -1040,9 +803,6 @@ async function localStartCloudFrontCommand(
     throw new LocalStartCloudFrontError(`--port must be 0..65535 (got ${options.port}).`);
   }
 
-  // One synth + resolve pass; reused on the initial boot and every reload. The
-  // backing stacks ride along so the boot path can resolve a Lambda Function
-  // URL origin's backing function.
   const synthAndResolve = async (): Promise<{
     distribution: ResolvedDistribution;
     stacks: StackInfo[];
@@ -1069,11 +829,9 @@ async function localStartCloudFrontCommand(
             "Pass a distribution path like 'Stack/MyDist', or run it in a TTY to pick interactively."
         ),
     });
-    // Pin the resolved target so reloads don't re-prompt.
     target = chosen;
 
     const { stack, logicalId } = resolveCloudFrontTarget(chosen, stacks);
-    // Boot and every reload; the origins resolved below come from this stack.
     checkSelectedStacks?.([stack.stackName]);
     return {
       distribution: resolveCloudFrontDistribution({ stack, logicalId, originOverrides }),
@@ -1083,18 +841,11 @@ async function localStartCloudFrontCommand(
 
   const initial = await synthAndResolve();
 
-  // `--profile`-resolved static credentials, forwarded into a Function URL
-  // origin Lambda's container (the front-door Lambda path has no profile
-  // credentials-file bind-mount; the env overlay carries the creds) AND used by
-  // the deployed-S3 origin reader below. Resolved before the origin promotion.
   const profileCredentials = options.profile
     ? await resolveProfileCredentials(options.profile)
     : undefined;
 
-  // Promote any S3 origin with no local BucketDeployment source to a deployed-S3
-  // read-through origin (issue #405), building one S3 reader per origin. No-op
-  // without a state source (--from-cfn-stack or a host provider). Run BEFORE warnUnsupported so a promoted origin
-  // does not also emit the unresolved-source WARN.
+  // Must run before warnUnsupported, so a promoted origin does not get the unresolved-source WARN.
   const deployedS3 = await resolveDeployedS3Origins(
     initial.distribution,
     initial.stacks,
@@ -1108,9 +859,6 @@ async function localStartCloudFrontCommand(
   warnUnusedCacheOrigin(options, extraStateProviders);
   warnUnusedEnvVars(initial.distribution, options);
 
-  // Resolve + attach the cf KeyValueStore module to every KVS-reading function
-  // (--kvs-file local map / state-source deployed GetKey). Independent of
-  // the Lambda-origin boot; re-run on every --watch reload below.
   await attachKvsModules(
     initial.distribution,
     initial.stacks,
@@ -1120,18 +868,10 @@ async function localStartCloudFrontCommand(
     extraStateProviders
   );
 
-  // Boot a warm RIE container per Lambda Function URL origin (issue #376).
-  // No Function URL origin -> empty map -> start-cloudfront stays pure-local.
-  // State-source + assume-role options threaded into the shared container-env
-  // resolver so a Function URL origin Lambda gets its env vars + deployed
-  // values + execution role, exactly like `cdkl invoke` (issue #380).
   const bootOpts = buildLambdaBootOptions(options, profileCredentials, extraStateProviders);
 
-  // A Web Function origin's server container is not `--rm` and its env holds
-  // the forwarded credentials, and a Function URL / Lambda@Edge RIE container
-  // holds them too while it runs, so a signal during start-up must remove the
-  // ones booted so far (and any `docker run` in flight) before exiting
-  // (go-to-k/cdk-local#973). Replaced by the serving shutdown handler below.
+  // A start-up signal must remove booted and in-flight containers: they hold credentials and may
+  // not be --rm.
   const webFunctionServes: WebFunctionServe[] = [];
   const bootRunners: FrontDoorLambdaRunner[] = [];
   let bootAborted = false;
@@ -1155,9 +895,6 @@ async function localStartCloudFrontCommand(
   process.on('SIGINT', bootSigint);
   process.on('SIGTERM', bootSigterm);
 
-  // A Lambda boot failure, or one a start-up signal caused (its `stop()`
-  // refuses the run), lands in the catch below too, so it never races the
-  // signal's exit with this error's.
   let server: StartedCloudFrontServer;
   try {
     const { invokers: lambdaInvokers } = await bootLambdaUrlOrigins(
@@ -1165,22 +902,17 @@ async function localStartCloudFrontCommand(
       initial.stacks,
       { ...bootOpts, runnerSink: bootRunners }
     );
-    // Boot a warm RIE container per Lambda@Edge function (issue #400). No
-    // associations -> empty map -> no Docker for an all-S3 distribution.
     const { invokers: edgeInvokers } = await bootLambdaEdgeFunctions(
       initial.distribution,
       initial.stacks,
       { ...bootOpts, runnerSink: bootRunners }
     );
 
-    // Boot a server container per Lambda Web Function endpoint origin
-    // (go-to-k/cdkd#5516), run as `start-web-function` runs it.
     const webFunctions = await bootWebFunctionOrigins(initial.distribution, initial.stacks, {
       ...bootOpts,
       sink: webFunctionServes,
     });
 
-    // TLS resolution (real termination opt-in). Resolved once at boot.
     let tls: FrontDoorTlsMaterials | undefined;
     if (tlsRequested) {
       tls = await resolveFrontDoorTlsMaterials({
@@ -1204,30 +936,22 @@ async function localStartCloudFrontCommand(
       ...bootRunners.map((r) => r.stop().catch(() => undefined)),
       ...webFunctionServes.map((s) => s.teardown().catch(() => undefined)),
     ]);
-    // A start-up signal: its handler owns the teardown and the exit code.
+    // On a start-up signal, never settle: the signal handler owns the teardown and exit code.
     if (bootAborted) return await new Promise<never>(() => undefined);
     disarmBootSignals();
     throw err;
   }
 
-  // The serving shutdown handler below takes over from the start-up one.
   disarmBootSignals();
   if (bootAborted) return await new Promise<never>(() => undefined);
 
-  // D8.4-style load-bearing banner: verify.sh greps for this exact prefix.
+  // verify.sh greps for this exact banner prefix.
   process.stdout.write(
     `CloudFront distribution serving on ${server.url}  (${displayIdent(initial.distribution.logicalId)})\n`
   );
   process.stdout.write('^C to stop.\n');
 
-  // `--watch`: re-synth + swap the in-memory routing model on source change.
-  // The viewer functions + S3 origins reload; a Lambda Function URL origin's
-  // warm container is boot-time only and is NOT rebuilt here (consistent with
-  // start-alb's Lambda targets), so a reload is just re-synth + re-resolve +
-  // `server.update()` — the listening socket and the RIE containers are never
-  // recreated.
   let watcher: FileWatcher | undefined;
-  // Serializes + coalesces reloads; shutdown cancels the pending one (#882).
   let reloadQueue: ReloadQueue | undefined;
   if (options.watch) {
     const watchRoot = process.cwd();
@@ -1241,11 +965,9 @@ async function localStartCloudFrontCommand(
         try {
           const reloaded = await synthAndResolve();
           if (signal.aborted) return;
-          // Re-apply the boot-time deployed-S3 promotion (the pure resolver
-          // re-emits the origin as s3-unresolved). Before warnUnsupported so a
-          // promoted origin does not re-emit the unresolved-source WARN.
+          // Must precede warnUnsupported, so a promoted origin does not get the unresolved-source
+          // WARN.
           annotateDeployedS3Origins(reloaded.distribution, deployedS3.buckets);
-          // Drop any read-through cache so the reload reflects fresh S3 content.
           for (const reader of deployedS3.readers.values()) reader.clearCache();
           warnUnsupported(reloaded.distribution, extraStateProviders);
           await attachKvsModules(
@@ -1280,19 +1002,15 @@ async function localStartCloudFrontCommand(
     );
   }
 
-  // Graceful shutdown.
-  // #882: a second signal waits for the teardown; a third force-exits.
   const teardown = async (): Promise<void> => {
-    // #882: close the watcher, cancel the pending reload, and wait for the
-    // in-flight one before closing the server and stopping the containers.
+    // Order matters: stop reloads (including the in-flight one) before closing the server and
+    // containers.
     await stopWatchReloads({ watcher, queue: reloadQueue });
     try {
       await server.close();
     } catch {
-      /* best-effort */
+      /** best-effort */
     }
-    // Tear down any Lambda Function URL origin + Lambda@Edge containers, and
-    // any Web Function endpoint origin server (container + extracted bundle).
     await Promise.all([
       ...bootRunners.map((r) =>
         r.stop().catch((err) => {
@@ -1309,7 +1027,6 @@ async function localStartCloudFrontCommand(
         })
       ),
     ]);
-    // Release any deployed-S3 origin reader's S3 client socket pool.
     await Promise.all([...deployedS3.readers.values()].map((reader) => reader.close()));
   };
   const shutdown = createShutdownSignalHandler({
@@ -1322,7 +1039,6 @@ async function localStartCloudFrontCommand(
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-  // Block forever — signal handlers exit the process.
   await new Promise<never>(() => undefined);
 }
 
@@ -1367,14 +1083,6 @@ export function createLocalStartCloudFrontCommand(
   return cmd;
 }
 
-/**
- * Register the `cdkl start-cloudfront`-only option block on top of the shared
- * common / app / context helpers. Shared between `cdkl start-cloudfront` and
- * any host CLI (e.g. cdkd) that wraps the distribution-serving command, so
- * adding or renaming a `start-cloudfront` flag here propagates to every
- * embedder without duplicate `.addOption(...)` blocks. Chainable: returns
- * `cmd`.
- */
 export function addStartCloudFrontSpecificOptions(cmd: Command): Command {
   addAwsEndpointOptions(cmd);
   return cmd

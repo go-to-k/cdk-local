@@ -6,16 +6,12 @@ import { parseTarget, type ParsedTarget } from './lambda-resolver.js';
 import { getEmbedConfig } from './embed-config.js';
 import { displayIdent, displayStackName } from '../utils/ident-display.js';
 
-/** `AWS::Lambda::WebFunction` — the function (a name and its revisions). */
 export const WEB_FUNCTION_TYPE = 'AWS::Lambda::WebFunction';
-/** `AWS::Lambda::WebFunctionRevision` — one immutable code + config build. */
 export const WEB_FUNCTION_REVISION_TYPE = 'AWS::Lambda::WebFunctionRevision';
-/** `AWS::Lambda::WebFunctionEndpoint` — the URL that routes to weighted revisions. */
 export const WEB_FUNCTION_ENDPOINT_TYPE = 'AWS::Lambda::WebFunctionEndpoint';
 
 const WEB_TYPES = [WEB_FUNCTION_ENDPOINT_TYPE, WEB_FUNCTION_TYPE, WEB_FUNCTION_REVISION_TYPE];
 
-/** A web function target could not be resolved; the message names the next step. */
 export class WebFunctionResolutionError extends Error {
   constructor(message: string) {
     super(message);
@@ -24,61 +20,34 @@ export class WebFunctionResolutionError extends Error {
   }
 }
 
-/** One `RevisionWeights` entry of an endpoint, mapped back to the template. */
 export interface WebFunctionRevisionWeight {
-  /** The revision logical id the entry's `RevisionId` points at, when it is one in this template. */
   revisionLogicalId: string | undefined;
-  /** The entry's weight (0 when absent or not a number). */
   weight: number;
 }
 
-/** The endpoint a served revision was chosen through, kept for the fidelity warnings. */
 export interface ResolvedWebFunctionEndpoint {
   logicalId: string;
-  /** `EndpointType` when a literal string (e.g. `HomeRegion`). */
   endpointType: string | undefined;
-  /** `AuthType` when a literal string (e.g. `ApplicationManaged`). */
   authType: string | undefined;
-  /** Every `RevisionWeights` entry, in template order. */
   weights: WebFunctionRevisionWeight[];
 }
 
-/** How the served revision was chosen — surfaced in the boot log. */
 export type WebFunctionRevisionSelection =
   | 'target-revision'
   | 'revision-flag'
   | 'endpoint-weight'
   | 'only-revision';
 
-/** A resolved `start-web-function` target: the ONE revision to serve. */
 export interface ResolvedWebFunction {
   stack: StackInfo;
-  /** The `AWS::Lambda::WebFunction` logical id, when the revision links to one in this stack. */
   functionLogicalId: string | undefined;
-  /**
-   * The function name the container sees (`AWS_LAMBDA_FUNCTION_NAME`): the
-   * function's literal `FunctionName`, else its logical id, else the revision's.
-   */
   functionName: string;
   revisionLogicalId: string;
   revision: TemplateResource;
-  /** The endpoint the revision was chosen through (or the function's only endpoint). */
   endpoint: ResolvedWebFunctionEndpoint | undefined;
   selection: WebFunctionRevisionSelection;
 }
 
-/**
- * Resolve a `cdkl start-web-function <target>` argument to the one revision to
- * serve. `target` may name a `WebFunctionEndpoint`, a `WebFunction` or a
- * `WebFunctionRevision`, as a stack-qualified logical id, a construct path, or
- * a bare logical id in a single-stack app — the same forms (and the same
- * stack-selection rule) as every other command.
- *
- * Revision choice, in order: `revisionFlag` (`--revision <logicalId>`) when
- * set; a revision target itself; an endpoint's highest-weight `RevisionWeights`
- * entry (the first listed on a tie); a function's ONLY revision; a function's
- * ONLY endpoint. Anything else is ambiguous and fails listing the revisions.
- */
 export function resolveWebFunctionTarget(
   target: string,
   stacks: StackInfo[],
@@ -156,7 +125,6 @@ export function resolveWebFunctionTarget(
       revisionLogicalId = revisions[0];
       selection = 'only-revision';
     } else if (endpoint === undefined && revisions.length > 1) {
-      // A function with several revisions: its ONE endpoint decides, as in the cloud.
       const endpoints = endpointsOfFunction();
       if (endpoints.length === 1) {
         endpoint = readEndpoint(endpoints[0]!, resources[endpoints[0]!]!, resources);
@@ -177,7 +145,6 @@ export function resolveWebFunctionTarget(
     }
   }
 
-  // The served revision's endpoint, for the fidelity warnings, when one targets it.
   if (endpoint === undefined) {
     const endpoints = endpointsOfFunction().map((id) =>
       readEndpoint(id, resources[id]!, resources)
@@ -226,12 +193,6 @@ function pickStack(parsed: ParsedTarget, stacks: StackInfo[], target: string): S
   }
 }
 
-/**
- * Resolve a parsed target to ONE web resource. A path can cover several (a
- * construct holding a function, its revisions and its endpoint): the most
- * specific serving resource wins — an endpoint, else the function, else a
- * revision — and two of the same kind are ambiguous.
- */
 function matchWebResource(
   parsed: ParsedTarget,
   target: string,
@@ -289,11 +250,6 @@ function logicalIdsOfType(resources: Record<string, TemplateResource>, type: str
   return Object.keys(resources).filter((id) => resources[id]?.Type === type);
 }
 
-/**
- * The `AWS::Lambda::WebFunction` a revision's / endpoint's `FunctionName`
- * points at: a `Ref` / `Fn::GetAtt` to one, or a literal equal to one's literal
- * `FunctionName`.
- */
 function linkedFunctionLogicalId(
   value: unknown,
   resources: Record<string, TemplateResource>,
@@ -306,7 +262,6 @@ function linkedFunctionLogicalId(
   return byName.length === 1 ? byName[0] : undefined;
 }
 
-/** The logical id a `Ref` / `Fn::GetAtt` (array or dotted-string form) names. */
 function referencedLogicalId(value: unknown): string | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const obj = value as Record<string, unknown>;
@@ -348,7 +303,6 @@ function readEndpoint(
   };
 }
 
-/** The highest-weight entry that names a revision in this template; first listed on a tie. */
 function pickHighestWeight(endpoint: ResolvedWebFunctionEndpoint): string | undefined {
   let best: WebFunctionRevisionWeight | undefined;
   for (const w of endpoint.weights) {

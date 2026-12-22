@@ -6,24 +6,17 @@ import { formatAuthority } from '../utils/url-authority.js';
 import type { MicrovmBuildHook, MicrovmHookName, MicrovmRuntimeHook } from './microvm-image.js';
 import { probeHttp, type ProbeOutcome } from './web-function-runner.js';
 
-/** Where every lifecycle hook is served, on `Hooks.Port`. */
 export const MICROVM_HOOK_PATH_PREFIX = '/aws/lambda-microvms/runtime/v1/';
 
-/** The largest `runHookPayload` `run-microvm` accepts (16 KB). */
 export const MAX_RUN_HOOK_PAYLOAD_BYTES = 16 * 1024;
 
-/** How long a refused / 503 build hook waits before the next attempt. */
 export const HOOK_RETRY_INTERVAL_MS = 250;
 
-/** One hook POST's result. */
 export type HookPostResult =
   | { kind: 'status'; status: number; body: string }
-  /** Refused or reset: nothing listens on the hooks port (yet). */
   | { kind: 'refused' }
-  /** The request was held open past its deadline. */
   | { kind: 'timeout' };
 
-/** Seams for the hook driver, injectable in unit tests. */
 export interface MicrovmHookDeps {
   post: (
     host: string,
@@ -34,17 +27,14 @@ export interface MicrovmHookDeps {
   ) => Promise<HookPostResult>;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
-  /** Whether the container still runs; a build hook poll fails fast once it does not. */
   isAlive?: () => Promise<boolean>;
 }
 
-/** The host:port cdk-local reaches the container's `Hooks.Port` on. */
 export interface HookEndpoint {
   host: string;
   port: number;
 }
 
-/** A hook failed; the message names the hook, the answer and the next step. */
 export class MicrovmHookError extends CdkLocalError {
   constructor(message: string, code: string = 'LOCAL_START_MICROVM_HOOK_FAILED') {
     super(message, code);
@@ -53,12 +43,10 @@ export class MicrovmHookError extends CdkLocalError {
   }
 }
 
-/** A generated MicroVM id, shaped as the cloud's (`mvm-<uuid>`). */
 export function generateMicrovmId(): string {
   return `mvm-${randomUUID()}`;
 }
 
-/** The `/run` hook's request body: `{ microvmId, runHookPayload }`, the payload only when given. */
 export function runHookBody(microvmId: string, runHookPayload: string | undefined): string {
   return JSON.stringify({
     microvmId,
@@ -66,14 +54,6 @@ export function runHookBody(microvmId: string, runHookPayload: string | undefine
   });
 }
 
-/**
- * Poll a build hook (`/ready` or `/validate`) the way the image build does:
- * 503 — and, locally, a refused connection while the app is still starting —
- * means "not yet" and is retried until `timeoutMs`; 200 means done; any other
- * status fails. A request held open until the deadline fails too: the cloud
- * ends the build when that happens, so a hook must answer 503 at once.
- * Returns the number of attempts made.
- */
 export async function pollBuildHook(
   hook: MicrovmBuildHook,
   endpoint: HookEndpoint,
@@ -122,11 +102,6 @@ export async function pollBuildHook(
   );
 }
 
-/**
- * Call a MicroVM hook (`/run`, `/suspend`, `/resume`, `/terminate`) once, as
- * the service does: it must answer 200 within `timeoutMs`. Anything else fails
- * naming the answer.
- */
 export async function callRuntimeHook(
   hook: MicrovmRuntimeHook,
   endpoint: HookEndpoint,
@@ -154,12 +129,7 @@ export async function callRuntimeHook(
   );
 }
 
-/**
- * With no `/ready` hook, wait until the application answers ANY HTTP request
- * on `endpoint` (the hooks port when hooks are configured, else 8080) — what
- * a snapshot taken after the app started amounts to locally. A TCP accept is
- * not enough: Docker's port forwarder accepts before the app listens.
- */
+/** A TCP accept is not enough: Docker's port forwarder accepts before the app listens. */
 export async function waitForAppAnswer(
   endpoint: HookEndpoint,
   timeoutMs: number,
@@ -205,7 +175,6 @@ function bodySuffix(body: string): string {
   return ` Body: ${displayToolOutput(clipped)}`;
 }
 
-/** One POST to a hook path. Exported for unit testing. */
 export function postHook(
   host: string,
   port: number,
@@ -251,8 +220,6 @@ export function postHook(
         res.on('error', () => settle({ kind: 'status', status: res.statusCode ?? 0, body: '' }));
       }
     );
-    // A whole-request deadline (connect + response), so a hook held open is a
-    // `timeout`, and a connect that never completes is too.
     const timer = setTimeout(() => {
       settle({ kind: 'timeout' });
       req.destroy();
@@ -262,7 +229,6 @@ export function postHook(
   });
 }
 
-/** The real seams: an HTTP POST, `setTimeout`, `Date.now`. */
 export const defaultHookDeps: MicrovmHookDeps = {
   post: postHook,
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),

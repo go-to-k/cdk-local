@@ -4,59 +4,29 @@ import { getLogger } from '../utils/logger.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 
 /**
- * Serve a request URI from a local directory standing in for a distribution's
- * S3 origin (issue #363). The local directory is the BucketDeployment source
- * asset cdk-local resolves out of the cloud assembly — the same files that
- * would be uploaded to the bucket — so a routing change can be checked against
- * the ACTUAL keys, default-root-object, and custom-error fallback the deployed
- * distribution would resolve, without a deploy.
- *
- * Origin semantics reproduced (NOT the managed S3 service):
- *   - `DefaultRootObject` is appended ONLY at the root path `/` — CloudFront
- *     does NOT auto-append `index.html` to sub-paths (that is exactly what a
- *     viewer-request rewrite function does, which is why this command runs the
- *     function in front of the origin).
- *   - A missing key returns a 403/404 the way an OAC-fronted private bucket
- *     does (S3 returns 403 AccessDenied for a missing key when ListBucket is
- *     not granted — the common static-site setup); the distribution's
- *     `CustomErrorResponses` then map that to a response page (the SPA
- *     fallback).
+ * CloudFront appends DefaultRootObject only at `/`; an OAC private bucket returns 403, not 404,
+ * for a missing key.
  */
 
-/** A distribution `CustomErrorResponses[]` entry, resolved to plain values. */
 export interface ResolvedCustomErrorResponse {
   errorCode: number;
   responsePagePath?: string;
   responseCode?: number;
 }
 
-/** The result of resolving a URI against the static origin. */
 export interface StaticOriginResult {
   statusCode: number;
   headers: Record<string, string>;
   body: Buffer;
 }
 
-/**
- * Resolve a URI against one or more local origin directories, honoring the
- * default root object and the distribution's custom error responses. The
- * directories are searched in order (a BucketDeployment can layer multiple
- * sources onto one bucket; later sources overlay earlier ones in the cloud, so
- * the first directory that has the key wins here).
- */
 export function serveFromStaticOrigin(input: {
   localDirs: readonly string[];
   /**
-   * Refuse a file whose REAL path leaves its directory (a symlink pointing
-   * elsewhere). Set for directories the asset manifest named; an `--origin`
-   * override is the user's own directory and is served as-is.
+   * Set containLinks only for manifest-named directories; an `--origin` override is served as-is,
+   * symlinks included.
    */
   containLinks?: boolean;
-  /**
-   * Directories under which a key with a `.`-prefixed component (other than
-   * `.well-known`) is not served — the accepted absolute `--no-staging` source
-   * folders, judged on the request key AND on the file's real path.
-   */
   hideDotfilesIn?: readonly string[];
   uri: string;
   defaultRootObject?: string;
@@ -70,11 +40,6 @@ export function serveFromStaticOrigin(input: {
     return { statusCode: 200, headers: { 'content-type': contentTypeForKey(key) }, body: direct };
   }
 
-  // Missing key -> the origin would 403 (private/OAC bucket) or 404. Mirror
-  // CloudFront: try the matching CustomErrorResponses entry. We classify a
-  // missing key as 403 to match the OAC-fronted private-bucket default, which
-  // is what static-site CDK apps overwhelmingly use; an app that mapped 404
-  // instead is also honored because we try BOTH codes' error responses.
   for (const candidate of resolveErrorResponseCandidates(input.customErrorResponses)) {
     const body = readKey(input.localDirs, candidate.errorKey, containLinks, hideIn);
     if (body) {
@@ -86,7 +51,6 @@ export function serveFromStaticOrigin(input: {
     }
   }
 
-  // No custom-error page (or its file is missing too): a plain 404.
   return {
     statusCode: 404,
     headers: { 'content-type': 'text/plain; charset=utf-8' },
@@ -94,22 +58,11 @@ export function serveFromStaticOrigin(input: {
   };
 }
 
-/** A `CustomErrorResponses` entry resolved to the object key to serve + the status to return. */
 export interface ErrorResponseCandidate {
-  /** The object key of the error page (leading slash stripped). */
   errorKey: string;
-  /** The status code to return when this error page is served. */
   responseCode: number;
 }
 
-/**
- * Resolve the ordered list of custom-error-page candidates to try when an
- * origin object is missing/forbidden, shared by the local-dir static origin and
- * the deployed-S3 read-through origin so the 403-then-404 priority + the
- * `ResponseCode` mapping live in ONE place. We try 403 first then 404 because a
- * missing key on an OAC-fronted private bucket returns 403 AccessDenied (the
- * common static-site setup), but an app that mapped 404 instead is also honored.
- */
 export function resolveErrorResponseCandidates(
   customErrorResponses?: readonly ResolvedCustomErrorResponse[]
 ): ErrorResponseCandidate[] {
@@ -126,13 +79,6 @@ export function resolveErrorResponseCandidates(
   return out;
 }
 
-/**
- * Map a request URI to an S3 object key. The query string / fragment is
- * dropped, the leading slash is removed, and the root path (`/` or empty)
- * resolves to the default root object. A URI ending in `/` is NOT auto-indexed
- * (CloudFront does not), so it falls through to a missing key unless a function
- * rewrote it.
- */
 export function uriToKey(uri: string, defaultRootObject?: string): string {
   let path = uri;
   const q = path.indexOf('?');
@@ -145,17 +91,6 @@ export function uriToKey(uri: string, defaultRootObject?: string): string {
   return stripped;
 }
 
-/**
- * Read a key from the first directory that contains it as a regular file.
- * Path-traversal safe: a `../` in the key never leaves the origin directory
- * (`safeJoin`, always), and with `containLinks` neither does a symlink.
- * Returns `undefined` when no directory has the key.
- *
- * The symlink half is {@link realPathInsideRoot}, not `safeJoin`: `safeJoin`
- * judges the path's TEXT, and `statSync` / `readFileSync` follow links, so a
- * `cdk.out/asset.x/index.html -> ~/.aws/credentials` inside a contained origin
- * directory used to be served (go-to-k/cdk-local#745).
- */
 function readKey(
   localDirs: readonly string[],
   key: string,
@@ -170,15 +105,12 @@ function readKey(
     if (containLinks) {
       const real = realPathInsideRoot(dir, joined);
       if (real === false) continue;
-      // Read the REAL path that was judged, so the final component is not
-      // re-followed. A concurrent rewrite of the assembly's directories is
-      // out of scope, as for every containment check here.
+      // Read the judged REAL path so the final symlink is not re-followed.
       if (real !== undefined) resolved = real;
     }
     if (hideDotfilesIn.has(dir) && isHiddenKey(dir, key, resolved)) {
-      // Warn only for an entry that EXISTS: requests for made-up hidden keys
-      // must not grow the dedupe set or the log (any page in the user's
-      // browser can reach this loopback server).
+      // Warn only for existing files: any browser page can reach this loopback server and grow the
+      // dedupe set and log.
       if (isExistingFile(resolved)) warnHiddenKey(dir, key, resolved);
       continue;
     }
@@ -192,10 +124,6 @@ function readKey(
   return undefined;
 }
 
-/**
- * Join `key` onto `dir`, rejecting any result that escapes `dir` (Zip-Slip /
- * path-traversal guard). Returns `undefined` when the key would escape.
- */
 export function safeJoin(dir: string, key: string): string | undefined {
   const candidate = normalize(join(dir, key));
   const root = normalize(dir);
@@ -204,12 +132,6 @@ export function safeJoin(dir: string, key: string): string | undefined {
   return candidate;
 }
 
-/**
- * `file`'s REAL path (every symbolic link followed by the kernel) when it lies
- * inside `root`'s real path; `false` when it leaves it, with a warning once per
- * file; `undefined` when either does not resolve — the read after it fails the
- * same way, so it reaches nothing.
- */
 function realPathInsideRoot(root: string, file: string): string | false | undefined {
   let realFile: string;
   let realRoot: string;
@@ -235,28 +157,15 @@ function realPathInsideRoot(root: string, file: string): string | false | undefi
   return false;
 }
 
-/** Files already warned about; a browser re-requests the same key. */
 const warnedEscapes = new Set<string>();
 
-/**
- * Whether a key under an accepted absolute `--no-staging` folder names a
- * hidden entry — on the request key itself, or on the file's REAL path relative
- * to the folder's real path (a link inside the folder pointing at `.env`).
- * `.well-known` is the one hidden name served, for parity with a deployed
- * bucket's ACME / app-association files. The caller warns, and only for an
- * entry that exists.
- */
 function isHiddenKey(dir: string, key: string, resolved: string): boolean {
   const hidden = (rel: string): boolean =>
     rel
       .split(/[\\/]/)
-      // `.` / `..` are navigation, not names (`safeJoin` already confines
-      // them); treating them as hidden made `a/../index.html` "hidden".
       .some((c) => c.startsWith('.') && c !== '.' && c !== '..' && c !== '.well-known');
-  // Only for an entry that EXISTS: a missing key has no real path, and the
-  // lexical one relative to the folder's real path can read `../../tmp/...`
-  // (a symlinked parent such as `/tmp` -> `/private/tmp`), whose `..` would
-  // flag every plain 404 as hidden.
+  // Only for existing entries: a lexical path vs a realpath'd folder can contain `..` and flag
+  // every 404 as hidden.
   let realRel = '';
   try {
     realRel = relative(realpathSync.native(dir), realpathSync.native(resolved));
@@ -275,9 +184,8 @@ function isExistingFile(p: string): boolean {
 }
 
 /**
- * Warn once per withheld FILE. Keyed on the resolved path, not the request
- * key: `x/../.env`, `xx/../.env`, ... are unbounded spellings of one file, and
- * keying on them let any client grow this set and the log without limit.
+ * Key on the resolved path, not the request key: one file has unbounded spellings (log/set
+ * growth).
  */
 function warnHiddenKey(dir: string, key: string, resolved: string): void {
   if (warnedHiddenKeys.has(resolved)) return;
@@ -289,7 +197,6 @@ function warnHiddenKey(dir: string, key: string, resolved: string): void {
   );
 }
 
-/** Hidden keys already warned about. */
 const warnedHiddenKeys = new Set<string>();
 
 function stripLeadingSlash(s: string): string {
@@ -304,7 +211,6 @@ function decodeURIComponentSafe(s: string): string {
   }
 }
 
-/** Minimal extension -> MIME map for the common static-site asset types. */
 const MIME_BY_EXT: Record<string, string> = {
   html: 'text/html; charset=utf-8',
   htm: 'text/html; charset=utf-8',
@@ -333,7 +239,6 @@ const MIME_BY_EXT: Record<string, string> = {
   webmanifest: 'application/manifest+json',
 };
 
-/** Resolve a Content-Type for an object key by extension. */
 export function contentTypeForKey(key: string): string {
   const dot = key.lastIndexOf('.');
   if (dot === -1 || dot === key.length - 1) return 'application/octet-stream';
