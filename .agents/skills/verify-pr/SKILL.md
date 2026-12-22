@@ -158,7 +158,7 @@ Run each check and report pass/fail.
     referenced from this PR's; **(c) won't-do** — the PR body or a comment
     names the nit and why shipping as-is is right.
 
-13. **PR title + body freshness** (skip if no PR exists yet). Follow-up commits
+13. **PR title + body freshness** (pending until the PR exists). Follow-up commits
     stale both.
     - Title: confirm it still describes the union of commits on the branch;
       update with `gh api -X PATCH repos/{owner}/{repo}/pulls/{number}
