@@ -165,7 +165,8 @@ push, `/run-integ`, the recommended `/check` + `/check-docs` + `/verify-pr` pass
 1. `/merge-pr <#>` — squash-merges from the feature worktree and cleans the
    worktree + local + remote branch in one pass. **Launched IN-PLACE: stop at
    the `state=MERGED` confirmation** and skip its LOCAL-CLEANUP step, which would delete the
-   cwd this hunt runs in and the branch it stands on. The TREE belongs to whoever
+   cwd this hunt runs in and the branch it stands on; still run its
+   remote-branch check. The TREE belongs to whoever
    created it; say so in the report.
 2. **Confirm the worktree YOU added is gone** — check `git worktree list` for
    YOURS specifically. One you did not add may be a live peer lane, and the
