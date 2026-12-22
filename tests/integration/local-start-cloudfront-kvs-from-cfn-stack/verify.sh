@@ -1,36 +1,9 @@
 #!/usr/bin/env bash
-#
-# Real-AWS validation for `cdkl start-cloudfront --from-cfn-stack` against a
-# CloudFront KeyValueStore (issue #399).
-#
-# A CloudFront Function's `cf.kvs().get(key)` read is served by the real
-# `cloudfront-keyvaluestore` `GetKey` data-plane API: --from-cfn-stack resolves
-# the deployed store's ARN from the stack's resources, then a local request
-# reads the DEPLOYED key. The only way to exercise the GetKey round-trip + the
-# deployed-ARN resolution is to deploy via the upstream `cdk` CLI and serve
-# locally. No Docker (pure S3 + KVS + CloudFront Function).
-#
-# Steps:
-#   1. install + build cdk-local + fixture deps
-#   2. pre-flight orphan scan, then cdk deploy (upstream CDK CLI), which seeds
-#      the KeyValueStore with /go -> /foo/index.html
-#   3. --from-cfn-stack: serve the distribution + GET /go -> assert the KVS
-#      rewrite to /foo/index.html fired (the deployed store's value, read via
-#      GetKey)
-#   4. baseline (no --from-cfn-stack): GET /go -> the read fails (no binding),
-#      so /go is served unrewritten (404, NOT the foo page)
-#   5. cdk destroy --force + port sweep
-#
-# Run via `/run-integ local-start-cloudfront-kvs-from-cfn-stack`. Requires AWS
-# credentials with deploy permissions + `cloudfront-keyvaluestore:GetKey`, and
-# the global `cdk` (aws-cdk) CLI on $PATH.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique stack name (issue #582): every AWS-deploying fixture used to
-# hard-code ONE name, so two worktree lanes shared one CloudFormation stack.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdkLocalStartCfKvsFromCfnFixture)"
 TARGET="${STACK}/SiteDist"
@@ -78,7 +51,6 @@ fail() {
   exit 1
 }
 
-# boot_and_get <port> <uri> <body-out> [extra cdkl flags...]
 boot_and_get() {
   local port="$1" uri="$2" body_out="$3"
   shift 3
@@ -86,8 +58,7 @@ boot_and_get() {
   if lsof -ti "tcp:${port}" >/dev/null 2>&1; then
     lsof -ti "tcp:${port}" | xargs -r kill -9 || true
   fi
-  # -c withDistribution=true synths the distribution side locally (the deployed
-  # stack is store-only); --from-cfn-stack (when passed) resolves the KVS ARN.
+  # The deployed stack is store-only; `-c withDistribution=true` synths the distribution locally.
   ${CLI} start-cloudfront "${TARGET}" --port "${port}" -c withDistribution=true "$@" \
     > "${OUT_FILE}" 2>&1 &
   CDKL_PID=$!

@@ -10,17 +10,12 @@ export interface ConsumerStackProps extends cdk.StackProps {
 
 const BUSYBOX = 'public.ecr.aws/docker/library/busybox:1.36';
 
-/**
- * Prints the plain value it got as an argument, and DIGESTS of the API key
- * and the secret it got in its environment (never the values themselves).
- */
 const PROBE_SCRIPT = [
   'echo "[probe] arg=$1"',
   'echo "[probe] key_sha=$(printf %s "$API_KEY" | sha256sum | cut -c1-64)"',
   'echo "[probe] secret_sha=$(printf %s "$DB_SECRET" | sha256sum | cut -c1-64)"',
 ].join('; ');
 
-/** One busybox task, its container's fields overridden at the L1. */
 function task(
   scope: Construct,
   id: string,
@@ -44,24 +39,11 @@ function task(
   }
 }
 
-/**
- * Consumer for the producer-secret integ (go-to-k/cdkd#6339). Every
- * cross-stack value is a literal `Fn::ImportValue`, the shape a hand-written
- * or `cdk deploy`-ed template carries.
- *
- *   - ProbeTask: the plain export as a Command argument (served on the
- *     argv), the API key in Environment (served value-less, `-e API_KEY`),
- *     and the nested secret's ARN as a Secrets ValueFrom (resolved).
- *   - RefusedTask: the API key inside a Command element, which `run-task`
- *     must refuse before starting anything.
- */
 export class ConsumerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ConsumerStackProps) {
     super(scope, id, props);
     const importOf = (name: string) => ({ 'Fn::ImportValue': name });
 
-    // The role ECS would read the secret with; cdk-local reads it with the
-    // caller's own credentials, so it is never assumed here.
     const executionRole = new iam.Role(this, 'ProbeExecutionRole', {
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
     });

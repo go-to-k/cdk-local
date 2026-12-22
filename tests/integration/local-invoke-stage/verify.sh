@@ -1,40 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — local-invoke-stage integ test (go-to-k/cdk-local#746)
-#
-# Fully local: nothing is deployed to AWS. The app is a top-level stack plus a
-# NESTED cdk.Stage:
-#
-#   CdklLocalInvokeStageTop                  marker "top"
-#   CdklLocalInvokeStage/Inner/Api           marker "api"
-#   CdklLocalInvokeStage/Inner/ApiV2         marker "apiv2"
-#   CdklLocalInvokeStageOther                marker "other" (distinct ids)
-#
-# The first three carry the SAME logical ids (one shared construct), and the
-# Stage stacks reach their asset — staged ONCE into the app's outdir — as
-# `../../asset.<hash>`. Before #746 cdk-local enumerated only the top-level
-# stack, so no command could reach a Stage target at all. The arms:
-#
-#   1-3. `cdkl invoke` each stack's handler by its display path; the response
-#        marker proves the stack the target resolved to (`Api` vs `ApiV2`
-#        shares a prefix, `CdklLocalInvokeStage` is a Stage id, not a stack).
-#   3b.  `cdkl invoke` a CONTAINER Lambda in the Stage stack: its image asset
-#        is found through the stack's own asset manifest, named after the
-#        artifact id rather than the physical name.
-#   4.   A bare target is refused as multi-stack: a Stage stack counts.
-#   5.   `cdkl start-api <Stage target>` with NO --stack infers the Stage stack
-#        from the target, serves exactly one API, and routes to `api`.
-#   5b.  A subset spanning a Stage stack AND `CdklLocalInvokeStageOther` (whose
-#        logical ids no other stack shares) synthesizes every stack, the
-#        unserved `ApiV2` / top-level copies of the same ids included, yet
-#        boots: only the SERVED stacks are checked for colliding logical ids.
-#   6.   `cdkl start-api --all-stacks` is REFUSED: the clones share logical ids,
-#        which start-api cannot serve side by side (never first-match).
-#
-# Run via `/run-integ local-invoke-stage` (recommended) or directly:
-#
-#     bash tests/integration/local-invoke-stage/verify.sh
-#
-# Requires Docker.
 
 set -euo pipefail
 
@@ -44,13 +8,8 @@ CLI="node $(git rev-parse --show-toplevel)/dist/cli.js"
 IMAGE="public.ecr.aws/lambda/nodejs:20"
 PORT=3746
 
-# --- capture (issue #577) --------------------------------------------------
-# Runs the command with its exit status captured EXPLICITLY, so `set -e` never
-# fires at an assignment. On a non-zero exit it prints the status, the last
-# stdout line and the tail of the captured stderr, and emits NOTHING on stdout,
-# so the assertion still runs and FAILS with its own text. Every copy of this
-# function is byte-identical; the fence is
-# tests/unit/integ-verify-capture-shape.test.ts.
+# Capture the exit status explicitly so `set -e` never aborts at the assignment; keep every copy
+# identical.
 CDKL_STDERR="$(mktemp)"
 capture() {
   local out rc=0
@@ -118,7 +77,6 @@ if [[ ! -d node_modules ]]; then
   vp install --prefer-offline
 fi
 
-# expect_marker <label> <target> <marker>
 expect_marker() {
   local label="$1" target="$2" marker="$3" result
   echo "==> ${label}: cdkl invoke ${target}"
@@ -204,7 +162,6 @@ grep -q "declared by" "${LOG_FILE}" && fail "start-api (subset) reported a logic
 SERVERS=$(grep -c "Server listening" "${LOG_FILE}") || SERVERS=0
 [[ "${SERVERS}" -eq 2 ]] || fail "start-api (subset): expected exactly 2 servers, got ${SERVERS}"
 echo "    ok: 2 servers, no collision refusal"
-# Each served stack answers with its OWN handler (one port per API).
 MARKERS=""
 for p in "${PORT}" "$((PORT + 1))"; do
   R=""
@@ -222,8 +179,7 @@ SERVER_PID=""
 : >"${LOG_FILE}"
 
 echo "==> [6/6] start-api --all-stacks is refused: the Stage clones share logical ids"
-# Backgrounded and BOUNDED: were the refusal to regress, the server would
-# serve forever instead of exiting.
+# Backgrounded and bounded: if the refusal regresses, the server never exits.
 ${CLI} start-api --all-stacks --port "${PORT}" --no-pull >"${REFUSAL_LOG}" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 120); do

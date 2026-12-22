@@ -5,43 +5,6 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vite-plus/test';
 
-/**
- * Fence for the two jobs `.github/workflows/ci.yml` grew when the `main` branch
- * ruleset started requiring a status check — `ci-ok` and `release-pr-not-stale`.
- *
- * `ci-ok` is the SINGLE check the ruleset requires, and with auto-merge armed on
- * the release PR and on dependabot PRs, nobody is reading the checks at the
- * moment a merge happens. So the failure that matters is not "went red when it
- * should have been green" — that is loud and self-correcting — but "went GREEN
- * having examined nothing", which is indistinguishable from a clean run at
- * every surface a human or a hook looks at. Three such vacuities are reachable:
- *
- *   1. A job is added to the file and not to `ci-ok`'s `needs:`. It is then
- *      outside the gate and can be red under a green `ci-ok`.
- *   2. `if: always()` is dropped. `ci-ok` is then SKIPPED whenever an upstream
- *      job fails — and a skipped required check counts as PASSING.
- *   3. `RESULTS` renders empty. `for r in ${RESULTS}` runs zero times and the
- *      step exits 0. The `EXPECTED_UPSTREAM` count is the floor, and it is only
- *      a floor while it EQUALS the `needs:` length, asserted here rather than
- *      trusted to the comment beside it.
- *
- * `release-pr-not-stale` is a CHECKER, so it carries the same obligation every
- * checker here does: prove it still REFUSES, not merely that it ran. Its body
- * is three git invocations, each of which rots silently — drop the `!` from the
- * `merge-base` test, drop the `--` from `rev-list`, shrink the file list, and it
- * passes on every input including the stale one it exists to refuse.
- *
- * Both shells are EXTRACTED from the workflow and EXECUTED, never re-typed: a
- * copy in this file would keep passing after the workflow's copy was broken.
- * The workflow is read as TEXT rather than through a YAML parser: when this was
- * written the repo shipped no YAML library (the reason `release-please-v0.test.ts`
- * in this directory records), and the `yaml` devDependency that arrived later
- * with `node-floor-sync.test.ts` (go-to-k/cdk-local#722) changes nothing here —
- * both shells are block scalars EXECUTED verbatim, so the text slice IS the
- * subject, and re-reading it through a parser would only add a second way for
- * the extraction to drift from the runner's.
- */
-
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const CI_YML = join(repoRoot, '.github', 'workflows', 'ci.yml');
 const RELEASE_YML = join(repoRoot, '.github', 'workflows', 'release.yml');
@@ -50,7 +13,6 @@ function ci(): string {
   return readFileSync(CI_YML, 'utf8');
 }
 
-/** Everything from a step's `- name:` line up to the next step at that indent. */
 function stepSlice(stepName: string): string {
   const yml = ci();
   const start = yml.indexOf(`- name: ${stepName}`);
@@ -64,7 +26,6 @@ function stepSlice(stepName: string): string {
   return yml.slice(start, next === -1 ? undefined : next);
 }
 
-/** That step's `run: |` body, dedented to what the runner hands to bash. */
 function runBody(stepName: string): string {
   const lines = stepSlice(stepName).split('\n');
   const runIdx = lines.findIndex((l) => /^\s*run: \|\s*$/.test(l));
@@ -85,37 +46,17 @@ function runBody(stepName: string): string {
 }
 
 /**
- * The ONLY step `if:` this workflow is allowed to carry, keyed exactly.
- *
- * Two PREDICATE-shaped exemptions were tried here and both were holes:
- *
- *   1. `failure()` / `cancelled()` exempt outright. A job whose only work is
- *      gated on `failure()` skips on every green path, reports `success`, and
- *      ci-ok counts it — the exact vacuity this fence exists for.
- *   2. Exempt when "some step is unconditional". Every job opens with an
- *      unconditional `uses: actions/checkout@…`, so that predicate is TRUE for
- *      every job by construction and (1) came straight back. Gating all five
- *      `run:` steps of `check-build-test` while leaving the two `uses:` steps
- *      alone yielded zero offenders.
- *
- * A FLOOR on unconditional `run:` steps would close (2) but still admits gating
- * four of five. So the exemption is an exact allow-list instead: the diagnostic
- * dump this repo really carries, and nothing else. A new gated step is a
- * deliberate decision, made here, with a reason — and `carries no stale
- * step-condition exemption` re-audits the list every run.
+ * Exact allow-list on purpose: predicate exemptions let a job skip its real work and still report
+ * success.
  */
 const ALLOWED_STEP_CONDITIONS: { job: string; step: string; if: string }[] = [
   {
-    // Dumps Node's crash reports when the job has ALREADY failed. It adds a
-    // gated step beside five unconditional ones and removes no work from the
-    // green path, so it cannot make a failing job report success.
     job: 'check-build-test',
     step: 'Dump Node diagnostic reports (on failure)',
     if: 'failure()',
   },
 ];
 
-/** The `- name:` a step slice belongs to, or undefined for an unnamed step. */
 function stepNameAt(jobSlice: string, offset: number): string | undefined {
   const before = jobSlice.slice(0, offset);
   const opener = before.lastIndexOf('\n      - ');
@@ -131,7 +72,6 @@ function isAllowedStepCondition(job: string, step: string | undefined, cond: str
   );
 }
 
-/** Job ids, read from below `jobs:` so `on:`'s own 2-space keys cannot leak in. */
 function jobNames(): string[] {
   const yml = ci();
   const jobsAt = yml.indexOf('\njobs:\n');
@@ -145,21 +85,14 @@ function ciOkNeeds(): string[] {
   return (m as RegExpExecArray)[1]!.split(',').map((s) => s.trim());
 }
 
-/** Everything from a job's `  <id>:` line to the next job at that indent. */
 function stepSliceForJob(jobId: string): string {
   const yml = ci();
   const header = `\n  ${jobId}:\n`;
   const start = yml.indexOf(header);
   expect(start, `job \`${jobId}\` is gone from .github/workflows/ci.yml`).toBeGreaterThan(-1);
-  // Search AFTER the job's own header line — searching from `start + 1` finds
-  // that very line at offset 0 and yields a one-character slice, which then
-  // makes every `toContain` below fail for a reason that has nothing to do
-  // with the workflow.
   const bodyAt = start + header.length;
   const next = yml.slice(bodyAt).search(/^ {2}[a-zA-Z0-9_-]+:$/m);
   const slice = next === -1 ? yml.slice(start) : yml.slice(start, bodyAt + next);
-  // Non-vacuity: a slice that lost the body would satisfy every `not.toContain`
-  // in this file while asserting nothing.
   expect(slice.length, `the extracted slice for job \`${jobId}\` is empty`).toBeGreaterThan(
     header.length
   );
@@ -187,8 +120,6 @@ function bashStatus(script: string, env: Record<string, string>, cwd?: string): 
 describe('ci-ok — the single required status check', () => {
   it('gates every other job in the workflow', () => {
     const names = jobNames();
-    // Non-vacuity floor: with one job the set equality below is trivially
-    // satisfiable and this case attests to nothing.
     expect(
       names.length,
       'ci.yml has fewer jobs than when this fence was written — re-read it before lowering this floor.'
@@ -225,28 +156,15 @@ describe('ci-ok — the single required status check', () => {
   });
 
   it('lets the shell exit status decide the job', () => {
-    // The cases below EXECUTE the extracted shell, so they attest that its TEXT
-    // is correct — never that the runner acts on its exit status.
-    // `continue-on-error: true` or a step-level `if:` severs that link and the
-    // job reports success having decided nothing.
     for (const jobId of ['ci-ok', 'release-pr-not-stale']) {
       const slice = stepSliceForJob(jobId);
       expect(slice, `${jobId} job`).not.toMatch(/^ {4}continue-on-error:[ \t]*true$/m);
       expect(slice, `${jobId} step`).not.toMatch(/^ {8}continue-on-error:[ \t]*true$/m);
     }
-    // ci-ok's own gate step must carry no `if:` at all (the JOB's `always()`
-    // is the intended condition and is asserted separately).
     expect(stepSlice('every upstream job succeeded or was skipped')).not.toMatch(/^ {8}if:/m);
   });
 
   it('keeps every gated job unconditional and failing', () => {
-    // Three levers let an upstream job stop contributing a real verdict while
-    // ci-ok still counts it, each landing a different `needs.*.result`:
-    //   job `if:`               -> `skipped`, which ci-ok ACCEPTS
-    //   job `continue-on-error` -> a FAILED job reports `success`
-    //   step `if:`              -> `success` with the step never executed
-    // All three give `seen == EXPECTED_UPSTREAM` and a green gate over a CI
-    // that decided nothing; the first two also read green in the Checks UI.
     const ALLOWED_CONDITIONAL = new Set(['ci-ok', 'release-pr-not-stale']);
     const offenders: string[] = [];
     for (const name of jobNames()) {
@@ -266,9 +184,6 @@ describe('ci-ok — the single required status check', () => {
           }
         }
       }
-      // NOT gated on ALLOWED_CONDITIONAL: a step-level `continue-on-error` is
-      // the job-level lever one level down — the step fails, the job reports
-      // `success`, and it reads green in the Checks UI too.
       if (/^ {8}continue-on-error:[ \t]*true$/m.test(slice)) {
         offenders.push(`${name} (step continue-on-error)`);
       }
@@ -283,14 +198,10 @@ describe('ci-ok — the single required status check', () => {
   });
 
   it('carries no stale step-condition exemption', () => {
-    // An entry whose step is gone, renamed, or no longer gated is an exemption
-    // for nothing — and the next author reads it as "this shape is fine here".
     const stale = ALLOWED_STEP_CONDITIONS.filter((a) => {
       const jobSlice = stepSliceForJob(a.job);
       if (!jobSlice.includes(`- name: ${a.step}`)) return true;
-      // A LITERAL line compare, not a built regex: every real condition here
-      // ends in `()`, which a `new RegExp` reads as an empty capture group —
-      // so the first cut matched `if: failure` and reported a live entry stale.
+      // Compare literally: in a RegExp the `()` of a condition is an empty group.
       const stepLines = stepSlice(a.step).split('\n');
       return !stepLines.includes(`        if: ${a.if}`);
     }).map((a) => `${a.job} > ${a.step}`);
@@ -302,24 +213,16 @@ describe('ci-ok — the single required status check', () => {
   });
 
   it('pins the least privilege each new job was given', () => {
-    // ci.yml has no top-level `permissions:`, so deleting either of these
-    // silently restores the repo-default token to a job that runs shell.
     expect(stepSliceForJob('ci-ok')).toMatch(/^ {4}permissions: \{\}$/m);
     expect(stepSliceForJob('release-pr-not-stale')).toMatch(/^ {6}contents: read$/m);
   });
 
   it('runs on every PR, so ci-ok can be a required check at all', () => {
-    // A `paths:`-filtered workflow does not start when nothing matches, so the
-    // required check never reports and every PR blocks forever at "Expected".
-    // `branches:` narrows the same way.
     const header = ci().slice(0, ci().indexOf('\njobs:\n'));
     const prBlock = /^ {2}pull_request:\n((?: {4}.*\n|\n)*)/m.exec(header);
     expect(prBlock, 'ci.yml no longer triggers on `pull_request`').not.toBeNull();
     const body = (prBlock as RegExpExecArray)[1] as string;
     expect(body).not.toMatch(/^ {4}paths(-ignore)?:/m);
-    // `types:` is the same trap with a different key: narrowing it to
-    // `[opened]` means a later push creates a head sha with NO check run, so
-    // the required check sits at "Expected" on that sha forever.
     expect(body).not.toMatch(/^ {4}types:/m);
     expect(body).toMatch(/^ {4}branches: \[main\]$/m);
   });
@@ -346,8 +249,6 @@ describe('ci-ok — the single required status check', () => {
     });
 
     it('fails when the results render empty', () => {
-      // THE case this floor exists for: the loop runs zero times, so without
-      // the count check "all good" and "examined nothing" are the same exit 0.
       expect(run('')).not.toBe(0);
     });
 
@@ -363,11 +264,8 @@ describe('release-pr-not-stale', () => {
   const STEP = 'release-please-owned files on main must be ancestors of this branch';
 
   interface Fixture {
-    /** Bare remote the guard's `git fetch origin main` will read. */
     remote: string;
-    /** Commit that last touched the file this fixture is about. */
     tip: string;
-    /** The commit before it — what a branch left behind would be cut from. */
     base: string;
   }
 
@@ -383,7 +281,6 @@ describe('release-pr-not-stale', () => {
       encoding: 'utf8',
       env: {
         ...process.env,
-        // Hermetic: a maintainer's global config must not decide the verdict.
         GIT_CONFIG_GLOBAL: '/dev/null',
         GIT_CONFIG_SYSTEM: '/dev/null',
         GIT_AUTHOR_NAME: 't',
@@ -401,15 +298,6 @@ describe('release-pr-not-stale', () => {
     return git(repo, 'rev-parse', 'HEAD');
   }
 
-  /**
-   * A main history ending in a commit that touches ONLY `lastFile`, so a branch
-   * cut at `base` is stale by that file and by nothing else — which is what
-   * makes each arm of the production loop separately observable.
-   *
-   * `seedManifest: false` builds a history where the manifest NEVER existed, so
-   * `git rev-list -1 ... -- <manifest>` comes back empty and the fail-closed
-   * branch is reached with the CHANGELOG arm passing.
-   */
   function makeRemote(name: string, lastFile: string, seedManifest = true): Fixture {
     const origin = join(scratch, `${name}-origin`);
     mkdirSync(origin);
@@ -435,8 +323,6 @@ describe('release-pr-not-stale', () => {
     scratch = mkdtempSync(join(tmpdir(), 'cdklocal-release-stale-'));
     changelogFixture = makeRemote('changelog', CHANGELOG);
     manifestFixture = makeRemote('manifest', MANIFEST);
-    // Main never had the manifest at all — the "cannot answer" path, with the
-    // CHANGELOG arm deliberately able to pass so it cannot mask the verdict.
     noManifestFixture = makeRemote('nomanifest', CHANGELOG, false);
   });
 
@@ -444,7 +330,6 @@ describe('release-pr-not-stale', () => {
     rmSync(scratch, { recursive: true, force: true });
   });
 
-  /** A release branch cut from `at`, with release-please's own commit on top. */
   function releaseBranchAt(fixture: Fixture, at: string): string {
     const wt = join(scratch, `wt-${cloneSeq++}`);
     execFileSync('git', ['clone', '-q', fixture.remote, wt], {
@@ -459,11 +344,6 @@ describe('release-pr-not-stale', () => {
     bashStatus(runBody(STEP), { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' }, cwd);
 
   describe('the checkout the guard depends on', () => {
-    // `refs/pull/N/merge` has the base already merged in, so every ancestry
-    // question answers "yes" no matter how stale the branch is. Losing this
-    // `ref:` is the one mutation that makes the whole job vacuous while its
-    // shell is still perfectly correct — and a suite that reads only the
-    // ancestry step stays green through it.
     it('takes the PR HEAD, not the default merge ref', () => {
       expect(stepSliceForJob('release-pr-not-stale')).toContain(
         'ref: ${{ github.event.pull_request.head.sha }}'
@@ -483,23 +363,15 @@ describe('release-pr-not-stale', () => {
     });
 
     it('fails when main moved CHANGELOG.md after the branch was cut', () => {
-      // The shape release-please leaves behind: a `chore(docs):` commit
-      // produces no changelog entry, so it does not rebuild the PR, and merging
-      // the stale branch reverts the normalization while GitHub reports
-      // MERGEABLE.
       const { status, output } = guard(releaseBranchAt(changelogFixture, changelogFixture.base));
       expect(status).not.toBe(0);
       expect(output).toContain(CHANGELOG);
       expect(output).toContain(changelogFixture.tip);
       expect(output).toContain('re-run release.yml');
-      // Only this arm may fire here — otherwise the case cannot tell a
-      // per-file check from one that refuses everything.
       expect(output).not.toContain(`${MANIFEST} was last changed`);
     });
 
     it('fails when main moved the manifest after the branch was cut', () => {
-      // Without this case the manifest arm never discriminates, and gating the
-      // ancestry test on `[ "${f}" = "CHANGELOG.md" ]` survives the suite.
       const { status, output } = guard(releaseBranchAt(manifestFixture, manifestFixture.base));
       expect(status).not.toBe(0);
       expect(output).toContain(MANIFEST);
@@ -508,9 +380,6 @@ describe('release-pr-not-stale', () => {
     });
 
     it('fails closed when an owned file has no history on main', () => {
-      // "The guard cannot answer" must not read as "the guard found nothing
-      // wrong". The CHANGELOG arm passes in this fixture, so the non-zero exit
-      // can only come from the empty-tip branch.
       const { status, output } = guard(releaseBranchAt(noManifestFixture, 'origin/main'));
       expect(status).not.toBe(0);
       expect(output).toContain('cannot evaluate staleness');
@@ -521,9 +390,6 @@ describe('release-pr-not-stale', () => {
 
   describe('the job stays wired to the thing it guards', () => {
     it('checks exactly the files release-please owns', () => {
-      // Read the loop's actual subject list rather than asserting a substring
-      // is absent — `not.toContain('package.json')` passes over an empty string
-      // and over a shell that checks nothing at all.
       const m = /^for f in (.+); do$/m.exec(runBody(STEP));
       expect(m, "the guard's `for f in ...; do` loop is gone").not.toBeNull();
       expect((m as RegExpExecArray)[1]!.trim().split(/\s+/).sort()).toEqual(
@@ -535,16 +401,8 @@ describe('release-pr-not-stale', () => {
       expect(stepSliceForJob('release-pr-not-stale')).toContain(
         "if: startsWith(github.head_ref, 'release-please--')"
       );
-      // The prefix is OBSERVED, not just documented: release PRs here open from
-      // `release-please--branches--main--components--cdk-local`. If a head ever
-      // stops starting with `release-please--`, this job skips on every PR and
-      // `ci-ok` stays green over it.
-      //
-      // `branch-prefix` is NOT a release-please config key, so asserting its
-      // absence would be a fence over something that can never appear. What can
-      // actually move the prefix is a release-please MAJOR, and the action is
-      // SHA-pinned — so the pin's major is the real change vector: bumping it
-      // must force a re-check, and dependabot's patch bumps must not.
+      // A release-please major can move the release branch prefix ci.yml matches; patch bumps need
+      // no re-check.
       const pin = /googleapis\/release-please-action@[0-9a-f]{40} # v(\d+)/.exec(
         readFileSync(RELEASE_YML, 'utf8')
       );

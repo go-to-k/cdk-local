@@ -3,23 +3,7 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import type { Construct } from 'constructs';
 
-/**
- * Fixture for `cdkl start-alb` HTTPS termination.
- *
- * Mirrors `local-start-alb` but adds a second listener on HTTPS:443 that
- * forwards to the SAME target group, so the same 2-replica web service is
- * reachable over both HTTP and locally-terminated HTTPS. The local front-door
- * picks up the `protocol: 'HTTPS'` listener and generates a self-signed cert
- * (cached under `$XDG_CACHE_HOME/cdk-local/alb-https/`) — the deployed ALB's
- * ACM cert ARNs in `certificates[]` are NOT fetched (ACM private keys are
- * not retrievable by design), so we pass `certificates: []` here.
- *
- * The replica payload is a tiny Python HTTP server replying with its own
- * hostname; the integ harness curls both schemes and asserts the HTTPS path
- * reaches the same backing replicas as the HTTP path.
- */
-// chr(10) keeps this a clean newline-joined array (a literal '\n' would
-// split the line during synthesis).
+// Keep chr(10): a literal '\n' would split the line during synthesis.
 const HELLO_SERVER = [
   'import http.server,socket',
   'class H(http.server.BaseHTTPRequestHandler):',
@@ -71,10 +55,6 @@ export class LocalStartAlbHttpsStack extends cdk.Stack {
       defaultActions: [{ type: 'forward', targetGroupArn: targetGroup.ref }],
     });
 
-    // HTTPS:443 forwards to the same target group. The deployed listener's
-    // ACM cert ARNs would normally live in `certificates[]`, but cdk-local
-    // does not fetch ACM private keys (they are not retrievable), so the
-    // local front-door generates a self-signed cert on its own.
     new elbv2.CfnListener(this, 'WebHttpsListener', {
       loadBalancerArn: loadBalancer.ref,
       port: 443,

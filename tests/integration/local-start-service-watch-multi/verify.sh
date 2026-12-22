@@ -1,50 +1,8 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-service-watch-multi integ test
-# (Phase 2 of issue #214 — multi-replica rolling deploy)
-#
-# Exercises `cdkl start-service --watch` end-to-end against a 2-replica
-# service with Service Connect, asserting that a continuous external
-# probe observes zero connection refusals across a rolling reload.
-# Deploys nothing.
-#
-# Probe shape:
-#   - A busybox sidecar joined to the same cdkl-svc docker network
-#     resolves the service via the Service Connect DNS alias `srv`
-#     (Docker's embedded DNS round-robins between the live replicas
-#     carrying `--network-alias srv`). Every ~50ms the sidecar wgets
-#     `http://srv:8080/` and appends the response (or `FAIL`) to its
-#     own stdout, which `docker logs` reads back at the end.
-#
-# What it proves:
-#   1. Two replicas boot at gen 0; the service serves v1.
-#   2. Editing `webapp/server.sh` (v1 -> v2) triggers a single reload.
-#   3. The rolling primitive starts a shadow replica per logical slot
-#      under a bumped generation suffix, atomically swaps Cloud Map /
-#      Docker DNS pointers, then retires the old replica.
-#   4. The probe captures BOTH v1 and v2 responses (proves the roll
-#      reached every replica) AND zero `FAIL` lines (proves the
-#      service stayed available end-to-end across the roll).
-#   5. After the roll completes, only v2 responses appear (proves the
-#      OLD replicas are fully retired — no stale image survived).
-#   6. Phase 2 (issue #805): a Dockerfile edit forces the REBUILD path while
-#      the new server.sh binds 4s late; a fresh probe must again see zero
-#      failures, proving each shadow stays unresolvable until it listens.
-#   7. Phase 3 (issue #812): `docker kill` one replica; while the restart
-#      boots the late-binding app, a peer probe must see zero failures.
-#   8. SIGTERM tears down every cdkl-* container + network cleanly.
-#
-# Run via `/run-integ local-start-service-watch-multi`. Requires Docker.
 
 set -euo pipefail
 
-# --- built-image cleanup (issue #603) ---------------------------------------
-# Sourced BEFORE the `cd` below, matching the idiom the other _lib consumers
-# use: `${BASH_SOURCE[0]}` holds the path this script was INVOKED with, so it
-# stops resolving the moment the cwd changes.
-# Namespace(s) for this fixture: the replicas run a `ContainerImage.fromAsset` image (one at boot, one per watcher rebuild).
-# The snapshot/delta primitive is shared because it DELETES images on a daemon
-# other lanes share; see tests/integration/_lib/image-cleanup.sh for why it is
-# not copied per fixture and what it deliberately fails closed on.
+# Source before the `cd`: `${BASH_SOURCE[0]}` is relative to the invocation cwd.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/image-cleanup.sh"
 
 cd "$(dirname "$0")"
@@ -110,13 +68,11 @@ cleanup() {
   docker network ls --filter "name=cdkl-" --format '{{.ID}}' \
     | xargs -r docker network rm >/dev/null 2>&1 || true
   rm -f "${LOG_FILE}" "${PROBE_LOG}"
-  # LAST: `docker image rm` is unforced, so it must run after the container
-  # sweep above has released the tags.
+  # Must run after the container sweep: `docker image rm` is unforced.
   integ_image_cleanup_run
 }
 trap cleanup EXIT INT TERM
 
-# Pre-test orphan sweep — a failed previous run can leak cdkl-* state.
 echo "==> Pre-test orphan sweep"
 docker ps -a --filter "name=cdkl-" --format '{{.ID}}' \
   | xargs -r docker rm -f >/dev/null 2>&1 || true
@@ -126,15 +82,8 @@ docker network ls --filter "name=cdkl-" --format '{{.ID}}' \
 echo "==> Verifying Docker is available"
 docker version --format '{{.Server.Version}}' >/dev/null
 
-# Snapshot AFTER the daemon check, so a docker-down run fails at the friendly
-# step above and the `[ -f ]` guard makes the cleanup a no-op.
-#
-# The `docker pull`s below run AFTER this snapshot, which looks unsafe and is
-# not: they pull `amazon/...` and `public.ecr.aws/...` base images, none of
-# which can match this fixture's `cdkl-*` reference filter, so they cannot
-# enter the delta. If you ever widen the filter or add a pull INTO the
-# namespace, move it above this line -- otherwise the cleanup would delete a
-# shared base image that other fixtures and other lanes depend on.
+# Snapshot after the daemon check. A pull matching `cdkl-run-task-*` must precede it, or cleanup deletes a
+# shared image.
 integ_image_cleanup_init 'cdkl-run-task-*'
 
 echo "==> Pulling fixture images"
@@ -157,20 +106,7 @@ reload_complete_count() {
   echo "${n}"
 }
 rolling_swap_count() {
-  # Match the per-replica reload completion log line. Two paths under
-  # `--watch` write this line, both proving the rolling sequencer
-  # touched each replica one at a time:
-  #   - Phase 2/3 rebuild path: "Rolling replica r<i> (gen <g>): swap
-  #     complete; old retired" (multi-replica) or
-  #     "Rolling replica r<i> (gen <g>): single-replica reload complete"
-  #     (single-replica degenerate path).
-  #   - Phase 4 soft-reload path: "Soft-reloaded replica r<i> (gen <g>):
-  #     restart + TCP-ready probe complete; Cloud Map + front-door
-  #     re-published."
-  #     Source-only edits route through this branch (no `docker build`).
-  # The fixture asserts the same per-replica completion count for either
-  # path so a future heuristic flip from rebuild → soft-reload (or the
-  # other way around) for the `webapp/server.sh` edit doesn't false-fail.
+  # Match both rebuild and soft-reload completion lines; either path is a valid reload.
   local n
   n=$(grep -cE \
     "Rolling replica .*(swap complete|single-replica reload complete)|Soft-reloaded replica .*restart \+ TCP-ready probe complete" \
@@ -208,7 +144,6 @@ if [[ "${BOOTED}" -ne 1 ]]; then
   exit 1
 fi
 
-# Confirm both replicas booted at generation 0.
 if ! grep -q "Booting replica 0" "${LOG_FILE}"; then
   echo "FAIL: expected to see 'Booting replica 0' in the boot log"
   cat "${LOG_FILE}"
@@ -221,7 +156,6 @@ if ! grep -q "Booting replica 1" "${LOG_FILE}"; then
 fi
 echo "    [2 replicas booted] OK"
 
-# Discover the shared cdkl-svc network so we can attach the probe sidecar.
 SHARED_NET=$(docker network ls --filter "name=cdkl-svc-" --format '{{.Name}}' | head -1)
 if [[ -z "${SHARED_NET}" ]]; then
   echo "FAIL: no cdkl-svc-* network found after boot"
@@ -230,19 +164,14 @@ if [[ -z "${SHARED_NET}" ]]; then
 fi
 echo "==> Shared service network: ${SHARED_NET}"
 
-# Probe sidecar: every ~50ms, wget the Service Connect alias `srv` and
-# print the response (or `FAIL`) to its own stdout. `docker logs` reads
-# back the full transcript at the end.
 echo "==> Starting probe sidecar (busybox, wget loop against http://srv:8080/)"
 docker run -d --rm --network "${SHARED_NET}" --name "${PROBE_CONTAINER}" \
   "${BUSYBOX_IMAGE}" \
   sh -c 'while true; do out=$(wget -q -O - --timeout=2 http://srv:8080/ 2>&1); if [ -z "$out" ]; then echo FAIL; else echo "$out"; fi; sleep 0.05; done' \
   >/dev/null
 
-# Give the probe a moment to gather baseline samples.
 sleep 2
 
-# Snapshot the probe so far — it should ONLY have v1 responses (no edit yet).
 BASELINE=$(docker logs "${PROBE_CONTAINER}" 2>&1 || true)
 BASELINE_FAIL=$(printf '%s\n' "${BASELINE}" | grep -c '^FAIL$' || true)
 BASELINE_V1=$(printf '%s\n' "${BASELINE}" | grep -c '^v1$' || true)
@@ -307,8 +236,6 @@ if [[ "${COMPLETED}" -eq 0 ]]; then
 fi
 echo "    [reload complete] OK"
 
-# After the rolling reload, the runner logs `swap complete` per replica
-# it rolled. We expect EXACTLY 2 swaps for a 2-replica service.
 SWAPS=$(rolling_swap_count)
 echo "==> Rolling swaps observed: ${SWAPS} (expect 2)"
 if [[ "${SWAPS}" -ne 2 ]]; then
@@ -318,10 +245,8 @@ if [[ "${SWAPS}" -ne 2 ]]; then
 fi
 echo "    [2 swaps observed] OK"
 
-# Issue #660 — the per-replica readiness probe must actually PASS. A probe
-# that times out still re-publishes the replica, so the swap count above
-# alone cannot tell a gated reload from an ungated one (on Docker Desktop
-# the old host-side probe timed out at the full budget on every reload).
+# A timed-out readiness probe still re-publishes the replica, so the swap count alone cannot catch
+# it.
 if grep -q "did not accept within" "${LOG_FILE}"; then
   echo "FAIL: a replica's TCP-ready probe timed out during the reload"
   grep "did not accept within" "${LOG_FILE}"
@@ -329,32 +254,20 @@ if grep -q "did not accept within" "${LOG_FILE}"; then
 fi
 echo "    [every TCP-ready probe passed] OK"
 
-# Give the probe a final moment to capture post-roll v2 responses.
 sleep 2
 
 echo "==> Stopping probe sidecar and capturing transcript"
 PROBE_OUT=$(docker logs "${PROBE_CONTAINER}" 2>&1 || true)
 docker rm -f "${PROBE_CONTAINER}" >/dev/null 2>&1 || true
 
-# Aggregate: line counts per response category. Only count NON-EMPTY
-# lines (a trailing blank from `docker logs` would otherwise inflate
-# the total and turn into a spurious `other` sample).
 TOTAL_SAMPLES=$(printf '%s\n' "${PROBE_OUT}" | grep -cE '^.+$')
 V1_SAMPLES=$(printf '%s\n' "${PROBE_OUT}" | grep -c '^v1$' || true)
 V2_SAMPLES=$(printf '%s\n' "${PROBE_OUT}" | grep -c '^v2$' || true)
-# Treat ANY line that names a connection / network failure as FAIL,
-# not just the exact `FAIL` sentinel — wget under load occasionally
-# spills its own stderr ("can't connect to remote host", "wget: bad
-# address", "Network is unreachable") and those are real connection
-# refusals dressed up as multi-line output, not benign noise.
+# wget can spill its own stderr under load; those lines are real connection failures too.
 FAIL_SAMPLES=$(printf '%s\n' "${PROBE_OUT}" | grep -cE '^(FAIL|wget: |.*[Cc]onnection refused|.*[Nn]etwork is unreachable|.*bad address)' || true)
-# "Other" is anything that wasn't v1, v2, or a counted failure. Real
-# unknown payloads (e.g. a v3 marker after a Phase-3-shaped second
-# edit, or a partial-write from the asset rebuild) would land here.
 OTHER_SAMPLES=$(( TOTAL_SAMPLES - V1_SAMPLES - V2_SAMPLES - FAIL_SAMPLES ))
 echo "    probe transcript: total=${TOTAL_SAMPLES} v1=${V1_SAMPLES} v2=${V2_SAMPLES} FAIL=${FAIL_SAMPLES} other=${OTHER_SAMPLES}"
 
-# Phase 2 acceptance criterion: zero connection refusals across the roll.
 if [[ "${FAIL_SAMPLES}" -ne 0 ]]; then
   echo "FAIL: probe observed ${FAIL_SAMPLES} connection failure(s) during the rolling reload"
   echo "----- probe log (failures only) -----"
@@ -373,8 +286,6 @@ if [[ "${OTHER_SAMPLES}" -ne 0 ]]; then
 fi
 echo "    [zero connection refusals across the roll] OK"
 
-# Both v1 and v2 must appear: v1 from the baseline + early-roll window,
-# v2 after each replica's swap lands.
 if [[ "${V1_SAMPLES}" -lt 5 ]]; then
   echo "FAIL: expected at least 5 v1 responses in the transcript, got ${V1_SAMPLES}"
   exit 1
@@ -385,8 +296,6 @@ if [[ "${V2_SAMPLES}" -lt 5 ]]; then
 fi
 echo "    [v1 -> v2 transition observed] OK"
 
-# Post-roll: the LAST 20 samples should all be v2 (proves the OLD replicas
-# are fully retired — no stale image survived after the roll).
 TAIL_V1=$(printf '%s\n' "${PROBE_OUT}" | tail -20 | grep -c '^v1$' || true)
 if [[ "${TAIL_V1}" -ne 0 ]]; then
   echo "FAIL: ${TAIL_V1} of the last 20 probe samples were v1; old replicas were not fully retired"
@@ -395,13 +304,8 @@ if [[ "${TAIL_V1}" -ne 0 ]]; then
 fi
 echo "    [old replicas fully retired post-roll] OK"
 
-# --- Phase 2: REBUILD reload of an app that listens LATE (issue #805) -------
-# A Dockerfile edit forces the rebuild path: a shadow replica per slot boots
-# from the new image. The new server.sh sleeps before binding, so a shadow
-# that joined the `srv` alias at `docker run` (the pre-#805 behavior) is
-# resolvable for those seconds while nothing listens, and the peer probe
-# records `Connection refused`. The fix withholds the alias (and the Cloud
-# Map registration) until the shadow listens.
+# The new server.sh binds late on purpose: a shadow resolvable via `srv` before listening refuses
+# probes.
 echo "==> Phase 2: starting a fresh probe sidecar for the rebuild reload"
 docker run -d --rm --network "${SHARED_NET}" --name "${PROBE2_CONTAINER}" \
   "${BUSYBOX_IMAGE}" \
@@ -409,7 +313,6 @@ docker run -d --rm --network "${SHARED_NET}" --name "${PROBE2_CONTAINER}" \
   >/dev/null
 sleep 2
 
-# Phase-2 assertions read only the log lines written from here on.
 P2_LOG_FROM=$(( $(wc -l <"${LOG_FILE}") + 1 ))
 p2_log() { tail -n +"${P2_LOG_FROM}" "${LOG_FILE}"; }
 
@@ -453,9 +356,6 @@ if [[ "${REBUILD_SWAPS}" -ne 2 ]]; then
   exit 1
 fi
 echo "    [rebuild reload rolled 2 shadows] OK"
-# The rolling retire disconnects the OLD replica from the shared network; it
-# must never take the shared task-metadata sidecar with it, which every
-# replica (the new shadows included) reaches for task-role credentials.
 SIDECAR="${SHARED_NET}-metadata"
 if ! docker inspect -f '{{json .NetworkSettings.Networks}}' "${SIDECAR}" 2>/dev/null | grep -q "\"${SHARED_NET}\""; then
   echo "FAIL: the shared metadata sidecar ${SIDECAR} is no longer on ${SHARED_NET} after the rebuild reload"
@@ -496,14 +396,7 @@ if [[ "${P2_TAIL_OLD}" -ne 0 ]]; then
 fi
 echo "    [zero connection refusals across the rebuild of a late-binding app] OK"
 
-# --- Phase 3: a replica CRASHES and is restarted (issue #812) ---------------
-# `docker kill` one replica's web container (exit 137, so the default
-# `--restart-policy on-failure` restarts it). The image from phase 2 binds 4s
-# late, so a restarted replica that joined the `srv` alias at `docker run`
-# (the pre-#812 behavior) is resolvable while nothing listens. The probe is
-# started only once the restart boot BEGINS: by then the dead container has
-# been cleaned up, so every failure it records is the restarted replica's
-# startup window, not the crash itself.
+# Start the probe only once the restart boot begins, so the crash itself records no failures.
 booting_count() {
   local n
   n=$(grep -c "Booting replica" "${LOG_FILE}" 2>/dev/null) || n=0
@@ -542,8 +435,7 @@ docker run -d --rm --network "${SHARED_NET}" --name "${PROBE3_CONTAINER}" \
   "${BUSYBOX_IMAGE}" \
   sh -c 'while true; do out=$(wget -q -O - --timeout=2 http://srv:8080/ 2>&1); if [ -z "$out" ]; then echo FAIL; else echo "$out"; fi; sleep 0.05; done' \
   >/dev/null
-# The restarted app binds after 4s; give the probe time to cover that window
-# and the replica's return to service.
+# Must cover the app's 4s late bind plus the replica's return to service.
 sleep 10
 
 PROBE3_OUT=$(docker logs "${PROBE3_CONTAINER}" 2>&1 || true)
@@ -563,8 +455,7 @@ if [[ "${P3_V3}" -lt 5 ]]; then
   echo "FAIL: expected at least 5 v3 responses while the replica restarted, got ${P3_V3}"
   exit 1
 fi
-# The restarted replica's readiness probe must have PASSED (a timed-out or
-# exited probe still publishes it, so the zero-FAIL count alone cannot tell).
+# A timed-out or exited readiness probe still publishes the replica, so FAIL=0 alone cannot tell.
 if grep -qE "Restarted replica .*(did not accept|exited before)" "${LOG_FILE}"; then
   echo "FAIL: the restarted replica's readiness probe did not pass"
   grep -E "Restarted replica" "${LOG_FILE}"
@@ -572,9 +463,7 @@ if grep -qE "Restarted replica .*(did not accept|exited before)" "${LOG_FILE}"; 
 fi
 echo "    [zero connection refusals while a crashed replica restarted] OK"
 
-# The surviving replica alone satisfies FAIL=0, so prove the RESTARTED one is
-# back in service: no failed restart, and two running web replicas that each
-# carry the `srv` alias again.
+# The surviving replica alone satisfies FAIL=0, so also check that the restarted one is back.
 if grep -qE "Replica [0-9]+ restart failed" "${LOG_FILE}"; then
   echo "FAIL: the killed replica's restart failed"
   grep -E "Replica [0-9]+ restart failed" "${LOG_FILE}"

@@ -1,65 +1,21 @@
 #!/usr/bin/env bash
-#
-# Real-AWS validation for `cdkl start-web-function --from-cfn-stack`.
-#
-# The fixture app has two stacks, deployed with the fixture-pinned upstream
-# CDK CLI (`aws-cdk` in package.json):
-#
-#   - a producer exporting one literal (SHARED_VALUE), and
-#   - a consumer with an SSM parameter, an execution role (trusting Lambda AND
-#     the account root) and a CfnWebFunction with ONE CfnWebFunctionRevision
-#     whose ServiceConfig env holds a literal, a `Ref` (the parameter), an
-#     `Fn::ImportValue` (the producer's export) and an `Fn::GetAtt` (the
-#     role's Arn).
-#
-# Arms:
-#
-#   1. Baseline (no --from-cfn-stack): every intrinsic env var is warned and
-#      dropped; the literal passes.
-#   2. --from-cfn-stack: `Ref` -> the parameter's deployed physical id,
-#      `Fn::ImportValue` -> the exported literal, `Fn::GetAtt` -> warned
-#      ("could not substitute ... will be dropped") and absent — the
-#      documented boundary (ListStackResources returns physical ids only, and
-#      start-web-function makes no Lambda-API fallback lookup).
-#   3. --from-cfn-stack --assume-role (bare): the revision's GetAtt
-#      ExecutionRoleArn is resolved by the role's deployed name and Path, and
-#      STS GetCallerIdentity INSIDE the container reports that assumed role.
-#   4. Both stacks are deleted with `aws cloudformation delete-stack`
-#      (consumer first, so the import is released before the export), then
-#      the code bucket (every object version and delete marker first).
-#
-# The revision's code lives in a versioned bucket this script owns, not the
-# CDK asset bucket: the Lambda Web service reads it as lambda.amazonaws.com,
-# which the bootstrap bucket's policy grants nothing. It is uploaded under the
-# asset's own `<hash>.zip` key, so the local cdk.out match still works.
-#
-# Run via `/run-integ local-start-web-function-from-cfn`. Requires Docker and
-# AWS credentials allowed to deploy in the target account. Uses host ports
-# 18480-18482.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique names (issue #582).
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 PRODUCER_STACK="$(integ_stack_name CdkLocalWebFnFromCfnProducer)"
 CONSUMER_STACK="$(integ_stack_name CdkLocalWebFnFromCfnConsumer)"
 EXPORT_NAME="$(integ_scoped_name cdkl-webfn-from-cfn-shared)"
-# The producer's SSM parameter (a stack resource: the CDK CLI skips a stack
-# with none, which would leave the export uncreated). Deleted with its stack.
+# The CDK CLI skips a stack with no resources, so this SSM parameter makes the export get created.
 SHARED_PARAM="$(integ_scoped_name /cdkl-integ/webfn-from-cfn/shared)"
 SHARED_VALUE="shared-from-webfn-producer" # kept in sync with the stack's SHARED_VALUE
 IMAGE="public.ecr.aws/lambda/nodejs:24"
-# The web function's literal FunctionName (kept in sync with bin/app.ts); the
-# code bucket policy is scoped to its revisions.
+# FUNCTION_NAME must stay in sync with bin/app.ts.
 FUNCTION_NAME="$(integ_scoped_name cdkl-integ-webfn-from-cfn)"
-# A versioned code bucket this script owns. The Lambda Web service reads the
-# revision's code as lambda.amazonaws.com, which the CDK bootstrap asset
-# bucket grants nothing, so the code is uploaded here under the SAME
-# `<hash>.zip` key the s3assets.Asset synthesizes (the local cdk.out match
-# still works). Lane-suffixed, so the AWS orphan sweep owns it; bin/app.ts
-# builds the same name.
+# Lambda Web reads code as lambda.amazonaws.com, which the CDK asset bucket denies. Name must
+# match bin/app.ts.
 CODE_BUCKET="$(integ_scoped_name cdkl-webfn-from-cfn-code)"
 PORT=18480
 
@@ -67,13 +23,11 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 TEST_DIR="${REPO_ROOT}/tests/integration/local-start-web-function-from-cfn"
 CLI="node ${REPO_ROOT}/dist/cli.js"
 
-# The cloud runtime is arm64-only; on an amd64 host run the container natively.
 case "$(uname -m)" in
   arm64 | aarch64) PLATFORM="linux/arm64"; PLATFORM_ARGS=() ;;
   *) PLATFORM="linux/amd64"; PLATFORM_ARGS=(--platform linux/amd64) ;;
 esac
 
-# The fixture-pinned upstream CDK CLI, never whatever `cdk` is on PATH.
 cdk() { "${TEST_DIR}/node_modules/.bin/cdk" "$@"; }
 
 delete_stack() { # delete_stack <name>: delete-stack, then wait for it to be gone
@@ -84,9 +38,8 @@ delete_stack() { # delete_stack <name>: delete-stack, then wait for it to be gon
 echo "[verify] region=${REGION} producer=${PRODUCER_STACK} consumer=${CONSUMER_STACK} export=${EXPORT_NAME} param=${SHARED_PARAM}"
 
 CDKL_PID=""
-# Every serve this run started (no `--rm`): cleanup removes their containers by
-# pid, so a SIGKILLed serve — after the --assume-role arm one holding
-# assumed-role credentials — leaves none behind.
+# Serves run without `--rm`; cleanup removes them by PID so none holding assumed-role credentials
+# is left.
 RUN_PIDS=()
 OUT_FILE="$(mktemp)"
 WE_CREATED_STACKS=0
@@ -112,19 +65,17 @@ cleanup() {
     for name in $(containers_of "${pid}"); do docker rm -f "${name}" >/dev/null 2>&1 || true; done
   done
   rm -f "${OUT_FILE}"
-  # Gated on the sentinel: a pre-existing same-named stack (pre-flight exit)
-  # is someone else's and is never deleted here.
+  # Only delete stacks this run created; a pre-existing same-named stack is someone else's.
   if [ "${WE_CREATED_STACKS}" -eq 1 ]; then
     [ "${rc}" -ne 0 ] && echo "[verify] FAIL (exit ${rc}) — deleting the fixture stacks"
     delete_stack "${CONSUMER_STACK}" || true
     delete_stack "${PRODUCER_STACK}" || true
   fi
-  # After the stacks: the revision referenced the code until its stack went.
+  # Reap the bucket after the stacks: the revision references the code until its stack is gone.
   [ "${WE_CREATED_BUCKET}" -eq 1 ] && reap_code_bucket
   exit "${rc}"
 }
 
-# Every version and delete marker of every object, then the bucket.
 reap_code_bucket() { (
   set +e
   aws s3api list-object-versions --bucket "${CODE_BUCKET}" --region "${REGION}" \
@@ -145,7 +96,6 @@ fail() {
   exit 1
 }
 
-# Boot `cdkl start-web-function` in the background and wait for its banner.
 boot_serve() {
   stop_server
   : > "${OUT_FILE}"
@@ -213,7 +163,7 @@ aws s3api put-bucket-policy --bucket "${CODE_BUCKET}" --region "${REGION}" --pol
     }
   }]
 }"
-# A placeholder until the upload returns the real version id (synth only).
+# Placeholder for synth only, until the upload returns the real version id.
 export CODE_VERSION="pending"
 
 echo "[verify] step 2c: synth to read the asset key, upload web/ zipped under it"

@@ -1,35 +1,9 @@
 #!/usr/bin/env bash
-# verify.sh — cdkl start-alb -> Lambda target groups integ test (#123, no AWS deploy)
-#
-# Names an Application Load Balancer whose single HTTP:80 listener forwards to
-# Lambda functions (TargetType: lambda target groups):
-#   - default action       -> EchoFn (asset-backed Node.js Lambda), echoes the
-#                             ALB event it received.
-#   - path-pattern /api/*   -> ApiFn (multi_value_headers.enabled=true).
-#   - path-pattern /non-aws/* -> NonAwsFn, a container image on a NON-AWS base
-#                             with no RIE of its own (#867): it answers only
-#                             through the RIE cdk-local mounts into it.
-# Asserts:
-#   - The host-side ALB front-door endpoint comes up on the --lb-port host port.
-#   - GET /?a=1 -> reaches the echo Lambda, which sees the ALB Lambda-target
-#     event (requestContext.elb present, httpMethod=GET, path=/, query a=1).
-#   - GET /api/ping?x=1&x=2 -> path-routed to ApiFn, which sees the multi-value
-#     query variant (multiValueQueryStringParameters present).
-#   - Each Lambda target receives its declared Environment.Variables (GREETING),
-#     proving issue #380's container-env wiring (resolveLambdaContainerEnv) for
-#     ALB Lambda targets — before it, the runner injected only AWS_LAMBDA_* +
-#     shell creds and GREETING echoed "unset".
-#   - SIGTERM tears every container + network + front-door socket down.
-#
-#     bash tests/integration/local-start-alb-lambda/verify.sh
 
 set -euo pipefail
 
-# --- built-image cleanup (issue #603) ---------------------------------------
-# Namespace: NonAwsFn (#867) makes this fixture `docker build` a
-# `cdkl-invoke-<hash>` image. Sourced BEFORE the `cd` below: `${BASH_SOURCE[0]}`
-# holds the path this script was INVOKED with, so it stops resolving the moment
-# the cwd changes. See tests/integration/_lib/image-cleanup.sh.
+# Source before `cd`: `${BASH_SOURCE[0]}` is the invocation path and stops resolving once the cwd
+# changes.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/image-cleanup.sh"
 
 cd "$(dirname "$0")"
@@ -73,13 +47,11 @@ if [[ ! -d node_modules ]]; then
 fi
 
 OUT_FILE=$(mktemp)
-# A fresh cache home (#867) makes every run extract the Lambda RIE for real.
+# A fresh cache home forces a real Lambda RIE extraction.
 RIE_CACHE_HOME=$(mktemp -d)
 trap 'rm -f "${OUT_FILE}"; cleanup; integ_image_cleanup_run' EXIT
 
 echo "==> start-alb: naming the ALB (Lambda targets), front-door on host port ${LB_HOST_PORT}"
-# Remap the privileged listener port 80 to a non-privileged host port so the
-# front-door binds without root (the macOS Docker Desktop privileged-port path).
 XDG_CACHE_HOME="${RIE_CACHE_HOME}" ${CDKL} start-alb CdkLocalStartAlbLambdaFixture:AlbLB \
   --container-host 127.0.0.1 --lb-port "80=${LB_HOST_PORT}" \
   > "${OUT_FILE}" 2>&1 &
@@ -147,7 +119,6 @@ fi
 echo "    / response: ${ROOT_RESP}"
 
 echo "==> Asserting GET / reached the echo Lambda with the ALB Lambda-target event shape"
-# The echo handler returns JSON with role/hasElbContext/httpMethod/path/query.
 if ! echo "${ROOT_RESP}" | grep -q '"role":"lambda"'; then
   echo "FAIL: GET / did not reach the echo Lambda (no role:lambda in body)"
   exit 1
@@ -168,10 +139,6 @@ if ! echo "${ROOT_RESP}" | grep -q '"a":"1"'; then
   echo "FAIL: the Lambda event did not carry queryStringParameters {a:1}"
   exit 1
 fi
-# Issue #380 — the ALB Lambda target's declared Environment.Variables now reach
-# the container (via the shared resolveLambdaContainerEnv). Before this wiring
-# the front-door runner injected only AWS_LAMBDA_* + shell creds, so GREETING
-# would echo "unset"; assert the declared value flows through.
 if ! echo "${ROOT_RESP}" | grep -q '"greeting":"hello"'; then
   echo "FAIL: EchoFn did not receive its declared env var GREETING=hello (got: ${ROOT_RESP})"
   exit 1
@@ -199,13 +166,10 @@ if ! echo "${API_RESP}" | grep -q '"path":"/api/ping"'; then
   echo "FAIL: /api/ping was not path-routed to a Lambda target (wrong path echoed)"
   exit 1
 fi
-# multi_value_headers.enabled=true -> the event uses multiValueQueryStringParameters.
 if ! echo "${API_RESP}" | grep -q '"multiValueQueryStringParameters":{"x":\["1","2"\]}'; then
   echo "FAIL: ApiFn did not receive the multi-value query variant for the multi-value-headers TG"
   exit 1
 fi
-# Issue #380 — ApiFn's distinct declared env var reaches its container too (a
-# per-target env, not a shared one), proving the resolve-per-Lambda wiring.
 if ! echo "${API_RESP}" | grep -q '"greeting":"api-hello"'; then
   echo "FAIL: ApiFn did not receive its declared env var GREETING=api-hello (got: ${API_RESP})"
   exit 1
@@ -213,10 +177,6 @@ fi
 echo "    OK: /api/ping path-routed to ApiFn with the multi-value query event variant + declared env"
 
 echo "==> Asserting GET /non-aws/hi reaches NonAwsFn through the mounted RIE (#867)"
-# NonAwsFn's image has no RIE; with AWS_LAMBDA_RUNTIME_API unset it serves
-# plain HTTP on :8080 answering 404. It answers here only when cdk-local mounts
-# an RIE and runs the image's own ENTRYPOINT + CMD under it (the args marker is
-# the image CMD, which docker drops under --entrypoint).
 NONAWS_RESP=""
 for _ in $(seq 1 90); do
   NONAWS_RESP=$(curl -fsS "http://127.0.0.1:${LB_HOST_PORT}/non-aws/hi" 2>/dev/null || true)

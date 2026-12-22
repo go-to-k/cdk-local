@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — local-run-task multi-container integ test
-#
-# Fully local. Two busybox containers share a host-anonymous volume; the
-# `app` container writes a file, the `tail-shim` container reads it after
-# waiting on `dependsOn: { condition: 'START' }`.
-#
-#     bash tests/integration/local-run-task-multi-container/verify.sh
 
 set -euo pipefail
 
@@ -15,8 +8,6 @@ CDKL="node ../../../dist/cli.js"
 SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
 BUSYBOX_IMAGE="public.ecr.aws/docker/library/busybox:1.36"
 
-# Set below; init empty so the EXIT trap's `rm -f` is set-u-safe if the
-# script dies before the temp file is created.
 OUT_FILE=""
 cleanup() {
   echo "==> Cleanup: stopping any leftover containers"
@@ -24,8 +15,6 @@ cleanup() {
   docker network ls --filter "name=cdkl-task-" --format '{{.ID}}' | xargs -r docker network rm >/dev/null 2>&1 || true
   rm -f "${OUT_FILE}"
 }
-# A single EXIT trap: a second `trap ... EXIT` would REPLACE this one (bash
-# keeps only the last), silently dropping the docker sweep above.
 trap cleanup EXIT
 
 echo "==> Verifying Docker is available"
@@ -41,12 +30,9 @@ if [[ ! -d node_modules ]]; then
 fi
 
 
-# Capture the run output so we can assert on the `[app]`-prefixed line.
 OUT_FILE=$(mktemp)
 
 echo "==> Running multi-container task"
-# Run synchronously so `cdkl run-task` waits for the essential
-# container to exit; logs land on stdout with [container-name] prefix.
 ${CDKL} run-task CdkLocalRunTaskMultiFixture/AppTask --no-pull --container-host 127.0.0.1 \
   > "${OUT_FILE}" 2>&1
 

@@ -7,60 +7,13 @@ import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import { Construct } from 'constructs';
 
-/**
- * Declare the HOST's CPU architecture on this fixture's Lambda.
- *
- * Unlike the other converted fixtures, **this one runs no container**:
- * `verify.sh` exercises `cdkl list` / `cdkl ls`, which is a pure synth-time
- * read over the cloud assembly. So this declaration fixes no observed fault
- * here and nothing about the test's behaviour changes.
- *
- * It is declared anyway for two reasons. The synthesized template is
- * consistent with every other fixture's, so a reader comparing them does not
- * find one Lambda silently defaulting to `x86_64`; and the fence in
- * `tests/unit/integ-fixture-host-architecture.test.ts` accounts for EVERY
- * fixture source that constructs a Lambda, so leaving this one out would mean
- * carrying it in the `NOT_YET_CONVERTED` backlog forever and never reaching
- * the empty state that marks issue #569 done.
- *
- * If this fixture ever grows a step that actually invokes the handler, the
- * declaration is already correct: a function that declares no `architecture`
- * defaults to `X86_64`, which on an arm64 host runs the container under
- * emulation where the Go RIE faults intermittently (issue #560). Hardcoding
- * either value would only move that emulation to the other host.
- */
 const HOST_ARCHITECTURE =
   process.arch === 'arm64' ? lambda.Architecture.ARM_64 : lambda.Architecture.X86_64;
 
-/**
- * Fixture stack for `cdkl list` target enumeration integ test.
- *
- * Hand-rolls one resource of each kind `cdkl list` emits a group for, using
- * inline Lambda code + L1 resources where possible so the stack synthesizes
- * without AWS / context / VPC lookups and without any asset bundling:
- *
- *   - `AWS::Lambda::Function`  (`MyHandler`)      -> Lambda Functions group
- *   - `AWS::ApiGatewayV2::Api` + Route + Integration (HTTP API v2 wired to
- *     `MyHandler`)                                -> APIs group
- *   - `AWS::Lambda::Url` on `MyHandler`           -> APIs group (Function URL)
- *   - `AWS::ECS::TaskDefinition` (`MyTask`)       -> ECS Task Definitions
- *   - `AWS::ECS::Service` (`MyService`)           -> ECS Services
- *   - `AWS::ElasticLoadBalancingV2::LoadBalancer` (`MyAlb`) +
- *     `AWS::ElasticLoadBalancingV2::TargetGroup` +
- *     `AWS::ElasticLoadBalancingV2::Listener`     -> Application Load Balancers
- *   - `AWS::BedrockAgentCore::Runtime` (`MyAgent`) -> AgentCore Runtimes
- *   - `AWS::CloudFront::Distribution` (`MyDistribution`) -> CloudFront Distributions
- *
- * The test never executes any of these — `cdkl list` is a pure synth-time
- * read over the cloud assembly templates, so placeholder ARNs / URIs are
- * fine. The fixture only exists so the integ can assert each group + target
- * label is emitted under the expected command.
- */
 export class LocalListStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
 
-    // Lambda function — inline code so synth has no asset / bundling step.
     const fn = new lambda.Function(this, 'MyHandler', {
       runtime: lambda.Runtime.NODEJS_20_X,
       architecture: HOST_ARCHITECTURE,
@@ -70,7 +23,6 @@ export class LocalListStack extends cdk.Stack {
       ),
     });
 
-    // HTTP API v2 + a single Lambda-backed route.
     const httpApi = new apigwv2.CfnApi(this, 'MyHttpApi', {
       name: 'cdkl-list-fixture-http-api',
       protocolType: 'HTTP',
@@ -87,11 +39,8 @@ export class LocalListStack extends cdk.Stack {
       target: cdk.Fn.join('/', ['integrations', httpIntegration.ref]),
     });
 
-    // Function URL on the same Lambda — surfaces as an `apis` entry with
-    // `(Function URL)` kind, keyed by the BACKING LAMBDA's logical ID.
     fn.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.NONE });
 
-    // ECS cluster + bridge-mode task definition + service.
     const cluster = new ecs.CfnCluster(this, 'MyCluster', {
       clusterName: 'cdkl-list-fixture-cluster',
     });
@@ -109,7 +58,6 @@ export class LocalListStack extends cdk.Stack {
       ],
     });
 
-    // Target group + listener + ALB fronting the ECS service.
     const targetGroup = new elbv2.CfnTargetGroup(this, 'MyTargetGroup', {
       port: 80,
       protocol: 'HTTP',
@@ -138,9 +86,6 @@ export class LocalListStack extends cdk.Stack {
       ],
     });
 
-    // AgentCore Runtime — L1 only so no role/network resolution is needed.
-    // The container URI / role ARN are placeholders: `cdkl list` reads the
-    // resource type + path metadata only, never these properties.
     new agentcore.CfnRuntime(this, 'MyAgent', {
       agentRuntimeName: 'cdkl_list_fixture_agent',
       roleArn: 'arn:aws:iam::123456789012:role/cdkl-list-fixture-agent-role',
@@ -153,10 +98,6 @@ export class LocalListStack extends cdk.Stack {
       },
     });
 
-    // CloudFront distribution — L1 only so no bucket/asset resolution is
-    // needed. `cdkl list` reads the resource type + path metadata only, so a
-    // placeholder origin is fine; it surfaces under the
-    // `CloudFront Distributions -> cdkl start-cloudfront` group (issue #363).
     new cloudfront.CfnDistribution(this, 'MyDistribution', {
       distributionConfig: {
         enabled: true,

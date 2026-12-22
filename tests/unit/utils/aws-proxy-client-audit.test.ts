@@ -11,43 +11,6 @@ import {
 } from '../../helpers/client-construction-scan.js';
 
 /**
- * Issue go-to-k/cdk-local#634: the AWS SDK v3 does not read `HTTPS_PROXY` /
- * `NO_PROXY` on its own — a proxy reaches a client only through the
- * `requestHandler` its CONSTRUCTION SITE supplies. That makes every
- * `new XxxClient(...)` a place where proxy support can be silently dropped,
- * the same relapse shape as the `--profile` half-wiring the sibling audit
- * (`tests/unit/cli/sts-client-profile-audit.test.ts`) fences for STS.
- *
- * This audit walks all of `src/**` and applies THREE policies to every AWS
- * SDK client construction — static import, dynamic `await import`
- * destructure, or the member form `new mod.SQSClient(`. All three are
- * population rules over the same scan, because each of them is a shape that
- * gets re-written every time a construction site is added:
- *
- * 1. PRESENCE — the construction either spreads `buildProxyClientConfig(` in
- *    its OWN argument list, or goes through `buildStsClientConfig(` (which
- *    spreads the proxy config internally; its contract is locked by
- *    `profile-resolver.test.ts`), or carries a
- *    `// proxy-audit: ignore: <reason>` comment directly above.
- *
- * 2. PROFILE — a construction that knows a `profile` must pass it INTO the
- *    seam (`buildProxyClientConfig({ profile })`, or `buildStsClientConfig`'s
- *    own `profile` argument), not only alongside it. Under a proxy the
- *    fragment carries a `credentials` provider, and in the AWS SDK explicit
- *    `credentials` beat a `profile` key — so a site spelling
- *    `{ ...buildProxyClientConfig(), profile }` resolves the DEFAULT
- *    account's credentials while looking correct. That is the
- *    `--profile` half-wiring recurrence in its proxy-shaped form, and it is
- *    invisible without a proxy variable set, so no ordinary site test sees
- *    it (issue go-to-k/cdk-local#648).
- *
- * 3. ORDER — the proxy seam must be spread BEFORE any `credentials` in the
- *    same argument list. A site that resolves its own explicit credentials
- *    (`ecr-puller`'s assumed-role creds, the KVS / S3-origin / CloudFront
- *    readers' caller creds) must keep them; with the spread moved LAST the
- *    fragment's default-chain provider silently REPLACES them, again only
- *    under a proxy (issue go-to-k/cdk-local#648).
- *
  * A `// proxy-audit: ignore: <reason>` marker exempts a construction from
  * ALL THREE policies, not only from policy 1. The marker's meaning is "this
  * is not an AWS SDK client construction that reaches the network", and a
@@ -58,13 +21,6 @@ import {
  * inert here only because none of their files references `@aws-sdk/client-`;
  * a marker written for the fetch audit in a file that also constructs an SDK
  * client would silently exempt that construction from all three policies.
- *
- * POPULATION is derived from the defect, not from a site list: a
- * construction is in scope when its class name ends in `Client` AND the
- * file references an `@aws-sdk/client-*` module anywhere. That
- * over-approximates on purpose (a non-SDK `FooClient` in such a file gets
- * flagged and needs one opt-out line) — the failure direction of a MISSED
- * site is an invisible half-wire, which is the expensive one.
  */
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -73,13 +29,7 @@ const SCAN_ROOTS = [join(repoRoot, 'src')];
 
 const CLIENT_NAME = /^[A-Z][A-Za-z0-9_$]*Client$/;
 
-/** The proxy seam itself, and the STS config builder that spreads it. */
-// `workloadClientConfig(` / `workloadStsClientConfig(` (src/utils/workload-identity.ts)
-// are the workload-input spellings: each equals its `build*` twin unless the host chose
-// `workloadIdentity: 'caller'`, and they spread the proxy fragment internally.
-// `deployAccountStsClientConfig(` is the `${AWS::AccountId}` lookup spelling: it equals
-// `buildStsClientConfig(` unless caller mode recorded a role, and spreads the proxy
-// fragment in both branches. `accountLookupStsClientConfig(` picks between the two.
+// Every builder counted as a seam must spread the proxy fragment internally.
 const PROXY_SEAMS = [
   'buildProxyClientConfig(',
   'workloadClientConfig(',
@@ -94,24 +44,18 @@ const STS_SEAMS = [
 const ALL_SEAMS = [...PROXY_SEAMS, ...STS_SEAMS];
 const hasSeam = (text: string): boolean => ALL_SEAMS.some((seam) => text.includes(seam));
 
-/** A `profile` identifier — a key, or the value expression that feeds one. */
 const PROFILE_TOKEN = /\bprofile\b/;
 
 interface Construction {
-  /** 1-based line of the `new` keyword. */
   readonly line: number;
-  /** The trimmed source line, for the failure message. */
   readonly text: string;
-  /** Balanced argument text (literal-blanked), or `null` when unbalanced. */
   readonly args: string | null;
   readonly optedOut: boolean;
 }
 
 /**
- * Every AWS SDK client construction in one file. Membership is decided on
- * the RAW source (imports live in string literals), constructions on the
- * literal-blanked copy so a comment quoting `new XxxClient(` is not a site
- * and a bracket in a string cannot unbalance the argument scan.
+ * Membership reads raw source (imports are string literals); constructions are matched on the
+ * literal-blanked copy.
  */
 function constructions(filePath: string): Construction[] {
   const raw = readFileSync(filePath, 'utf-8');
@@ -134,11 +78,9 @@ function constructions(filePath: string): Construction[] {
   return found;
 }
 
-/** Policy 1: the construction threads the proxy environment at all. */
 function findOffenders(filePath: string): { line: number; text: string }[] {
   const offenders: { line: number; text: string }[] = [];
   for (const c of constructions(filePath)) {
-    // Unbalanced: report it rather than reading on to EOF.
     if (c.args === null) {
       offenders.push({ line: c.line, text: c.text });
       continue;
@@ -150,22 +92,6 @@ function findOffenders(filePath: string): { line: number; text: string }[] {
   return offenders;
 }
 
-/**
- * Split an argument list at its FIRST seam call: the call's OWN arguments,
- * and everything else with that span blanked out. The split is what makes
- * policy 2 answerable — `profile` inside the fragment is the threading,
- * `profile` outside it is the site's own key, and a plain
- * `includes('profile')` over the whole text cannot tell them apart.
- *
- * Both seams are split at, not just `buildProxyClientConfig`. Skipping the
- * STS spelling outright is what an earlier revision did, and it left the
- * exact defect this audit exists for unfenced:
- * `new STSClient({ ...buildStsClientConfig({ region }), profile })` gives the
- * helper no profile, so the fragment it builds resolves the DEFAULT account
- * under a proxy. The plain `new STSClient(buildStsClientConfig({ profile }))`
- * form every live site uses is unaffected — its whole argument list IS the
- * call, so nothing is left in `rest` to spell `profile`.
- */
 function splitAtSeam(args: string): { fragment: string; rest: string } | null {
   let best: { at: number; seam: string } | undefined;
   for (const seam of ALL_SEAMS) {
@@ -173,8 +99,6 @@ function splitAtSeam(args: string): { fragment: string; rest: string } | null {
     if (at >= 0 && (best === undefined || at < best.at)) best = { at, seam };
   }
   if (best === undefined) return null;
-  // `argumentText` takes the index of the `(` and returns the text BETWEEN
-  // the parens, so the whole call spans `open` .. `open + fragment.length + 1`.
   const open = best.at + best.seam.length - 1;
   const fragment = argumentText(args, open);
   if (fragment === null) return null;
@@ -184,27 +108,6 @@ function splitAtSeam(args: string): { fragment: string; rest: string } | null {
   };
 }
 
-/**
- * Policy 2: a site that knows a profile threads it INTO the seam.
- *
- * BOUNDS, stated so the next sweep finds a decision rather than an oversight:
- *
- * - it checks SHAPE, not value. `buildProxyClientConfig({ profile: undefined })`
- *   and a profile read from the wrong variable both pass. The behavioural
- *   fences (`tests/unit/local/ecr-puller-profile.test.ts`,
- *   `tests/unit/utils/profile-resolver.test.ts`) are what check the value, by
- *   invoking the resolved provider.
- * - a site that KNOWS a profile without spelling `profile` in its own argument
- *   list is invisible here. Every such site in the tree today passes explicit
- *   `credentials` instead — which win over a profile key anyway — but that is
- *   a property of the current tree, not something this policy proves.
- * - an unbalanced (`args === null`) construction is skipped here and REPORTED
- *   by policy 1, so it cannot hide by being unparseable.
- * - when BOTH seams appear, only the first BY INDEX is split at, so a profile
- *   threaded into the second one lands in `rest` and is reported. A false
- *   positive, in the safe direction and with a self-clearing message. No live
- *   site spells both.
- */
 function findProfileOffenders(filePath: string): { line: number; text: string }[] {
   const offenders: { line: number; text: string }[] = [];
   for (const c of constructions(filePath)) {
@@ -218,21 +121,6 @@ function findProfileOffenders(filePath: string): { line: number; text: string }[
   return offenders;
 }
 
-/**
- * Policy 3: the proxy seam is spread before any `credentials`.
- *
- * BOUNDS: the scan is for the literal token `credentials`, so a site whose
- * own credentials arrive through a spread that never spells it
- * (`...credsFragment`) is invisible. All seven credential-carrying sites in
- * the tree spell it literally. Two directions that are deliberately safe:
- * matching a CONDITION (`options.credentials &&`) rather than the key only
- * makes the rule STRICTER, since `indexOf` returns the FIRST occurrence and a
- * seam earlier than it is earlier than every occurrence; and a false positive
- * (a `credentialsProvider` key, a nested `clientConfig`) reports an
- * actionable message rather than passing silently. The one direction that
- * fails OPEN is a seam call NESTED inside an earlier argument, whose index
- * would satisfy the comparison on behalf of an outer spread placed last.
- */
 function findOrderOffenders(filePath: string): { line: number; text: string }[] {
   const offenders: { line: number; text: string }[] = [];
   for (const c of constructions(filePath)) {
@@ -240,7 +128,6 @@ function findOrderOffenders(filePath: string): { line: number; text: string }[] 
     const seamIndexes = ALL_SEAMS.map((seam) => c.args!.indexOf(seam)).filter(
       (i) => i >= 0
     );
-    // No seam at all is policy 1's business, not this one.
     if (seamIndexes.length === 0) continue;
     const credentialsAt = c.args.indexOf('credentials');
     if (credentialsAt === -1) continue;
@@ -305,11 +192,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
     ).toEqual([]);
   });
 
-  // The audit is only evidence if it can go red: the pre-#634 spelling of a
-  // real site (ecs-secrets-resolver, verbatim from origin/main) must be
-  // reported, and the repaired spelling must not. A scanner that scans
-  // nothing reports nothing — this pins that the population rule actually
-  // reaches a bare construction.
   it('flags the pre-fix spelling and passes the repaired one (self-check)', async () => {
     const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
@@ -357,10 +239,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
     }
   });
 
-  // Same guard-the-guard for the two #648 policies. Each is written as the
-  // BROKEN spelling next to the REPAIRED one, because a policy that flags
-  // nothing and a policy that flags everything both leave the live scan
-  // above green.
   it('flags a profile passed alongside the fragment rather than into it (self-check)', async () => {
     const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
@@ -378,8 +256,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
           `  ...(options.profile && { profile: options.profile }),\n` +
           `});\n`
       );
-      // The reported LINE, not just a count: a policy that reports the wrong
-      // construction satisfies `toHaveLength(1)` exactly as well.
       expect(findProfileOffenders(halfWired)).toEqual([
         { line: 3, text: 'export const c = new S3Client({' },
       ]);
@@ -394,8 +270,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
       );
       expect(findProfileOffenders(threaded)).toHaveLength(0);
 
-      // A site with no profile at all is not this policy's business — the
-      // rule must not degenerate into "always pass a profile".
       const noProfile = join(dir, 'no-profile.ts');
       writeFileSync(
         noProfile,
@@ -403,9 +277,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
       );
       expect(findProfileOffenders(noProfile)).toHaveLength(0);
 
-      // `buildStsClientConfig` takes the profile itself and forwards it, and
-      // in the form every live STS site uses the whole argument list IS the
-      // call — nothing is left outside it to spell `profile`.
       const stsHeader =
         `import { STSClient } from '@aws-sdk/client-sts';\n` +
         `import { buildStsClientConfig } from '../utils/profile-resolver.js';\n`;
@@ -416,9 +287,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
       );
       expect(findProfileOffenders(viaSts)).toHaveLength(0);
 
-      // ...but the SPREAD form of the same helper can still be half-wired,
-      // and skipping every STS site outright — which an earlier revision did
-      // — left exactly this unfenced.
       const stsHalfWired = join(dir, 'sts-half-wired.ts');
       writeFileSync(
         stsHalfWired,
@@ -431,11 +299,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
         { line: 3, text: 'export const c = new STSClient({' },
       ]);
 
-      // BOTH seams in one construction: the split takes the FIRST by index,
-      // so the profile threaded into `buildProxyClientConfig` is found even
-      // though `buildStsClientConfig` appears later without one. Flipping the
-      // selection to last-wins reports this as an offender, and nothing else
-      // in the suite or the live scan notices — no real site spells both.
       const bothSeams = join(dir, 'both-seams.ts');
       writeFileSync(
         bothSeams,
@@ -450,8 +313,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
       );
       expect(findProfileOffenders(bothSeams)).toHaveLength(0);
 
-      // An opt-out removes the construction from THIS policy too, not only
-      // from policy 1 — the marker means "not in the population at all".
       const optedOut = join(dir, 'opted-out.ts');
       writeFileSync(
         optedOut,
@@ -500,8 +361,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
       );
       expect(findOrderOffenders(spreadFirst)).toHaveLength(0);
 
-      // No credentials in the argument list: nothing for the fragment to
-      // clobber, so position is not this policy's business.
       const noCredentials = join(dir, 'no-credentials.ts');
       writeFileSync(
         noCredentials,
@@ -509,10 +368,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
       );
       expect(findOrderOffenders(noCredentials)).toHaveLength(0);
 
-      // The STS_SEAM arm of `seamIndexes`. No live site spreads
-      // `buildStsClientConfig` alongside its own credentials, so deleting
-      // that arm leaves BOTH the live scan and every other self-check green
-      // — this pair is the only thing holding it.
       const stsHeader =
         `import { STSClient } from '@aws-sdk/client-sts';\n` +
         `import { buildStsClientConfig } from '../utils/profile-resolver.js';\n`;
@@ -538,7 +393,6 @@ describe('AWS SDK client proxy-config audit (issue #634)', () => {
       );
       expect(findOrderOffenders(stsSpreadFirst)).toHaveLength(0);
 
-      // An opt-out removes the construction from THIS policy too.
       const optedOut = join(dir, 'order-opted-out.ts');
       writeFileSync(
         optedOut,

@@ -3,25 +3,6 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import type { Construct } from 'constructs';
 
-/**
- * Fixture for `cdkl start-alb` authenticate-cognito guarding.
- *
- * Mirrors `local-start-alb` but wraps the default action with an
- * `authenticate-cognito` action so the local front-door's auth check
- * runs before any forward. The local check is wired by
- * `src/local/front-door-auth.ts`:
- *
- *   - No Authorization header (and no `--bearer-token`) -> 401 with a
- *     `WWW-Authenticate: Bearer` header.
- *   - `--no-verify-auth` -> short-circuit to allow.
- *
- * The Cognito userPoolDomain / userPoolArn values are NEVER contacted
- * by these two paths (the 401 branch fires before the JWKS lookup, and
- * `--no-verify-auth` bypasses the entire check), so the fixture uses
- * placeholder ARNs and a placeholder domain. JWT-verification paths
- * (signature / iss / aud / exp) are unit-tested in
- * `tests/unit/local/cognito-jwt.test.ts`; this integ covers the wiring.
- */
 const HELLO_SERVER = [
   'import http.server,socket',
   'class H(http.server.BaseHTTPRequestHandler):',
@@ -66,11 +47,6 @@ export class LocalStartAlbAuthStack extends cdk.Stack {
       type: 'application',
     });
 
-    // HTTP listener with TWO default actions: authenticate-cognito (order 1)
-    // gates the request; forward (order 2) routes to the target group on
-    // allow. The cloud-side ALB requires authenticate-* actions to precede
-    // the terminal forward, and the local front-door follows the same
-    // order: only when AuthCheck.allow is true does the forward fire.
     new elbv2.CfnListener(this, 'WebAuthListener', {
       loadBalancerArn: loadBalancer.ref,
       port: 80,
@@ -80,9 +56,6 @@ export class LocalStartAlbAuthStack extends cdk.Stack {
           type: 'authenticate-cognito',
           order: 1,
           authenticateCognitoConfig: {
-            // The local 401-branch fires before any JWKS lookup, and
-            // --no-verify-auth bypasses the check entirely, so these
-            // placeholder values never produce network traffic.
             userPoolArn: 'arn:aws:cognito-idp:us-east-1:000000000000:userpool/us-east-1_PLACEHOLDER',
             userPoolClientId: 'placeholder-client-id',
             userPoolDomain: 'placeholder-domain-does-not-resolve',

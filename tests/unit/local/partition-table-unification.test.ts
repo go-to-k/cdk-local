@@ -8,43 +8,17 @@ import {
 import type { TemplateResource } from '../../../src/types/resource.js';
 import * as ecsTaskResolver from '../../../src/local/ecs-task-resolver.js';
 
-/**
- * Issue #575 / go-to-k/cdkd#1821. cdk-local carried TWO independent
- * region -> partition tables: the one behind `derivePartitionAndUrlSuffix`
- * (completed to all eight partitions earlier on this branch) and a second
- * if/else chain inside `derivePseudoParametersFromRegion`, which knew four
- * and matched case-sensitively. The second one feeds `${AWS::Partition}` /
- * `${AWS::URLSuffix}` substitution and the `Fn::Join` ECR `Code.ImageUri`
- * reconstruction, so in `us-isof-` / `eu-isoe-` / `eusc-` regions it
- * synthesized `<acct>.dkr.ecr.<region>.amazonaws.com` — a host that does
- * not exist — and substituted `aws` into every ARN the resolver built.
- * Quiet, because the value is structurally valid.
- *
- * The fix is ONE table. The fence that makes a future divergence
- * IMPOSSIBLE rather than merely unlikely is the agreement suite below,
- * and it is driven off the exported `PARTITION_TABLE` — a list re-typed
- * here could not see a future row, which is exactly the vacuity that bit
- * commit 73765f7 on this branch.
- */
-
-/** Uppercase a region the way a user typing `--region CN-NORTH-1` would. */
 const shout = (region: string): string => region.toUpperCase();
 
 describe('one partition authority (issue #575, go-to-k/cdkd#1821)', () => {
   it('ecs-task-resolver re-exports the SAME symbols, not a second copy', () => {
-    // Identity, not deep equality: a re-introduced private table would be
-    // deep-equal on the day it is written and drift later, which is the
-    // whole history of this bug. `toBe` fails the day the copy appears.
     expect(ecsTaskResolver.PARTITION_TABLE).toBe(PARTITION_TABLE);
     expect(ecsTaskResolver.derivePartitionAndUrlSuffix).toBe(derivePartitionAndUrlSuffix);
   });
 
   it('both entry points agree for every row of the REAL table', () => {
-    // Probe regions are GENERATED from the table, so a future row is
-    // covered the moment it is added -- no test edit required.
     const probes = [
       ...PARTITION_TABLE.flatMap((row) => [`${row.regionPrefix}east-1`, `${row.regionPrefix}west-2`]),
-      // Commercial fallback: not a table row, so it has to be listed.
       'us-east-1',
       'eu-west-2',
       'ap-northeast-1',
@@ -61,7 +35,6 @@ describe('one partition authority (issue #575, go-to-k/cdkd#1821)', () => {
           viaPseudo?.partition !== viaTable.partition || viaPseudo?.urlSuffix !== viaTable.urlSuffix
       );
     expect(disagreements).toEqual([]);
-    // Guard the guard: a filter over an empty probe list is vacuously green.
     expect(probes.length).toBe(PARTITION_TABLE.length * 2 + 4);
   });
 
@@ -104,9 +77,8 @@ describe('derivePseudoParametersFromRegion — all eight partitions', () => {
   });
 
   it('exercises every row of the REAL table, so a future row forces a case here', () => {
-    // The canonical list above is hand-written on purpose (a generated
-    // region would assert the implementation against itself), so this
-    // pairs it with the real table: a row nothing here covers is named.
+    // The canonical list is hand-written on purpose: generated regions would test the
+    // implementation against itself.
     const uncovered = PARTITION_TABLE.filter(
       (row) => !canonical.some((c) => c.region.startsWith(row.regionPrefix))
     ).map((row) => row.regionPrefix);
@@ -139,11 +111,8 @@ describe('derivePseudoParametersFromRegion — all eight partitions', () => {
 
 describe('derivePseudoParametersFromRegion — case asymmetry is deliberate', () => {
   /**
-   * Matching is case-INSENSITIVE (delegation lower-cases), the returned
-   * `region` is VERBATIM. Both halves are pinned, because the tempting
-   * "tidy-up" is to lower-case the returned value too -- and that would
-   * change what `${AWS::Region}` substitutes into templates, a separate
-   * behaviour change tracked in go-to-k/cdkd#1831.
+   * The returned region stays verbatim: lower-casing it would change what ${AWS::Region}
+   * substitutes.
    */
   it('resolves the right partition from an upper-case region', () => {
     expect(derivePseudoParametersFromRegion('CN-NORTH-1')).toEqual({
@@ -169,24 +138,7 @@ describe('derivePseudoParametersFromRegion — case asymmetry is deliberate', ()
   });
 });
 
-/**
- * The end-to-end shape of the defect, composed rather than asserted a
- * function at a time. go-to-k/cdkd#1821 describes the SYMPTOM as an ECR
- * host that does not exist: with the short table, an `eusc-` /
- * `eu-isoe-` / `us-isof-` region produced
- * `<acct>.dkr.ecr.<region>.amazonaws.com`. Every other
- * `tryResolveImageFnJoin` case in this repo hardcodes
- * `urlSuffix: 'amazonaws.com'`, so none of them could ever have caught
- * it -- the suffix never came from the table.
- */
-/**
- * Guard-the-guard for every assertion in this file that maps or filters
- * `PARTITION_TABLE` and expects `[]`. All of them are satisfiable by an
- * EMPTY table, so the table's own non-emptiness is what makes them mean
- * anything. Asserting the exact row count rather than `> 0` so a
- * silently-dropped row fails here and names itself, instead of leaving
- * every downstream `toEqual([])` to pass on a shorter list.
- */
+/** Exact count, not > 0: an empty or shortened table still passes the toEqual([]) assertions here. */
 describe('PARTITION_TABLE is non-empty (the floor under every [] assertion here)', () => {
   it('carries exactly the seven non-commercial partitions', () => {
     expect(PARTITION_TABLE.length).toBe(7);
@@ -199,7 +151,6 @@ describe('PARTITION_TABLE is non-empty (the floor under every [] assertion here)
       'aws-iso-f',
       'aws-us-gov',
     ]);
-    // Commercial is the FALLBACK, deliberately not a row.
     expect(PARTITION_TABLE.map((r) => r.partition)).not.toContain('aws');
   });
 });
@@ -259,9 +210,6 @@ describe('region -> pseudo parameters -> ECR image URI (issue #575, go-to-k/cdkd
   });
 
   it('would have produced a non-existent host before the table was completed', () => {
-    // Guard-the-guard on the cases above: assert the three new rows do
-    // NOT answer the commercial suffix, so a regression that reverted the
-    // table would fail here even if someone loosened the expectations.
     for (const region of ['us-isof-south-1', 'eu-isoe-west-1', 'eusc-de-east-1']) {
       expect(derivePseudoParametersFromRegion(region)!.urlSuffix).not.toBe('amazonaws.com');
     }

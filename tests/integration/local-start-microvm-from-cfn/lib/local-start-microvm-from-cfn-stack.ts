@@ -9,19 +9,17 @@ import type { Construct } from 'constructs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-/** The literal the producer exports (kept in sync with verify.sh). */
+/** Must stay in sync with verify.sh. */
 export const SHARED_VALUE = 'shared-from-microvm-producer';
 
 export interface ProducerStackProps extends cdk.StackProps {
   readonly exportName: string;
-  /** Lane-unique name of the producer's SSM parameter. */
   readonly parameterName: string;
 }
 
 /**
- * Exports one literal, consumed through `Fn::ImportValue`. The stack holds a
- * real resource (an SSM parameter carrying the literal): the CDK CLI skips a
- * stack with no resources, which would leave the export uncreated.
+ * The SSM parameter is required: the CDK CLI skips a stack with no resources, so the export would
+ * not exist.
  */
 export class ProducerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ProducerStackProps) {
@@ -43,21 +41,6 @@ export interface MicrovmConsumerStackProps extends cdk.StackProps {
   readonly baseImageVersion: string;
 }
 
-/**
- * One MicroVM image whose `EnvironmentVariables` carry the three intrinsic
- * shapes `--from-cfn-stack` treats differently:
- *
- * - `REF_VALUE` — `Ref` to a same-stack SSM parameter: resolved to its
- *   deployed physical id.
- * - `IMPORTED_VALUE` — `Fn::ImportValue` of the producer's export: resolved
- *   through `ListExports`.
- * - `GETATT_VALUE` — `Fn::GetAtt` of the build role's `Arn`: not in
- *   ListStackResources, read back from the role through Cloud Control
- *   (go-to-k/cdk-local#1063).
- *
- * The image really builds in the cloud (CloudFormation waits for it): the
- * build role reads the code asset from the bootstrap bucket and writes logs.
- */
 export class MicrovmConsumerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: MicrovmConsumerStackProps) {
     super(scope, id, props);

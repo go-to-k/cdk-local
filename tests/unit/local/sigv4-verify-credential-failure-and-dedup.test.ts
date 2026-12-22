@@ -4,25 +4,10 @@ import {
   type SigV4VerifyRequest,
   type ResolvedCredentials,
 } from '../../../src/local/sigv4-verify.js';
-// Issue #570 lifted the two #564 helpers into their own module when it found
-// nine more sites of the same shape. The definitions moved unchanged EXCEPT
-// for one addition, fenced at the bottom of this file: the withheld line now
-// names a clamped `err.code` when the throw carries one, which changes this
-// site's output too.
 import { describeCredentialLoadFailure } from '../../../src/local/credential-error.js';
 import { createHash } from 'node:crypto';
 import { getLogger } from '../../../src/utils/logger.js';
 import { setEmbedConfig, resetEmbedConfig } from '../../../src/local/embed-config.js';
-
-/**
- * Issue #564 — the credential chain's own error text must not reach a `warn`.
- * Issue #561 — the foreign-access-key-id warn-dedup set must be bounded.
- *
- * Both live in `verifySigV4`, and both are asserted through `verifySigV4`
- * rather than against the helpers alone: the helpers being correct says
- * nothing about whether every message branch actually routes through them,
- * and the credential-load failure has FIVE warn spellings.
- */
 
 const NOW = new Date('2026-01-01T00:00:00Z');
 
@@ -49,28 +34,14 @@ const LOCAL_CREDS: ResolvedCredentials = {
 const loadLocal = async (): Promise<ResolvedCredentials> => LOCAL_CREDS;
 
 /**
- * The shape this test exists for. `@aws-sdk/credential-provider-process`
- * copies the rejection of `promisify(child_process.exec)` —
- * `Command failed: <command line>\n<stderr>` — into the error it throws, and
- * BOTH of those lines can carry a passphrase, which is why the fix withholds
- * the whole message rather than stripping the first one.
- *
- * The fixture builds that error DIRECTLY rather than through the real chain,
- * and deliberately so: measured against the SDK versions this repo resolves,
- * the node provider chain swallows the process provider's error and ends on
- * a generic message, so a chain-driven fixture would carry no secret and
- * could not discriminate the fix from its absence. What is under test is the
- * policy — an uncontrolled third-party error string must not reach a
- * default-level log line — so the fixture supplies the worst string that
- * policy has to hold for. See the call site in `sigv4-verify.ts` for the
- * measurement and for why the guard is kept anyway.
+ * Error built directly: the real node provider chain swallows the process provider's error, so it
+ * would carry no secret.
  */
 const PASSPHRASE = 'hunter2-do-not-log';
 const CHAIN_MESSAGE =
   `Command failed: /opt/bin/get-creds --vault-passphrase ${PASSPHRASE}\n` +
   `  vault: unlocked with passphrase ${PASSPHRASE}`;
 
-/** Measured, not assumed: see the length assertions below. */
 const CHAIN_MESSAGE_LENGTH = 125;
 
 class CredentialsProviderError extends Error {
@@ -101,16 +72,12 @@ describe('#564 — the credential chain error text never reaches a warn', () => 
     resetEmbedConfig();
   });
 
-  // The five warn spellings the no-creds branch can take. Each is listed
-  // explicitly rather than derived from the source: a branch DELETED from
-  // the implementation must still be a case here that then fails, which a
-  // table generated off the implementation could never notice.
+  // Listed by hand so a branch deleted from the implementation still fails here.
   const branches: Array<{
     name: string;
     strictByDefault: boolean;
     opts: { strict?: boolean; oacFronted?: boolean };
     expectAllow: boolean;
-    /** A literal unique to THIS spelling, proving the fixture reached it. */
     reached: string;
   }> = [
     {
@@ -163,19 +130,14 @@ describe('#564 — the credential chain error text never reaches a warn', () => 
       expect(result.allow).toBe(branch.expectAllow);
       const warns = warn.calls();
 
-      // The branch really was the one intended — otherwise a fixture that
-      // silently took a different path would "pass" while fencing nothing.
       expect(warns).toContain(branch.reached);
 
-      // The secret, and the command line carrying it, are absent.
       expect(warns).not.toContain(PASSPHRASE);
       expect(warns).not.toContain('Command failed');
       expect(warns).not.toContain('/opt/bin/get-creds');
 
-      // And the discriminator IS present, anchored on the full literal:
-      // a bare '125-character message withheld' would also be a substring
-      // of '1125-character message withheld', so the '; ' delimiter and the
-      // class name are part of the needle.
+      // Keep the class name and '; ' before the length in the needle: a bare length also matches
+      // as a substring of a larger one.
       expect(warns).toContain(
         `(CredentialsProviderError; ${CHAIN_MESSAGE_LENGTH}-character message withheld, ` +
           `logged at debug level under --verbose)`
@@ -188,15 +150,6 @@ describe('#564 — the credential chain error text never reaches a warn', () => 
     const debug = spy('debug');
     const warn = spy('warn');
     await verifySigV4(makeRequest('AKIAFOREIGN'), loadThrowsChainError, { now: () => NOW });
-    // The actionable detail is not destroyed, only moved to the population
-    // that asked for it (`local-start-api.ts` maps `--verbose` to
-    // `logger.setLevel('debug')`).
-    //
-    // Issue #570 changed this assertion, and the change is the point: the
-    // message arrives FLATTENED, because the debug stream is the same stdout
-    // `cdkl studio` mirrors into an HTTP-served log ring, so a `\n` here would
-    // forge a line there exactly as it would at `warn`. Every character is
-    // still present -- only the line break became a space.
     expect(debug.calls()).toContain(CHAIN_MESSAGE.replace('\n', ' '));
     expect(debug.calls()).not.toContain(CHAIN_MESSAGE);
     expect(debug.calls()).toContain(PASSPHRASE);
@@ -207,12 +160,9 @@ describe('#564 — the credential chain error text never reaches a warn', () => 
   });
 
   it('measures the length it reports, and names the throwing class', () => {
-    // A hard-coded pair, so the assertion cannot drift with the fixture.
     expect(describeCredentialLoadFailure(new CredentialsProviderError('abcdefghij0123456789'))).toBe(
       'CredentialsProviderError; 20-character message withheld, logged at debug level under --verbose'
     );
-    // The fixture's own measured length, cross-checked against the constant
-    // the branch cases assert with.
     expect(CHAIN_MESSAGE.length).toBe(CHAIN_MESSAGE_LENGTH);
     expect(describeCredentialLoadFailure(new CredentialsProviderError(CHAIN_MESSAGE))).toBe(
       `CredentialsProviderError; ${CHAIN_MESSAGE_LENGTH}-character message withheld, ` +
@@ -221,11 +171,6 @@ describe('#564 — the credential chain error text never reaches a warn', () => 
   });
 
   it('does not print at default level -- the debug route is really gated', async () => {
-    // The whole fix rests on `debug` reaching a smaller population than
-    // `warn`. Assert it end-to-end through the REAL logger at its default
-    // level rather than trusting the level table: spy on the console sinks
-    // `ConsoleLogger.emit` writes to, and require that nothing the process
-    // actually printed carries the chain message.
     const logger = getLogger();
     const before = logger.getLevel();
     logger.setLevel('info');
@@ -237,7 +182,6 @@ describe('#564 — the credential chain error text never reaches a warn', () => 
       const printed = sinks
         .flatMap((sp) => sp.mock.calls.map((c) => String(c[0])))
         .join('\n');
-      // It DID print something -- otherwise this passes for the wrong reason.
       expect(printed).toContain('could not resolve local AWS credentials');
       expect(printed).not.toContain(CHAIN_MESSAGE);
       expect(printed).not.toContain(PASSPHRASE);
@@ -248,9 +192,6 @@ describe('#564 — the credential chain error text never reaches a warn', () => 
   });
 
   it('clamps a name that is not a bare identifier, rather than quoting it', () => {
-    // `err.name` is third-party data from the same object whose `message` is
-    // withheld; a provider that derived it from input would otherwise
-    // reopen #564 through the field left quoted.
     const hostile = new Error('short');
     Object.defineProperty(hostile, 'name', {
       value: `Command failed: /opt/bin/get-creds --vault-passphrase ${PASSPHRASE}`,
@@ -259,24 +200,18 @@ describe('#564 — the credential chain error text never reaches a warn', () => 
     expect(out).not.toContain(PASSPHRASE);
     expect(out).toBe('unknown; 5-character message withheld, logged at debug level under --verbose');
 
-    // A 64-character bare identifier is still quoted; 65 is not.
     expect(describeCredentialLoadFailure(namedError('A'.repeat(64), 'x'))).toContain(
       `${'A'.repeat(64)}; 1-character`
     );
     expect(describeCredentialLoadFailure(namedError('A'.repeat(65), 'x'))).toContain(
       'unknown; 1-character'
     );
-    // An ordinary class name is unaffected.
     expect(describeCredentialLoadFailure(namedError('CredentialsProviderError', 'x'))).toContain(
       'CredentialsProviderError; 1-character'
     );
   });
 
   it('survives a throw that cannot be stringified, instead of turning it into a 500', async () => {
-    // `String(Object.create(null))` raises TypeError. Before the shared
-    // helper, that throw escaped this catch and rejected the whole
-    // authorizer pass -- a 500 in place of the warn-and-pass the branch
-    // exists to produce.
     const warn = spy('warn');
     const result = await verifySigV4(
       makeRequest('AKIAFOREIGN'),
@@ -320,7 +255,7 @@ describe('#561 — the foreign-access-key-id warn-dedup set is bounded', () => {
     resetEmbedConfig();
   });
 
-  /** Matches FOREIGN_ID_DEDUP_MAX in the implementation. */
+  /** Must match FOREIGN_ID_DEDUP_MAX in the implementation. */
   const CAP = 256;
 
   async function warnFor(
@@ -339,9 +274,6 @@ describe('#561 — the foreign-access-key-id warn-dedup set is bounded', () => {
     return out;
   }
 
-  // Both `rememberWarnedForeignId` call sites are exercised separately. They
-  // are textually identical, so a probe of only one answers "is EITHER site
-  // bounded", not "is EACH".
   for (const [label, opts] of [
     ['warn-and-pass site', {}],
     ['strict deny site', { strict: true }],
@@ -354,13 +286,8 @@ describe('#561 — the foreign-access-key-id warn-dedup set is bounded', () => {
         if ((await warnFor(`AKIAFOREIGN${i}`, warned, opts)) !== '') warnCount++;
       }
       expect(warned.size).toBe(CAP);
-      // Asserting the SIZE alone does not fence the policy this bound was
-      // chosen for. Writing `&& warned.size < CAP` into this site's
-      // `!warned.has(dedupKey)` guard -- i.e. going quiet once full instead
-      // of evicting -- also lands the size on exactly CAP, so a size-only
-      // test passes on it. A mutation probe of that variant on the
-      // strict-deny site was GREEN against the size-only version of this
-      // test. Every id here is distinct, so every one must warn.
+      // Size alone also passes a stop-warning-when-full policy, so require every distinct id to
+      // warn.
       expect(warnCount).toBe(total);
     });
   }
@@ -374,9 +301,6 @@ describe('#561 — the foreign-access-key-id warn-dedup set is bounded', () => {
   });
 
   it('stores a fixed-size digest, never the caller-supplied id', async () => {
-    // The id is unvalidated caller text of caller-chosen length, so an
-    // entry-count cap alone would not bound the memory. Every entry is a
-    // 64-character sha256 hex digest whatever arrives.
     const warned = new Set<string>();
     const huge = 'A'.repeat(4000);
     await warnFor(huge, warned);
@@ -385,34 +309,24 @@ describe('#561 — the foreign-access-key-id warn-dedup set is bounded', () => {
     for (const entry of warned) {
       expect(entry).toMatch(/^[0-9a-f]{64}$/);
     }
-    // Lowercased, because the id is lowercased before hashing -- an
-    // uppercase needle here could never appear even if the raw id WERE
-    // stored, which would make this assertion vacuous.
+    // Needle is lowercase because the id is lowercased before hashing; an uppercase one would be
+    // vacuous.
     expect([...warned].join('')).not.toContain('aaaaaaaa');
-    // Pin the digest identity, so "it is 64 hex characters" cannot be
-    // satisfied by some other 64-hex derivation.
     expect(warned.has(createHash('sha256').update('akiaforeign').digest('hex'))).toBe(true);
   });
 
   it('evicts oldest-first, so eviction repeats a warning and never suppresses one', async () => {
-    // The safety property of the chosen policy: the bound can only ever make
-    // the code NOISIER (an evicted id warns a second time), never quieter.
-    // A "stop warning once full" cap would fail the other way, silencing the
-    // (cap+1)-th distinct signer — which may be the real federated identity.
     const warned = new Set<string>();
     await warnFor('AKIAFIRST', warned);
     const firstDigest = [...warned][0];
 
-    // Fill past the cap so the very first id is evicted.
     for (let i = 0; i < CAP; i++) {
       await warnFor(`AKIAFILLER${i}`, warned);
     }
     expect(warned.has(firstDigest as string)).toBe(false);
 
-    // The evicted id warns AGAIN — the un-deduped default, not silence.
     expect(await warnFor('AKIAFIRST', warned)).toContain('AKIAFIRST');
 
-    // And a brand-new id past the cap is still warned about.
     expect(await warnFor('AKIANEVERSEEN', warned)).toContain('AKIANEVERSEEN');
     expect(warned.size).toBe(CAP);
   });
@@ -431,9 +345,6 @@ describe('#570 — the two changes the lift made to THIS site', () => {
   });
 
   it('names a clamped err.code in the withheld line when the throw carries one', async () => {
-    // The lift added this field, so #564's line is NOT byte-identical for a
-    // chain error wrapping a Node system error -- and `ProviderError.from`
-    // copies `code` onto the wrapper, so that combination is reachable here.
     const dns = Object.assign(
       new CredentialsProviderError('getaddrinfo ENOTFOUND sts.us-east-1.amazonaws.com'),
       { code: 'ENOTFOUND' }
@@ -453,7 +364,6 @@ describe('#570 — the two changes the lift made to THIS site', () => {
     const debug = spy('debug');
     await verifySigV4(makeRequest('AKIAFOREIGN'), loadThrowsChainError, { now: () => NOW });
     const lines = debug.calls().split('\n');
-    // The chain fixture is two lines. One emitted call must stay one line.
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain(PASSPHRASE);
     expect(lines[0]).toContain('vault: unlocked with passphrase');

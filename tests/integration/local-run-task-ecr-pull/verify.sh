@@ -1,37 +1,6 @@
 #!/usr/bin/env bash
-#
-# Real-AWS validation for `cdkl run-task` pulling a PRIVATE ECR image through
-# each registry host form AWS serves (issue #760).
-#
-# Before the fix cdk-local recognized only the plain `<acct>.dkr.ecr.<region>.
-# amazonaws.com` host: a FIPS or dual-stack host was classified as a PUBLIC
-# image and pulled anonymously (`no basic auth credentials`), and even once
-# classified, `docker login` targeted the plain host `GetAuthorizationToken`
-# reports while the pull targeted another -- docker keys its credential store on
-# the hostname verbatim, so the pull still sent no credentials.
-#
-# Steps:
-#   1. install + build cdk-local + fixture deps; pull the public images
-#   2. pre-flight orphan scan, then cdk deploy (upstream CDK CLI) -- the ECR
-#      repository alone (the task definitions are local-synth-only)
-#   3. push a tiny nginx image to the repository through the plain host
-#   4. for each host form -- plain, FIPS (only where AWS serves it), dual-stack:
-#      `cdkl run-task --from-cfn-stack` WITHOUT --no-pull, so cdk-local itself
-#      runs `docker login` + `docker pull`, against a FRESH docker config; assert
-#      the login stored its token for the PULL host, and the task serves HTTP 200
-#   5. cdk destroy --force (emptyOnDelete empties the repository)
-#
-# Every docker call runs against a scratch DOCKER_CONFIG. Each arm's config
-# holds no credentials but the ones cdk-local's own login writes, which is what
-# makes the arm discriminate: with the operator's real config a stored entry for
-# the pull host would authenticate the pull regardless. The seed is NOT `{}`:
-# for a config with no auths at all docker falls back to a detected platform
-# store (the macOS keychain), which would put the token outside this run. One
-# placeholder entry under an unresolvable `.invalid` name keeps it in the file,
-# which cleanup deletes.
-#
-# Run via `/run-integ local-run-task-ecr-pull`. Requires Docker, AWS credentials
-# with deploy + ECR push/pull permissions, and the global `cdk` CLI on $PATH.
+# Scratch Docker configs must not be seeded as `{}`: with no auths, docker falls back to a
+# platform store (macOS keychain).
 
 set -euo pipefail
 
@@ -46,9 +15,8 @@ CLI="node ${REPO_ROOT}/dist/cli.js"
 SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
 NGINX_IMAGE="public.ecr.aws/nginx/nginx:alpine"
 
-# Pin the daemon endpoint BEFORE switching configs: a docker context lives in
-# the config directory, so a scratch DOCKER_CONFIG would otherwise lose a
-# non-default context and talk to a socket that may not exist.
+# Resolve DOCKER_HOST before switching DOCKER_CONFIG: docker contexts live in the config
+# directory.
 if [ -z "${DOCKER_HOST:-}" ]; then
   DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
   export DOCKER_HOST
@@ -76,12 +44,12 @@ cleanup() {
   rc=$?
   set +e
   teardown_task
-  # Only the registry tags this run created; the nginx image itself is shared.
+  # Remove only the registry tags this run created; the nginx image is shared.
   for ref in ${PULLED_REFS}; do docker image rm "${ref}" >/dev/null 2>&1; done
   rm -rf "${BASE_DOCKER_CONFIG}" "${ARM_DOCKER_CONFIG}"
   rm -f "${OUT_FILE}"
   integ_image_cleanup_run
-  # Step 5's own cluster names its task network outside `cdkl-task-`.
+  # This cluster's task network name does not match `cdkl-task-`.
   if [ -n "${UNDEPLOYED_CLUSTER:-}" ]; then
     docker network ls -q --filter "name=${UNDEPLOYED_CLUSTER}-task-" | xargs -r docker network rm >/dev/null 2>&1
   fi
@@ -93,13 +61,9 @@ cleanup() {
   exit "${rc}"
 }
 trap cleanup EXIT INT TERM
-# go-to-k/cdkd#8418's override build (this fixture's target slug only): only the tags this run creates are
-# removed (snapshot-and-delta; peers share the daemon).
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/image-cleanup.sh"
-# The daemon probe the image-cleanup snapshot is taken after.
 docker version --format '{{.Server.Version}}' >/dev/null
 integ_image_cleanup_init 'cdkl-override-cdklocalruntaskecrpullfi-*'
-# This run's own cluster, so the leftover checks see only this run's resources.
 UNDEPLOYED_CLUSTER="cdkl-8418-$$"
 
 fail() {
@@ -141,8 +105,7 @@ REPO_NAME="$(aws cloudformation describe-stacks --stack-name "${STACK}" --region
   --query "Stacks[0].Outputs[?OutputKey=='RepoName'].OutputValue" --output text)"
 [ -n "${REPO_NAME}" ] && [ "${REPO_NAME}" != "None" ] || fail "could not resolve the deployed repository name"
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
-# The region's partition suffix (the rows of `PARTITION_TABLE` in
-# src/local/intrinsic-image.ts), and whether it serves dual-stack under on.aws.
+# Partition suffixes must match `PARTITION_TABLE` in src/local/intrinsic-image.ts.
 DUAL_STACK=1
 case "${REGION}" in
   cn-*) SUFFIX="amazonaws.com.cn"; DUAL_STACK=0 ;;
@@ -165,7 +128,6 @@ docker tag "${NGINX_IMAGE}" "${PLAIN_HOST}/${REPO_NAME}:latest"
 docker push "${PLAIN_HOST}/${REPO_NAME}:latest"
 docker logout "${PLAIN_HOST}" >/dev/null
 
-# run_pull_arm <task id> <host port> <pull host> <label>
 run_pull_arm() {
   local task_id="$1" host_port="$2" pull_host="$3" label="$4"
   local ref="${pull_host}/${REPO_NAME}:latest"
@@ -173,7 +135,7 @@ run_pull_arm() {
   rm -rf "${ARM_DOCKER_CONFIG}"
   ARM_DOCKER_CONFIG="$(mktemp -d)"
   seed_docker_config "${ARM_DOCKER_CONFIG}"
-  # The pull must reach the registry, not a tag an earlier step left locally.
+  # Remove any local tag so the pull has to reach the registry.
   docker image rm "${ref}" >/dev/null 2>&1 || true
   PULLED_REFS="${PULLED_REFS} ${ref}"
 
@@ -187,10 +149,6 @@ run_pull_arm() {
   grep -qF "Pulling ${ref}" "${OUT_FILE}" \
     || fail "${label}: cdk-local did not run its own ECR pull of ${ref} (classified as public?)"
 
-  # The login must have targeted the PULL host and stored its token in THIS
-  # arm's file: an exact key (with or without `https://`), a non-empty `auth`,
-  # no `credsStore` diverting it -- and, for a non-plain arm, nothing stored for
-  # the PLAIN host, which would mean the login went there instead.
   node -e '
     const [file, pullHost, plainHost] = process.argv.slice(1);
     const j = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
@@ -220,13 +178,12 @@ run_pull_arm() {
 }
 
 run_pull_arm PlainTask 18760 "${PLAIN_HOST}" "plain"
-# `on.aws` is the dual-stack DNS of the commercial and GovCloud partitions.
 if [ "${DUAL_STACK}" -eq 1 ]; then
   run_pull_arm DualStackTask 18762 "${ACCOUNT_ID}.dkr-ecr.${REGION}.on.aws" "dual-stack"
 else
   echo "[verify] step 4 (dual-stack): SKIPPED -- ${REGION} does not serve dual-stack under on.aws"
 fi
-# AWS serves the FIPS registry endpoint in these six regions only.
+# AWS serves the FIPS registry endpoint in these regions only.
 case "${REGION}" in
   us-east-1 | us-east-2 | us-west-1 | us-west-2 | us-gov-east-1 | us-gov-west-1)
     run_pull_arm FipsTask 18761 "${ACCOUNT_ID}.dkr.ecr-fips.${REGION}.amazonaws.com" "FIPS"
@@ -236,13 +193,6 @@ case "${REGION}" in
     ;;
 esac
 
-# go-to-k/cdkd#8418 — UndeployedRepoTask's image is `fromEcrRepository` on a
-# repository the deployed stack does not have, so the `--from-cfn-stack` state
-# holds no record of it.
-#   5a: uncovered, the run refuses before any container starts, naming the
-#       missing record and --image-override (before the fix: "unsupported
-#       Fn::Join Image shape").
-#   5b: --image-override runs it from a local build.
 echo "[verify] step 5a: run-task, repository not deployed, no override: refused naming the missing record"
 rc=0
 ${CLI} run-task "${STACK}/UndeployedRepoTask" \

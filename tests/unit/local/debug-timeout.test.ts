@@ -1,8 +1,3 @@
-/**
- * go-to-k/cdk-local#948: while a debug port is set, the function Timeout is
- * lifted (SAM CLI's 36000 s) in the container and on the host-side RIE
- * deadline, so `--inspect-brk` can wait for a debugger past a 3 s Timeout.
- */
 import { describe, expect, it } from 'vite-plus/test';
 import {
   applyDebuggerEnv,
@@ -26,7 +21,6 @@ describe('debug timeout', () => {
 
   it('lifts the host-side deadline while debugging', () => {
     expect(rieInvokeTimeoutMs(3, true)).toBe(DEBUG_FUNCTION_TIMEOUT_SEC * 2 * 1000);
-    // Still a valid setTimeout delay (below 2^31 - 1 ms).
     expect(rieInvokeTimeoutMs(900, true)).toBeLessThan(2 ** 31 - 1);
   });
 });

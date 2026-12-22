@@ -4,26 +4,10 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { codexAgentDrift, renderCodexAgent } from '../../../scripts/gen-codex-agents.js';
 
-/**
- * A Claude Code session and a Codex session in this repo get the same
- * instructions, skills, reviewers and hook gates. Each client reads its own
- * layout, so the parity is structural and checked here:
- *
- *   instructions  AGENTS.md (Codex reads it; Claude Code through CLAUDE.md's import)
- *   skills        .agents/skills/ (Codex), .claude/skills -> ../.agents/skills (Claude Code)
- *   reviewers     .claude/agents/*.md, generated into .codex/agents/*.toml
- *   hooks         .claude/settings.json and .codex/hooks.json run the same scripts
- *   rules         .claude/rules/*.md: Claude Code loads them itself; Codex's
- *                 rules-preload-gate refuses its first patch until it reads them
- *
- * Ported from go-to-k/cdkd's test of the same name.
- */
 const REPO_ROOT = join(import.meta.dirname, '../../..');
 const read = (rel: string): string => readFileSync(join(REPO_ROOT, rel), 'utf8');
 
-/** Registered in .claude/settings.json only, with the reason Codex has no counterpart. */
 const CLAUDE_ONLY: Record<string, string> = {};
-/** Registered in .codex/hooks.json only, with the reason Claude Code needs none. */
 const CODEX_ONLY: Record<string, string> = {
   'rules-preload-gate.sh': 'Claude Code loads .claude/rules/*.md itself',
 };
@@ -39,7 +23,6 @@ type HookFile = { hooks?: Record<string, Entry[]> };
 
 const SCRIPT = /\.claude\/hooks\/([A-Za-z0-9._-]+\.sh)\b/;
 
-/** `<script>` -> the events and matchers it is registered under, plus inline commands as `<event>:inline`. */
 function registrations(file: HookFile): Map<string, string[]> {
   const out = new Map<string, string[]>();
   for (const [event, entries] of Object.entries(file.hooks ?? {})) {
@@ -58,8 +41,8 @@ const codex = registrations(JSON.parse(read('.codex/hooks.json')) as HookFile);
 
 describe('Claude Code / Codex parity', () => {
   it('Claude Code loads AGENTS.md through CLAUDE.md', () => {
-    // Without a CLAUDE.md, Claude Code was measured to load no project
-    // instructions at all; an `@` import is the documented way to include one.
+    // Claude Code loads no project instructions without a CLAUDE.md; an `@` import is how it
+    // includes AGENTS.md.
     expect(read('CLAUDE.md').trim()).toBe('@AGENTS.md');
     expect(existsSync(join(REPO_ROOT, 'AGENTS.md'))).toBe(true);
   });
@@ -95,15 +78,13 @@ describe('Claude Code / Codex parity', () => {
     expect(missing, 'add to .codex/hooks.json or CLAUDE_ONLY with a reason').toEqual([]);
     const extra = [...codex.keys()].filter((k) => !claude.has(k) && !(k in CODEX_ONLY));
     expect(extra, 'add to .claude/settings.json or CODEX_ONLY with a reason').toEqual([]);
-    // A stale exemption hides nothing but reads as coverage.
     for (const k of Object.keys(CLAUDE_ONLY)) expect(claude.has(k) && !codex.has(k), k).toBe(true);
     for (const k of Object.keys(CODEX_ONLY)) expect(codex.has(k) && !claude.has(k), k).toBe(true);
   });
 
   it('every Codex hook command roots at the git toplevel, never CLAUDE_PROJECT_DIR', () => {
-    // Codex has no CLAUDE_PROJECT_DIR: a copied `${CLAUDE_PROJECT_DIR:-.}/...`
-    // misses the script from any subdirectory (rc 127), and Codex runs the call
-    // when a hook errors -- the gate would be silently off.
+    // Codex has no CLAUDE_PROJECT_DIR and runs the call when a hook errors, so a wrong path
+    // silently disables the gate.
     const file = JSON.parse(read('.codex/hooks.json')) as HookFile;
     const commands = Object.values(file.hooks ?? {}).flatMap((es) =>
       es.flatMap((e) => (e.hooks ?? []).map((h) => h.command ?? ''))
@@ -116,7 +97,7 @@ describe('Claude Code / Codex parity', () => {
   });
 
   it('the same event and tool class selects each shared hook in both clients', () => {
-    // Codex edits through ONE tool, `apply_patch`; its shell tool is `Bash`.
+    // Codex edits only through `apply_patch`; its shell tool is `Bash`.
     const toolClass = (reg: string): string => {
       const [event, matcher = ''] = reg.split(/:(.*)/s);
       const alts = matcher.split('|');
@@ -125,8 +106,8 @@ describe('Claude Code / Codex parity', () => {
     };
     for (const [script, regs] of claude) {
       if (!codex.has(script)) continue;
-      // A set: Claude Code may register one script under several `if:` entries
-      // (integ-gate.sh guards two verbs); Codex has no `if:`, so it needs one.
+      // Deduplicated: Claude Code may register one script under several `if:` entries; Codex has
+      // no `if:`.
       const classes = (rs: string[]): string[] => [...new Set(rs.map(toolClass))].sort();
       expect(classes(codex.get(script)!), script).toEqual(classes(regs));
       if (regs.some((r) => toolClass(r).endsWith(':edit'))) {
@@ -141,8 +122,8 @@ describe('Claude Code / Codex parity', () => {
       const rel = `.claude/hooks/${s}`;
       const staged = spawnSync('git', ['-C', REPO_ROOT, 'ls-files', '--stage', '--', rel], { encoding: 'utf8' });
       expect(staged.stdout.split(/\s/)[0], `${rel} is not 100755 in the index`).toBe('100755');
-      // Codex does not support `permissionDecision: "ask"`: it marks the hook
-      // failed and runs the call. A shared gate must deny (exit 2) instead.
+      // Codex does not support `permissionDecision: "ask"` (it runs the call), so a shared gate
+      // must deny with exit 2.
       expect(read(rel), rel).not.toMatch(/permissionDecision["']?\s*:\s*["']ask/);
     }
   });

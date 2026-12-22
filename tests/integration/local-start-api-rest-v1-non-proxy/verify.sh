@@ -1,31 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-api-rest-v1-non-proxy integ test (#457)
-#
-# Exercises `cdkl start-api`'s REST v1 non-AWS_PROXY integration
-# support end-to-end against Docker + the AWS Lambda Node.js base image
-# (which bundles RIE).
-#
-# Routes covered:
-#   - GET /mock-200  -> MOCK integration with request-template-driven
-#                       statusCode + response-template VTL.
-#   - GET /mock-404  -> same, asserts 404 selection.
-#   - GET /http-proxy -> HTTP_PROXY to httpbin.org (tolerant of network
-#                       isolation — accepts 200 OR 502).
-#   - POST /aws-lambda -> AWS Lambda non-proxy integration with
-#                         request-side AND response-side VTL.
-#   - POST /parse-json-header -> MOCK whose request template runs
-#                         `$util.parseJson` over a request HEADER.
-#   - POST /parse-json-body   -> AWS Lambda non-proxy whose request template
-#                         runs `$util.parseJson` over the request BODY.
-#     Both assert the failure message does NOT echo the parsed input
-#     (go-to-k/cdkd#2203).
-#
-# Run via `/run-integ local-start-api-rest-v1-non-proxy` (recommended)
-# or directly:
-#
-#     bash tests/integration/local-start-api-rest-v1-non-proxy/verify.sh
-#
-# Requires Docker. No AWS deploy.
 
 set -euo pipefail
 
@@ -64,9 +37,6 @@ cleanup() {
       kill -KILL "${SERVER_PID}" 2>/dev/null || true
     fi
   fi
-  # Defense-in-depth: kill any cdkl-* container the server didn't
-  # clean up on its own (the existing local-start-api integ uses the
-  # same sweep).
   echo "==> Sweeping any orphan cdkl-* docker containers"
   docker ps --filter name=cdkl- -q | xargs -r docker rm -f >/dev/null 2>&1 || true
 
@@ -85,7 +55,6 @@ ${CDKL} start-api \
   >"${LOG_FILE}" 2>&1 &
 SERVER_PID=$!
 
-# Wait for the listening banner.
 echo "==> Waiting for server to listen"
 for i in $(seq 1 60); do
   if grep -q "Server listening on http://${CONTAINER_HOST}:${PORT}" "${LOG_FILE}" 2>/dev/null; then
@@ -171,8 +140,6 @@ if [[ "${STATUS}" != "200" ]]; then
 fi
 BODY="$(cat /tmp/resp.body)"
 echo "    body=${BODY}"
-# Response template wraps the Lambda's `greeting` into {"data": <value>}.
-# Verifies request-side VTL extracted `name` AND response-side VTL ran.
 if ! echo "${BODY}" | grep -q 'Hello, Alice'; then
   echo "FAIL: /aws-lambda body does not show the round-tripped greeting; body was: ${BODY}"
   exit 1
@@ -182,24 +149,7 @@ if ! echo "${BODY}" | grep -q '"data"'; then
   exit 1
 fi
 
-# --- go-to-k/cdkd#2203: the VTL parse failure must not echo the input ----
-#
-# `$util.parseJson(<something the caller sent>)` is the shape that put a
-# prefix of the payload into the error message, and `vtlFailure` copies that
-# message into the 502 RESPONSE BODY -- so the leak crossed the HTTP
-# boundary, not just the terminal. Both request-carried vectors are covered:
-# a HEADER (MOCK; its VTL context is built with a hardcoded empty body) and
-# the BODY (AWS Lambda non-proxy, which gets the real body).
-#
-# Each vector proves its PREMISE in its own step first. Without that, a route
-# that stopped reaching `$util.parseJson` would make the redaction assertion
-# pass while fencing nothing -- which is exactly what the first cut of this
-# fixture did, answering 502 with `argument length 0` because MOCK zeroes
-# the body.
-#
-# The needle is 9 characters: V8 appends `...` only past its ~10-char
-# window, so a SHORT input is quoted in FULL. That is the shape a whole
-# password was recovered with.
+# Keep the needle short: V8 quotes a short input in full and truncates only past ~10 characters.
 NEEDLE='hunter2pw'
 
 assert_redacted() {
@@ -208,9 +158,7 @@ assert_redacted() {
   body="$(cat "${body_file}")"
   echo "    body=${body}"
 
-  # POSITIVES first: "the needle is absent" alone is a confluence point that
-  # any unrelated failure -- including one that never ran the template --
-  # also satisfies.
+  # Check positives first: "needle absent" alone also passes on any unrelated failure.
   if ! echo "${body}" | grep -q 'VTL request-template evaluation failed'; then
     echo "FAIL: ${label}: 502 body is not the VTL failure envelope; body was: ${body}"
     exit 1
@@ -223,27 +171,19 @@ assert_redacted() {
     echo "FAIL: ${label}: 502 reason lost the input-independent discriminator; body was: ${body}"
     exit 1
   fi
-  # Anchored with the trailing `)`: a bare `argument length 9` is a substring
-  # of `argument length 90`, so an inflated count would slip through.
+  # Keep the trailing `)`: `argument length 9` also matches `argument length 90`.
   if ! echo "${body}" | grep -q "argument length ${arg_len})"; then
     echo "FAIL: ${label}: 502 reason lost the argument-length detail; body was: ${body}"
     exit 1
   fi
 
-  # THE NEGATIVE: no byte of the caller's payload may appear anywhere in the
-  # response. This is THE assertion -- `vtlFailure` returns the reason in the
-  # 502 body, which is the channel the defect travelled on.
   if echo "${body}" | grep -q "${NEEDLE}"; then
     echo "FAIL: ${label}: the 502 body ECHOES the caller payload (${NEEDLE}) -- go-to-k/cdkd#2203 regressed."
     echo "      body was: ${body}"
     exit 1
   fi
-  # The server-log grep is a FORWARD fence, not a second proof: on today's
-  # code `vtlFailure` RETURNS the outcome and nothing on that path logs the
-  # reason, so this passes with the fix reverted. It is kept so that routing
-  # the reason to a log later cannot reintroduce the leak unnoticed -- stated
-  # rather than implied, because an assertion that cannot currently fail
-  # otherwise reads as evidence it is not.
+  # Nothing logs the reason today, so this cannot fail yet; it guards against a later log leaking
+  # it.
   if grep -q "${NEEDLE}" "${LOG_FILE}"; then
     echo "FAIL: ${label}: the server log ECHOES the caller payload (${NEEDLE}) -- go-to-k/cdkd#2203 regressed."
     exit 1

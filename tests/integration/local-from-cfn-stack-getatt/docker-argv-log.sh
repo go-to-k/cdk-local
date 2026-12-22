@@ -1,19 +1,6 @@
 #!/usr/bin/env bash
-#
-# A `CDK_DOCKER` shim for this fixture's verify.sh, wrapping every docker call
-# cdkl makes in this run:
-#   - appends the argv of each `docker run` to "${INTEG_ARGV_LOG}" (one
-#     element per line, then a `----` separator), which verify.sh greps to
-#     prove what reached the command line;
-#   - appends what each create made to "${INTEG_CREATED_LOG}", the run-specific
-#     record cleanup removes by, so no other session's `cdkl-*` resource is
-#     ever touched. Only what docker actually CREATED is recorded, by its ID,
-#     never by name: the ID `create` / `run -d` / `network create` returns, and
-#     for a foreground `run` the ID docker writes to its `--cidfile` (injected
-#     when the caller passed none) once the container exists; a caller's
-#     cidfile that existed before the call is never read. A create that
-#     fails (a name another session holds) writes no ID and records nothing.
-# Both files are temp files verify.sh deletes; they are never printed.
+# Record only what docker actually created, by ID, never by name: cleanup deletes from this log.
+# Never print the logs.
 set -euo pipefail
 if [ "${1:-}" = "run" ] && [ -n "${INTEG_ARGV_LOG:-}" ]; then
   printf '%s\n' "$@" >>"${INTEG_ARGV_LOG}"
@@ -21,9 +8,7 @@ if [ "${1:-}" = "run" ] && [ -n "${INTEG_ARGV_LOG:-}" ]; then
 fi
 [ -n "${INTEG_CREATED_LOG:-}" ] || exec docker "$@"
 
-# Run docker with its argv, stdin and stdout byte-for-byte as given (stdout
-# is teed, not re-printed), and on success record the returned ID (the first
-# line) as `<kind> <id>`.
+# Docker's argv, stdin and stdout must pass through byte-for-byte.
 record_returned_id() { # record_returned_id <kind> <docker args...>
   local kind="$1" out rc
   shift
@@ -65,13 +50,10 @@ case "${1:-}" in
       record_returned_id container "$@"
       exit $?
     fi
-    # A foreground run: docker writes the container ID to the cidfile once it
-    # has created the container. Run it as a child (stdin kept, signals
-    # forwarded) and record the ID as soon as the file holds one.
     cid="$(cidfile_of "$@")"
     own_cid=0
-    # A caller's cidfile that already exists is not this call's: docker
-    # refuses to overwrite it, and its ID belongs to some other run.
+    # Never read a pre-existing cidfile: docker won't overwrite it, and its ID belongs to another
+    # run.
     if [ -n "${cid}" ] && [ -e "${cid}" ]; then exec docker "$@"; fi
     if [ -z "${cid}" ]; then
       cid="$(mktemp -u "${TMPDIR:-/tmp}/integ-cid.XXXXXX")"

@@ -5,19 +5,8 @@ import { Construct } from 'constructs';
 import { integScopedName } from '../../_lib/stack-name.ts';
 
 /**
- * Fixture stack for `cdkl start-alb` behind an `authenticate-cognito` action
- * whose config is the shape `ListenerAction.authenticateCognito` emits
- * (issue #1004): `UserPoolArn: Fn::GetAtt <Pool>.Arn`,
- * `UserPoolClientId: Ref <Client>`, `UserPoolDomain: Ref <Domain>`. Only a
- * state source can resolve them.
- *
- * The user pool, client and domain are deployed. The ALB and its listener are
- * NOT: a deployed ALB accepts an authenticate-* action only on an HTTPS
- * listener with a certificate, which this fixture cannot provision. They are
- * gated behind a condition that is always false, so CloudFormation skips them
- * while the synthesized template `cdkl start-alb` reads still carries them.
- * The listener's terminal action is a fixed-response, so no container image
- * is needed.
+ * ALB and listener are condition-false on purpose: AWS needs HTTPS and a cert for authenticate-*
+ * actions.
  */
 export class LocalStartAlbCognitoFromCfnStackStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {

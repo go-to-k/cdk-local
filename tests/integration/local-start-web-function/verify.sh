@@ -1,37 +1,4 @@
 #!/usr/bin/env bash
-#
-# Real-Docker validation for `cdkl start-web-function` (issue #831): serve an
-# AWS Lambda Web Function from a CDK app on a local port.
-#
-# The fixture app declares one CfnWebFunction, three CfnWebFunctionRevisions of
-# the SAME s3assets.Asset bundle (web/index.js, a dependency-free HTTP server
-# listening on AWS_LAMBDA_HTTP_ENDPOINT) that differ only in their
-# ServiceConfig environment, and one CfnWebFunctionEndpoint weighting RevV1 20 /
-# RevV2 80. Arms:
-#
-#   1. Endpoint target -> the higher-weight RevV2 is served: method / path /
-#      ServiceConfig env echoed, the weighted-split warning printed once, ten
-#      concurrent slow requests all answered and overlapped, then SIGTERM
-#      leaves no container behind.
-#   2. `--revision RevV1` overrides the weights.
-#   3. `--revision RevAlt` sets AWS_LAMBDA_NODEJS_ENTRYPOINT=alt.js, so the
-#      runtime starts alt.js instead of index.js.
-#   4. A server that exits while serving (`/crash`) ends the command non-zero.
-#   5. `--revision RevBoom` (an entry file that throws at load) fails boot with
-#      the app's stack trace. Both failure arms leave no container behind.
-#   6. `--revision RevDeploy`, whose S3Object.Key is
-#      `Fn.select(0, upload.objectKeys)` of a BucketDeployment with
-#      `extract: false`, serves that deployment's own source asset (web-deploy/,
-#      reporting entry "deploy-bundle"); `--revision RevExtracted` makes the same
-#      selection on a deployment that extracts, and is refused before any
-#      container starts (go-to-k/cdkd#5515).
-#
-# Fully local — nothing is deployed. Run via `/run-integ local-start-web-function`
-# (recommended) or directly:
-#
-#     bash tests/integration/local-start-web-function/verify.sh
-#
-# Requires Docker. Uses host ports 18460-18465.
 
 set -euo pipefail
 
@@ -44,8 +11,6 @@ STACK="CdkLocalStartWebFunctionFixture"
 BASE_IMAGE="public.ecr.aws/lambda/nodejs:24"
 PORT=18460
 
-# The cloud runtime is arm64-only, and the command defaults to linux/arm64. On
-# an amd64 host, run the container natively instead of under emulation.
 case "$(uname -m)" in
   arm64 | aarch64) PLATFORM="linux/arm64"; PLATFORM_ARGS=() ;;
   *) PLATFORM="linux/amd64"; PLATFORM_ARGS=(--platform linux/amd64) ;;
@@ -78,8 +43,6 @@ fail() {
   exit 1
 }
 
-# Boot `cdkl start-web-function` into the background and wait for its ready
-# banner. Truncates OUT_FILE so each serve's lines are read fresh.
 boot_serve() {
   stop_server
   : > "${OUT_FILE}"
@@ -136,14 +99,14 @@ for i in $(seq 1 10); do
   curl -s "${URL}/slow" > "${CONC_DIR}/${i}.json" &
   CURL_PIDS+=("$!")
 done
-# Wait on the curls only: a bare `wait` also waits on the backgrounded serve.
+# Wait on the curl PIDs only: a bare `wait` also waits on the backgrounded serve.
 wait "${CURL_PIDS[@]}"
 END_MS="$(node -e 'console.log(Date.now())')"
 OK_COUNT="$(grep -l '"path":"/slow"' "${CONC_DIR}"/*.json | wc -l | tr -d ' ')"
 rm -rf "${CONC_DIR}"
 [ "${OK_COUNT}" -eq 10 ] || fail "only ${OK_COUNT}/10 concurrent requests succeeded"
 ELAPSED=$((END_MS - START_MS))
-# Ten 500 ms requests served one at a time take >= 5000 ms.
+# Served one at a time, ten 500 ms requests take at least 5000 ms.
 [ "${ELAPSED}" -lt 4000 ] || fail "10 concurrent /slow requests took ${ELAPSED}ms (not overlapped)"
 echo "[verify]   10/10 answered in ${ELAPSED}ms"
 
@@ -192,7 +155,7 @@ set -e
 [ "${BOOM_RC}" -ne 0 ] || fail "start-web-function exited 0 for an entry file that throws at boot"
 grep -q 'container exited before its server listened' "${OUT_FILE}" \
   || fail "the boot failure is not reported as an exit before listening"
-# After the error's `Last N line(s)` header, not merely in the live relay above it.
+# Match only after the `Last N line(s)` header, not in the live relay above it.
 awk '/Last [0-9]+ line\(s\) of container output:/ { h = 1 } h && /boom-at-boot/ { f = 1 } END { exit !f }' \
   "${OUT_FILE}" || fail "the boot failure error does not quote the app's stack trace"
 assert_no_orphans "the boot failure"

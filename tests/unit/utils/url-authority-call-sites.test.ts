@@ -2,71 +2,19 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
-/**
- * Issue go-to-k/cdk-local#599 — the population fence.
- *
- * The defect was never one banner: it was that composing an authority as
- * `${host}:${port}` is the obvious thing to write, and gets written again
- * every time a new endpoint is printed. `cdkl studio` PARSES several of these
- * banners with `new URL(...)` before it will forward anything, so an IPv6
- * host that is not bracketed does not merely read badly — the serve is
- * refused.
- *
- * So this file fences the POPULATION rather than the sites that happened to
- * be found:
- *
- * - the NEGATIVE fence: no `${…host…}:${…}` adjacency may exist in `src/`
- *   unless it is on {@link NON_AUTHORITY}, each entry saying why that colon
- *   is not a URL authority;
- * - the POSITIVE fence: every site that WAS converted must still route
- *   through `formatAuthority`, so reverting one is red here even when its
- *   behaviour is only reachable through a full serve boot.
- */
-
 const SRC = join(import.meta.dirname, '../../../src');
 
-/** The helper itself defines the composition; scanning it would be circular. */
 const SELF = 'utils/url-authority.ts';
 
-/** Every `${expr}:${` adjacency, with the left-hand expression captured. */
 const ADJACENCY_RE = /\$\{([^{}]*)\}:\$\{/g;
-/** An expression that plausibly names a network host. */
 const HOSTISH_RE = /host|addr|ip|endpoint|origin|domain/i;
 
 interface Allowed {
-  /** Path relative to `src/`. */
   readonly file: string;
-  /** A distinctive substring of the offending line. */
   readonly contains: string;
-  /** Why this colon is not a URL authority — or why it is still unfixed. */
   readonly why: string;
 }
 
-/**
- * The colons that are NOT a URL authority. Two distinct reasons, and the list
- * says which, because "exempt" is not one fact:
- *
- * - a DIFFERENT GRAMMAR — `docker run`'s `-p ip:hostPort:containerPort`,
- *   `--add-host name:ip`, `-v hostPath:containerPath`. These are not RFC 3986
- *   authorities and `formatAuthority` would be wrong in them. (Docker's `-p`
- *   accepts an IPv6 host BOTH bare and bracketed — measured on Docker 29.3.1,
- *   `-p :::18080:80` and `-p [::]:18083:80` both yield HostIp `::` — so there
- *   is no latent defect hiding behind this exemption.)
- * - HUMAN TEXT that merely mentions a host and a port, and is never fed to a
- *   parser. Five are log lines; three are 502 / 504 RESPONSE BODIES, which
- *   reach a wider reader than a log does and are labelled as such rather than
- *   lumped in with the logs.
- *
- * Every host+port URL, banner and `Host:` header in `src/` routes through the
- * helper; nothing in this list is an unconverted one.
- *
- * `docker run` argument grammars (`-p ip:hostPort:containerPort`,
- * `--add-host name:ip`, `-v hostPath:containerPath`) are their own syntax,
- * not RFC 3986 authorities, so `formatAuthority` would be wrong there. (Docker
- * has its OWN bracket rule for an IPv6 `-p` address; that is a separate
- * question from this one and is not settled here.) Diagnostic prose that
- * merely mentions a host and port is left as prose.
- */
 const NON_AUTHORITY: readonly Allowed[] = [
   {
     file: 'cli/commands/local-profile-credentials-file.ts',
@@ -165,23 +113,10 @@ const NON_AUTHORITY: readonly Allowed[] = [
   },
 ];
 
-/**
- * Every site issue #599 converted. Reverting any of them is red here — which
- * is the only guard several of them have, since their banners are only
- * reachable through a full serve boot.
- *
- * `count` is the number of sites that share the snippet, and it defaults to 1.
- * Without it an `includes()` check is satisfied by ANY one of them, so the
- * second and later copies were not pinned at all: reverting
- * `invokeRieStreaming` alone stayed green because `invokeRie` still carried
- * the byte-identical line.
- */
 const CONVERTED: readonly { file: string; contains: string; count?: number }[] = [
   { file: 'cli/commands/ecs-service-emulator.ts', contains: 'ALB front-door: ${server.scheme}://${formatAuthority(server.host, server.port)}' },
   { file: 'cli/commands/ecs-service-emulator.ts', contains: '${scheme}://${formatAuthority(ep.host, ep.hostPort)}' },
   { file: 'cli/commands/ecs-service-emulator.ts', contains: '${s.scheme}://${formatAuthority(s.host, s.port)}' },
-  // Both `Server listening on` sites now share one exported emitter
-  // (`formatServerListeningBanner`), which has its own behavioural test.
   { file: 'cli/commands/local-start-api.ts', contains: 'Server listening on ${scheme}://${formatAuthority(host, port)}${pathSuffix}  (${label})' },
   { file: 'cli/commands/local-start-api.ts', contains: '(http://${formatAuthority(server.host, server.port)})' },
   { file: 'local/cloudfront-server.ts', contains: '`${scheme}://${formatAuthority(options.host, port)}`' },
@@ -195,16 +130,13 @@ const CONVERTED: readonly { file: string; contains: string; count?: number }[] =
   { file: 'local/websocket-mgmt-api.ts', contains: 'return `http://${formatAuthority(host, port)}/${stage}`' },
   { file: 'local/rie-client.ts', contains: 'RIE did not become ready on ${formatAuthority(host, port)}' },
   { file: 'local/rie-client.ts', contains: 'fetch(`http://${formatAuthority(host, port)}/`' },
-  // invokeRie + invokeRieStreaming
   { file: 'local/rie-client.ts', contains: 'const url = `http://${formatAuthority(host, port)}${INVOKE_PATH}`', count: 2 },
-  // waitForAgentCorePing + waitForAgentCoreHttpReady
   { file: 'local/agentcore-client.ts', contains: 'AgentCore agent did not become ready on ${formatAuthority(host, port)}', count: 2 },
   { file: 'local/agentcore-client.ts', contains: 'fetch(`http://${formatAuthority(host, port)}${PING_PATH}`' },
   { file: 'local/agentcore-client.ts', contains: 'fetch(`http://${formatAuthority(host, port)}${path}`' },
   { file: 'local/agentcore-client.ts', contains: 'const url = `http://${formatAuthority(host, port)}${INVOCATIONS_PATH}`' },
   { file: 'local/agentcore-mcp-client.ts', contains: 'const url = `http://${formatAuthority(host, port)}${MCP_PATH}`' },
   { file: 'local/agentcore-a2a-client.ts', contains: 'const url = `http://${formatAuthority(host, port)}${A2A_PATH}`' },
-  // bridgeAgentCoreWs + invokeAgentCoreWs
   { file: 'local/agentcore-ws-client.ts', contains: 'const url = `ws://${formatAuthority(host, port)}${WS_PATH}`', count: 2 },
   { file: 'local/agentcore-sigv4-sign.ts', contains: 'Host: formatAuthority(opts.host, opts.port)' },
   { file: 'local/front-door-server.ts', contains: 'isDefaultPort || port === \'\' ? formatHostForAuthority(host) : formatAuthority(host, port)' },
@@ -249,8 +181,6 @@ describe('URL-authority composition sites (issue #599)', () => {
   const sites = hostishAdjacencies();
 
   it('finds the population it is meant to fence (guard the guard)', () => {
-    // If the scan silently stopped matching, every assertion below would pass
-    // vacuously. The docker-argument sites alone keep this well above zero.
     expect(sites.length).toBeGreaterThan(10);
   });
 
@@ -291,9 +221,6 @@ describe('URL-authority composition sites (issue #599)', () => {
   it('imports the helper in every file that uses it', () => {
     const files = [...new Set(CONVERTED.map((c) => c.file))];
     for (const file of files) {
-      // A file may pull in more than `formatAuthority` (front-door-server also
-      // needs `formatHostForAuthority` + the inverse `hostFromAuthority`), so
-      // match the named-import LIST rather than a single-symbol spelling.
       expect(readFileSync(join(SRC, file), 'utf8'), file).toMatch(
         /import \{[^}]*\bformatAuthority\b[^}]*\} from '\.\.?\/[^']*url-authority\.js';/
       );

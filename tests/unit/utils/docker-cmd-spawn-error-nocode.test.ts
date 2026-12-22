@@ -1,8 +1,3 @@
-/**
- * go-to-k/cdk-local#761: `spawnForeground`'s generic spawn failure prints the
- * error CODE, never Node's message (which carries the command raw); an error
- * with no code falls back to `spawn error`.
- */
 import { describe, expect, it, vi } from 'vite-plus/test';
 import { EventEmitter } from 'node:events';
 

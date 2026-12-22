@@ -1,37 +1,12 @@
 #!/usr/bin/env node
-// JWKS sidecar for the local-start-api-cognito-jwt integ test
-// (issue #250, gap G3).
-//
-// Serves:
-//   GET /.well-known/openid-configuration -> { issuer, jwks_uri }
-//   GET /.well-known/jwks.json            -> { keys: [<RSA public JWK>] }
-//
-// `cdkl start-api`'s HTTP API v2 JWT authorizer path
-// (`verifyJwtAuthorizer` -> `buildJwksUrlFromIssuer(issuer)`) fetches
-// `<issuer>/.well-known/jwks.json` to verify the inbound JWT's
-// signature. Pointing the fixture's authorizer Issuer at this sidecar
-// lets the test mint JWTs signed by the embedded RSA-2048 private key
-// and exercise the full verifier (signature + iss + aud + exp) without
-// a real Cognito IdP.
-//
-// The RSA key pair is hard-coded for test reproducibility. THIS KEY
-// IS PUBLIC — DO NOT REUSE IT FOR ANY PRODUCTION PURPOSE. Anyone
-// reading this file can mint tokens the sidecar will accept.
-//
-// Usage:
-//   node jwks-sidecar.mjs [port]
-// Defaults to port 19001 to match the issuer URL embedded in the
-// fixture stack (`SIDECAR_ISSUER`). 19000 is already used by the
-// local-start-alb-auth-jwks fixture's sidecar — keep them distinct
-// so running both fixtures on the same host does not collide.
+// Test-only public key; never reuse. Port 19001 must match `SIDECAR_ISSUER` (19000 is another
+// fixture's).
 
 import { createServer } from 'node:http';
 import { createPublicKey } from 'node:crypto';
 
 export const SIDECAR_KID = 'cdkl-integ-g3-key-1';
 
-// RSA-2048 private key (PKCS#8 PEM). Generated specifically for this
-// fixture and committed because it is public test material.
 export const SIDECAR_PRIVATE_KEY_PEM = `-----BEGIN PRIVATE KEY-----
 MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC93iCdU4zZ2250
 E8mmLwgZP7iybzsvuAHmcBIUkw+1ZCtWD1WatU/Ob5k7nvggF1aVMdYg9bHbd6Ud

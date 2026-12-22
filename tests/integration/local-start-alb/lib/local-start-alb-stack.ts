@@ -3,33 +3,8 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import { Construct } from 'constructs';
 
-/**
- * Fixture for `cdkl start-alb` (Issue #86 v1).
- *
- * Hand-rolls the synthesized shape of an ALB-fronted ECS service using L1
- * resources so the fixture stays VPC-free and deterministic (cdk-local only
- * reads the template; it never deploys to AWS):
- *
- *   - `AWS::ECS::Service` with DesiredCount=2 and a `LoadBalancers[]` entry
- *     pointing at the target group.
- *   - `AWS::ElasticLoadBalancingV2::TargetGroup` (HTTP:80).
- *   - `AWS::ElasticLoadBalancingV2::Listener` whose default action forwards to
- *     that target group on port 80.
- *
- * The container is a tiny Python HTTP server that replies with its own
- * hostname (the docker container id), so the integ harness can curl the
- * host-side front-door endpoint and assert it round-robins across the two
- * replicas (>= 2 distinct hostnames).
- *
- * Bridge network mode keeps the local exec path simple (no awsvpc → bridge
- * fallback noise). The container port is published on an ephemeral host port
- * per replica; the front-door binds the listener port (remapped to a
- * non-privileged host port via `--lb-port` in verify.sh).
- *
- * `covers: AWS::ECS::Service` (matrix opt-in marker — see docs/integ-coverage.md).
- */
-// chr(10) is a newline in the response body; kept as chr(10) so the program
-// stays a clean newline-joined array (a literal '\n' here would split the line).
+/** `covers: AWS::ECS::Service` (matrix opt-in marker — see docs/integ-coverage.md). */
+// Keep chr(10): a literal '\n' would split the line.
 const HELLO_SERVER = [
   'import http.server,socket',
   'class H(http.server.BaseHTTPRequestHandler):',
@@ -64,9 +39,6 @@ export class LocalStartAlbStack extends cdk.Stack {
       ],
     });
 
-    // A target group + listener so the resolver can chain
-    // Service.LoadBalancers[] -> TargetGroup -> Listener and learn the
-    // listener port to front. Minimal L1 props — no real VPC needed.
     const targetGroup = new elbv2.CfnTargetGroup(this, 'WebTargetGroup', {
       port: 80,
       protocol: 'HTTP',
@@ -84,12 +56,6 @@ export class LocalStartAlbStack extends cdk.Stack {
       defaultActions: [{ type: 'forward', targetGroupArn: targetGroup.ref }],
     });
 
-    // A second listener whose deployed protocol is HTTPS. Backs the #198 test
-    // matrix: without --tls, cdkl serves this listener over plain HTTP locally
-    // (with X-Forwarded-Proto: https preserved); with --tls cdkl terminates
-    // TLS locally using the auto-generated self-signed cert. ACM Certificates[]
-    // are intentionally omitted — cdk-local can't reproduce ACM private keys
-    // anyway, so the test exercises the auto-self-signed fallback.
     new elbv2.CfnListener(this, 'WebListenerHttps', {
       loadBalancerArn: loadBalancer.ref,
       port: 443,

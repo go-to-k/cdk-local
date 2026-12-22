@@ -1,33 +1,9 @@
 #!/usr/bin/env node
-// JWKS sidecar for the local-start-alb-auth-jwks integ test.
-//
-// Serves the two endpoints the local front-door's authenticate-oidc
-// verifier may reach:
-//
-//   GET /.well-known/openid-configuration -> { issuer, jwks_uri }
-//   GET /.well-known/jwks.json            -> { keys: [<RSA public JWK>] }
-//
-// The front-door only fetches the JWKS endpoint for an authenticate-oidc
-// action — the discovery endpoint is here for parity with the AgentCore
-// customJwtAuthorizer flow and so a future verifier change that switches
-// to discovery would Just Work without rewiring the fixture.
-//
-// The RSA key pair is hard-coded for test reproducibility. THIS KEY IS
-// PUBLIC — DO NOT REUSE IT FOR ANY PRODUCTION PURPOSE. Anyone reading
-// this file can mint tokens that the sidecar will accept.
-//
-// Usage:
-//   node jwks-sidecar.mjs [port]
-// Defaults to port 19000. verify.sh starts it on port 19000 to match
-// the issuer URL embedded in the fixture stack
-// (lib/local-start-alb-auth-jwks-stack.ts).
+// Test-only public RSA key; never reuse it.
 
 import { createServer } from 'node:http';
 import { createPublicKey } from 'node:crypto';
 
-// Embedded RSA-2048 private key (PEM, PKCS#8). The matching public JWK
-// is derived from it at boot so the two never drift out of sync.
-// `kid` is fixed so the verify-side signer + the JWKS response agree.
 export const SIDECAR_KID = 'cdkl-integ-key-1';
 
 export const SIDECAR_PRIVATE_KEY_PEM = `-----BEGIN PRIVATE KEY-----
@@ -60,9 +36,6 @@ aLIXaXH76Nx8J1zO9+o53A==
 -----END PRIVATE KEY-----
 `;
 
-// The matching SPKI public key — handy for debugging; the served JWK is
-// derived from this. Kept in source so a casual reader can verify the
-// keypair without running Node.
 export const SIDECAR_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvd4gnVOM2dtudBPJpi8I
 GT+4sm87L7gB5nASFJMPtWQrVg9VmrVPzm+ZO574IBdWlTHWIPWx23elHS/PgCbG
@@ -127,7 +100,6 @@ function main() {
   }
 }
 
-// Run when invoked directly (node jwks-sidecar.mjs). Importable for tests.
 if (import.meta.url === `file://${process.argv[1]}`) {
   main();
 }

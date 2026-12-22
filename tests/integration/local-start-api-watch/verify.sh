@@ -1,27 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-api-watch integ test
-#
-# Exercises `cdkl start-api --watch` end-to-end against Docker + the AWS
-# Lambda Node.js base image (which bundles RIE). Deploys nothing.
-#
-# What it proves:
-#   1. Editing the CDK app's Lambda SOURCE (not cdk.out) re-synths and
-#      hot-reloads — the served response changes from v1 to v2 without a
-#      server restart.
-#   2. Loop-safety: the reload's own re-synth writes into cdk.out/ do NOT
-#      re-trigger the watcher. Exactly ONE reload fires per source edit.
-#   3. cdk.json `watch.exclude` is honored: touching an excluded path
-#      (a *.md file) triggers no reload.
-#
-# Run via `/run-integ local-start-api-watch` (recommended) or directly:
-#
-#     bash tests/integration/local-start-api-watch/verify.sh
-#
-# Requires Docker.
-#
-# Robust cleanup: SIGTERM -> 120s grace -> SIGKILL on the server, plus a
-# defense-in-depth `docker ps --filter name=cdkl-` sweep, plus restoring
-# the Lambda handler source the test mutates so the git tree stays clean.
 
 set -euo pipefail
 
@@ -56,8 +33,6 @@ term_server() {
 }
 
 restore_handler() {
-  # Put the committed v1 source back so the working tree is unchanged
-  # whether the test passed, failed, or was interrupted mid-edit.
   if [[ -f "${HANDLER_BACKUP}" ]]; then
     cp "${HANDLER_BACKUP}" "${HANDLER}"
     rm -f "${HANDLER_BACKUP}"
@@ -88,8 +63,7 @@ if [[ ! -d node_modules ]]; then
   vp install --prefer-offline
 fi
 
-# 127.0.0.1 (not host.docker.internal) — matches the other start-api
-# integs so the test works on any docker daemon, not just Docker Desktop.
+# 127.0.0.1, not host.docker.internal, so this works on daemons other than Docker Desktop.
 CONTAINER_HOST="127.0.0.1"
 
 reload_count() {
@@ -126,7 +100,6 @@ fi
 echo "==> Server log preview:"
 head -30 "${LOG_FILE}" | sed 's/^/    /'
 
-# The boot line must name source-tree watching (not cdk.out watching).
 if ! grep -q "for source changes" "${LOG_FILE}"; then
   echo "FAIL: startup did not announce source-tree watching. Log:"
   cat "${LOG_FILE}"
@@ -135,9 +108,6 @@ fi
 
 URL="http://127.0.0.1:${PORT}/"
 
-# Poll a URL until the response body contains a needle, or fail. Cold
-# RIE container boot is slow (~3-5s) on the first request, and after a
-# reload the swapped-in container is cold again.
 curl_until() {
   local label="$1" url="$2" needle="$3" tries="$4"
   local response=""
@@ -197,9 +167,7 @@ echo "    [source change detected] OK"
 echo "==> Asserting the handler now serves v2 (re-synth + container swap)"
 curl_until "GET / (v2)" "${URL}" '"version":"v2"' 40
 
-# Loop-safety: the reload re-synths INTO cdk.out/, which is excluded from
-# the watch. Those writes must NOT re-trigger the watcher. Give any
-# runaway loop a few seconds to manifest, then assert exactly one reload.
+# The sleep gives a runaway reload loop (re-synth writes into cdk.out/) time to show up.
 echo "==> Asserting loop-safety (re-synth writes do not re-trigger the watcher)"
 sleep 4
 RELOADS_AFTER_EDIT="$(reload_count)"
@@ -211,8 +179,6 @@ if [[ "${RELOADS_AFTER_EDIT}" != "1" ]]; then
 fi
 echo "    [loop-safe: exactly 1 reload] OK"
 
-# Excluded path: cdk.json watch.exclude lists *.md. Writing one must NOT
-# trigger a reload.
 echo "==> Asserting watch.exclude is honored (*.md write triggers no reload)"
 echo "excluded change at $(date)" >"${PROBE_EXCLUDED}"
 sleep 3

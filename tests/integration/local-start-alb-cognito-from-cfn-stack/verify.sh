@@ -1,28 +1,4 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation for `cdkl start-alb` behind an
-# `authenticate-cognito` action whose config is an intrinsic
-# (go-to-k/cdk-local#1004).
-#
-# The listener's AuthenticateCognitoConfig is the shape
-# `ListenerAction.authenticateCognito` emits: `UserPoolArn: Fn::GetAtt
-# <Pool>.Arn`, `UserPoolClientId: Ref <Client>`. start-alb used to drop the
-# guard and serve the route unauthenticated. This fixture deploys a real
-# Cognito user pool + client + domain via the upstream `cdk deploy` (the ALB
-# itself is condition-gated out of the deployment; see the stack file), mints
-# real ID tokens, and asserts:
-#   - no state source: boots, warns "UserPoolArn is an intrinsic", and an
-#     anonymous request gets 401 (not the fixed-response 200).
-#   - --from-cfn-stack: the pool ARN + client id resolve from the deployed
-#     stack, so the real pool's JWKS is verified: valid token -> 200 "secret";
-#     tampered signature / no header -> 401.
-#
-# Run via `/run-integ local-start-alb-cognito-from-cfn-stack` or:
-#
-#     bash tests/integration/local-start-alb-cognito-from-cfn-stack/verify.sh
-#
-# Requires Docker, AWS credentials with deploy permissions, and the global
-# `cdk` (aws-cdk) CLI on $PATH.
 
 set -euo pipefail
 
@@ -85,9 +61,7 @@ fail() {
   exit 1
 }
 
-# Gate the stack cleanup on a "we created the stack" sentinel so the EXIT
-# trap never destroys a pre-existing same-named stack found by the
-# pre-flight scan.
+# Only destroy a stack this run created, never a pre-existing same-named one.
 WE_CREATED_STACK=0
 cleanup() {
   rc=$?
@@ -133,9 +107,6 @@ for v in "${POOL_ID}" "${CLIENT_ID}"; do
 done
 echo "[verify]   pool=${POOL_ID} client=${CLIENT_ID}"
 
-# The ALB must NOT be deployed (it is condition-gated); only the template
-# carries it. A deployed one would mean the fixture no longer isolates the
-# local front-door.
 if aws cloudformation describe-stack-resource --stack-name "${STACK}" \
   --logical-resource-id WebListener --region "${REGION}" >/dev/null 2>&1; then
   fail "the condition-gated WebListener was deployed"
@@ -154,9 +125,8 @@ case "${TOKEN}" in
   eyJ*.*.*) ;;
   *) echo "[verify] FAIL: minted token does not look like a JWT"; exit 1 ;;
 esac
-# Tamper: flip one character in the middle of the signature segment (the last
-# character carries unused base64url bits, so flipping it can leave the bytes
-# unchanged).
+# Flip a mid-signature character: the last one has unused base64url bits, so the bytes may not
+# change.
 SIG_PREFIX="${TOKEN%.*}"
 SIG="${TOKEN##*.}"
 if [ "${SIG:10:1}" = "A" ]; then FLIP="B"; else FLIP="A"; fi
@@ -164,8 +134,7 @@ TOKEN_TAMPERED="${SIG_PREFIX}.${SIG:0:10}${FLIP}${SIG:11}"
 [ "${TOKEN_TAMPERED}" != "${TOKEN}" ] || { echo "[verify] FAIL: tamper was a no-op"; exit 1; }
 echo "[verify]   token minted"
 
-# Called directly, never inside $( ): SERVER_PID must reach this shell so
-# stop_server can reap the server.
+# Never call inside $( ): SERVER_PID must reach this shell so stop_server can reap the server.
 start_alb() {
   : >"${LOG_FILE}"
   ${CLI} start-alb "${STACK}:WebLB" \
@@ -195,8 +164,6 @@ start_alb() {
   fail "the front-door never answered on port ${LB_HOST_PORT}"
 }
 
-# GET /; sets HTTP_CODE and writes the body to BODY_FILE. $1 is the
-# Authorization header value ("" = send none).
 request_root() {
   local auth="$1"
   if [ -n "${auth}" ]; then

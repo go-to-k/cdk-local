@@ -2,21 +2,6 @@ import * as cdk from 'aws-cdk-lib';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
 import { Construct } from 'constructs';
 
-/**
- * Sidecar-pattern multi-container fixture for `cdkl run-task`.
- *
- * Two containers sharing a host-anonymous volume mounted at /shared:
- *   - `app` (essential) writes "hello from app" to /shared/out.txt then exits.
- *   - `tail-shim` (non-essential) waits for `app` to START, then prints
- *     /shared/out.txt to stdout and exits.
- *
- * Exercises:
- *   - Multi-container DAG with `dependsOn { condition: 'START' }`
- *   - Shared volume + MountPoints with bind-mount semantics
- *   - Container exit propagation (essential = 'app', exit code 0)
- *
- * No AWS deploy required.
- */
 export class LocalRunTaskMultiStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);

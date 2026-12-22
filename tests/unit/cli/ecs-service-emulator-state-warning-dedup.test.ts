@@ -4,23 +4,6 @@ import * as path from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vite-plus/test';
 import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
 
-/**
- * `cdkl start-service` / `cdkl start-alb` resolve every target's image TWICE
- * during boot: once in the pre-boot pin-classification peek
- * (`resolveAndBuildImageOverrides`, to decide which targets are pinned) and
- * once in the real service boot (`resolveServiceAndRunnerOpts`). Both go
- * through `buildEcsImageResolutionContext`, which WARNs when a same-stack ECR
- * image needs deployed state and none is bound — so WITHOUT a guard the user
- * saw the "references a same-stack AWS::ECR::Repository. Pass a state-source
- * flag ..." WARN twice for the same service (the duplicate the studio LOGS
- * panel surfaced for a spawned `start-alb` child).
- *
- * The peek now passes `{ suppressStateWarning: true }` so the message fires
- * exactly once (from the real boot path). This covers both the builder's
- * suppression behaviour and the peek's binding (source-grep, since booting the
- * full emulator end-to-end needs Docker + a real ECS template).
- */
-
 const { stsSendMock } = vi.hoisted(() => ({ stsSendMock: vi.fn() }));
 
 vi.mock('@aws-sdk/client-sts', () => ({
@@ -36,10 +19,6 @@ const { buildEcsImageResolutionContext } = await import(
 );
 
 function ecrImageStack(): StackInfo {
-  // A TaskDef whose container image references a same-stack
-  // AWS::ECR::Repository via `Fn::GetAtt` / `Ref` — triggers
-  // `needsStateResources`, so with no stateProvider the builder reaches the
-  // "needs deployed state" WARN branch.
   return {
     stackName: 'MyStack',
     region: 'us-east-1',
@@ -117,14 +96,6 @@ describe('resolveAndBuildImageOverrides peek binding (state-warning dedup)', () 
   );
 
   it('threads suppressStateWarning into the peek call so the WARN is not duplicated', () => {
-    // The peek (`resolveAndBuildImageOverrides`) classifies each target's image
-    // and handles its own resolution errors as DEBUG; it must NOT also emit the
-    // user-facing state WARN, which the real boot path emits once. Lock that the
-    // peek's buildEcsImageResolutionContext call passes the suppress flag.
-    // The peek lives in `peekServiceForTarget` (#1038: shared with the reload
-    // platform lookup); the boot pass must route through it.
-    // go-to-k/cdk-local#1065: the boot's selection half peeks, and the peek's
-    // body lives in `peekServiceOutcome` (shared with the reload preflight).
     const bootStart = SOURCE.indexOf('async function selectImageOverrides');
     expect(bootStart).toBeGreaterThan(-1);
     expect(SOURCE.slice(bootStart, bootStart + 3000)).toContain('await peekServiceForTarget(');

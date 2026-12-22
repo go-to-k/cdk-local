@@ -1,36 +1,9 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation for `cdkl invoke --from-cfn-stack` against a
-# stack with NESTED stacks (go-to-k/cdk-local#986).
-#
-# A nested stack's template parameters (the parent values CDK passes in, e.g.
-# the root stack's queue URL or a sibling nested stack's bucket name) have no
-# resource of their own in the nested template; they must resolve from the
-# PARENT's deployed state, with the nested physical stack found via
-# DescribeStackResource on the parent.
-#
-# Steps:
-#   1. install + build cdk-local (root) + install fixture deps + docker pull
-#   2. cdk deploy CdklIntegNestedCfn-<lane> (upstream CDK CLI)
-#   3. read the real bucket name / queue URL from CloudFormation
-#   4. cdkl invoke <Stack>/Inner/InnerFn --from-cfn-stack: BUCKET + QUEUE_URL
-#   5. cdkl invoke <Stack>/Inner/Deeper/DeepFn --from-cfn-stack: PARENT_BUCKET +
-#      ROOT_QUEUE (the 2-hop chain)
-#   6. cdk destroy --force
-#
-# Run via `/run-integ local-invoke-nested-stack-from-cfn-stack` (recommended)
-# or directly:
-#
-#     bash tests/integration/local-invoke-nested-stack-from-cfn-stack/verify.sh
-#
-# Requires Docker AND AWS credentials with deploy permissions in the target
-# account. Also requires the global `cdk` (aws-cdk) CLI on $PATH.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique stack name (issue #582).
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdklIntegNestedCfn)"
 IMAGE="public.ecr.aws/lambda/nodejs:20"
@@ -57,8 +30,6 @@ docker version --format '{{.Server.Version}}' >/dev/null
 echo "[verify] step 1c: pulling ${IMAGE} (one-time, ~600MB if not cached)"
 docker pull "${IMAGE}"
 
-# Gate the cleanup trap on a "we created the stack" sentinel so the EXIT trap
-# never destroys a pre-existing same-named stack we did not create.
 WE_CREATED_STACK=0
 cleanup() {
   rc=$?
@@ -104,8 +75,7 @@ if aws cloudformation describe-stacks --stack-name "${STACK}" --region "${REGION
 fi
 
 echo "[verify] step 3: cdk deploy (upstream CDK CLI)"
-# Set the sentinel BEFORE `cdk deploy`: pre-flight verified the namespace is
-# clean, so once we issue the deploy we OWN it.
+# Set before deploy so a partly failed deploy is still destroyed.
 WE_CREATED_STACK=1
 cdk deploy "${STACK}" \
   --require-approval never \
@@ -117,7 +87,6 @@ echo "[verify] step 3 ok: cdk deploy completed"
 
 echo "[verify] step 4: read the real bucket name + queue URL + nested stacks from CloudFormation"
 resource_physical_id() {
-  # $1 = stack, $2 = resource type, $3 = logical id prefix
   aws cloudformation list-stack-resources --stack-name "$1" --region "${REGION}" \
     --query "StackResourceSummaries[?ResourceType=='$2' && starts_with(LogicalResourceId, '$3')].PhysicalResourceId | [0]" \
     --output text
@@ -135,7 +104,6 @@ for v in "${QUEUE_URL}" "${INNER_STACK}" "${BUCKET}"; do
 done
 
 field() {
-  # $1 = json line, $2 = key
   printf '%s' "$1" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(String(JSON.parse(s)[process.argv[1]]))}catch{process.stdout.write("")}})' "$2"
 }
 

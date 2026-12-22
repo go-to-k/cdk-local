@@ -1,35 +1,9 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-api-container integ test (closes #453)
-#
-# Boots `cdkl start-api` against a CDK app whose Lambdas are
-# `lambda.DockerImageFunction`s (container Lambdas: one on the AWS base image,
-# one on a non-AWS base with no RIE of its own, #867), then curls their HTTP
-# API v2 routes. Mirrors the structure of the local-
-# invoke-container integ but exercises the long-running HTTP server
-# + warm container pool path that closes #453 ("cdkl start-api:
-# container image Lambda (Code.ImageUri) support").
-#
-# Run via `/run-integ local-start-api-container` (recommended) or
-# directly:
-#
-#     bash tests/integration/local-start-api-container/verify.sh
-#
-# Requires Docker. Deploys nothing.
-#
-# Robust cleanup: SIGTERM -> 120s grace -> SIGKILL on the server, plus a
-# defense-in-depth `docker ps --filter name=cdkl-` sweep so a
-# crashed test never leaves orphan containers behind.
 
 set -euo pipefail
 
-# --- built-image cleanup (issue #603) ---------------------------------------
-# Namespace: this fixture `docker build`s a `cdkl-invoke-<hash>` image.
-# Sourced BEFORE the `cd` below, matching the idiom the other _lib consumers
-# use: `${BASH_SOURCE[0]}` holds the path this script was INVOKED with, so it
-# stops resolving the moment the cwd changes.
-# The snapshot/delta primitive is shared because it DELETES images on a daemon
-# other lanes share; see tests/integration/_lib/image-cleanup.sh for why it is
-# not copied per fixture and what it deliberately fails closed on.
+# Source before `cd`: `${BASH_SOURCE[0]}` is the invocation path and stops resolving once the cwd
+# changes.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/image-cleanup.sh"
 
 cd "$(dirname "$0")"
@@ -69,9 +43,6 @@ cleanup() {
       kill -KILL "${SERVER_PID}" 2>/dev/null || true
     fi
   fi
-  # Defense-in-depth: kill every cdkl-* container regardless of
-  # how the server cleaned up. Catches the case where the server
-  # crashed before its dispose() ran.
   ORPHANS=$(docker ps --filter "name=cdkl-" --format "{{.ID}}" 2>/dev/null || true)
   if [[ -n "${ORPHANS}" ]]; then
     echo "==> Cleaning up orphan containers"
@@ -84,19 +55,14 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "==> Starting cdkl start-api on port ${PORT}"
-# No --no-pull (#867): cdk-local pulls the AWS base image it copies the Lambda
-# RIE out of, per function architecture. The fresh XDG_CACHE_HOME makes every
-# run do that extraction for real instead of reusing a cached RIE.
+# No --no-pull: the Lambda RIE is copied from the AWS base image; the fresh cache home forces
+# extraction.
 XDG_CACHE_HOME="${RIE_CACHE_HOME}" ${CDKL} start-api \
   --port "${PORT}" \
   --container-host "${CONTAINER_HOST}" \
   >"${LOG_FILE}" 2>&1 &
 SERVER_PID=$!
 
-# Wait for the single HTTP API v2 server to come up. Container-Lambda
-# server boot also runs `docker build` on the fixture's Dockerfile up
-# front (one-time, ~10-30s on a cold cache); the readiness window is
-# more generous than the ZIP-only integ.
 echo "==> Waiting for HTTP API v2 server to come up (up to 120s — includes docker build)"
 READY=0
 for i in $(seq 1 240); do
@@ -116,8 +82,6 @@ fi
 echo "==> Server log preview:"
 head -80 "${LOG_FILE}" | sed 's/^/    /'
 
-# Extract the HTTP API v2 server's port. The fixture only declares one
-# API so the first (and only) port mapping is what we want.
 PORT_HTTP=$(grep -E 'Server listening on http://[^[:space:]]+\s+\(.*HTTP API v2\)' "${LOG_FILE}" | sed -E 's|.*://[^:]+:([0-9]+).*|\1|' | head -1)
 if [[ -z "${PORT_HTTP}" ]]; then
   echo "FAIL: could not extract HTTP API v2 port. Log:"
@@ -126,7 +90,6 @@ if [[ -z "${PORT_HTTP}" ]]; then
 fi
 echo "    HTTP API v2: ${PORT_HTTP}"
 
-# Assert the route table contains the GET / route.
 echo "==> Asserting discovered route"
 if ! grep -E 'GET[[:space:]]+/[[:space:]]+->' "${LOG_FILE}" >/dev/null; then
   echo "FAIL: route table did not include GET /. Log:"
@@ -134,9 +97,6 @@ if ! grep -E 'GET[[:space:]]+/[[:space:]]+->' "${LOG_FILE}" >/dev/null; then
   exit 1
 fi
 
-# Smoke-test via curl. Container Lambda cold-start can take 5-10s on
-# the first request because the warm pool lazy-starts the container
-# under the per-Lambda mutex.
 curl_assert() {
   local label="$1"
   local url="$2"
@@ -158,24 +118,12 @@ curl_assert() {
 }
 
 echo "==> Smoke-testing route via curl"
-# fromContainer: true is the marker the app.js emits — verifies the
-# request reached the container Lambda (NOT a 5xx surfaced by cdk-local's
-# own error handling), AND that the env-var GREETING=hello passed in
-# via the CDK environment block reached the runtime.
 curl_assert "GET / (container Lambda)" "http://127.0.0.1:${PORT_HTTP}/" '"fromContainer":true'
 curl_assert "GET / env var" "http://127.0.0.1:${PORT_HTTP}/" '"greeting":"hello"'
 
-# go-to-k/cdk-local#867: GET /non-aws is backed by a function on a NON-AWS base
-# image with no Runtime Interface Emulator; with AWS_LAMBDA_RUNTIME_API unset
-# it serves plain HTTP on :8080 answering 404. It answers here only when
-# cdk-local mounts an RIE and runs the image's own ENTRYPOINT + CMD under it
-# (the args marker is the image CMD, which docker drops under --entrypoint).
 curl_assert "GET /non-aws (non-AWS base image)" "http://127.0.0.1:${PORT_HTTP}/non-aws" '"fromNonAwsBase": true'
 curl_assert "GET /non-aws image CMD" "http://127.0.0.1:${PORT_HTTP}/non-aws" '"args": \["from-image-cmd"\]'
 curl_assert "GET /non-aws env var" "http://127.0.0.1:${PORT_HTTP}/non-aws" '"greeting": "from-non-aws-base"'
-# Every function, the AWS-base GET / one included, ran under the mounted RIE:
-# a failed mount only warns and runs the image as built, which GET / would
-# survive. The fresh cache home above means the RIE was really extracted.
 if grep -qE "Could not (mount the Lambda Runtime Interface Emulator|read the ENTRYPOINT)" "${LOG_FILE}"; then
   echo "FAIL: cdk-local ran a container-image Lambda without the mounted RIE. Log:"
   cat "${LOG_FILE}"

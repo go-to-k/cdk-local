@@ -1,30 +1,4 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation that `cdkl run-task --from-cfn-stack` keeps
-# a PRODUCER stack's exported secret off the `docker run` argv
-# (go-to-k/cdkd#6339).
-#
-# The producer exports an AppSync API key, a plain value, and a nested
-# stack's Secrets Manager ARN (re-exported the CDK way, through
-# `Fn::GetAtt <Nested>.Outputs.<Path>DbSecret<hash>Ref`). The consumer reads
-# them through `Fn::ImportValue`.
-#
-# Steps:
-#   1. install + build cdk-local, install fixture deps, pull images
-#   2. pre-flight: refuse when either stack already exists
-#   3. cdk deploy producer + consumer
-#   4. read the API key from ListExports (held in a variable, never printed)
-#   5. RefusedTask (the key inside a Command element): run-task refuses it
-#      before docker runs anything, naming the producer secret, quoting no key
-#   6. ProbeTask, through a CDK_DOCKER shim that records each `docker run`
-#      argv: the plain export is an argv element; the key is `-e API_KEY`
-#      with no value and appears nowhere on the argv, yet the container got
-#      it; the nested secret ARN resolved as a Secrets ValueFrom
-#   7. cdk destroy (consumer first), then gone-probes for both stacks
-#
-# Run via `/run-integ local-run-task-from-cfn-stack-producer-secret`.
-# Requires Docker, the global `cdk` CLI and AWS credentials that can deploy
-# AppSync, Secrets Manager, ECS task definitions and nested stacks.
 
 set -euo pipefail
 
@@ -49,14 +23,12 @@ OUT_FILE=""
 ARGV_LOG=""
 WE_CREATED_STACKS=0
 destroy_stacks() {
-  # Consumer FIRST: its Fn::ImportValue must release the exports before the
-  # producer can be deleted.
+  # Consumer first: the producer cannot be deleted while its exports are imported.
   (cd "${TEST_DIR}" && cdk destroy "${CONSUMER_STACK}" "${PRODUCER_STACK}" --force \
     --region "${REGION}" --no-version-reporting --no-asset-metadata --no-path-metadata)
 }
 cleanup() {
   rc=$?
-  # Once: an INT / TERM cleanup's own exit must not re-run it on EXIT.
   trap - EXIT INT TERM
   docker ps -a --filter "name=cdkl-" --format '{{.ID}}' | xargs -r docker rm -f >/dev/null 2>&1 || true
   docker network ls --filter "name=cdkl-task-" --format '{{.ID}}' | xargs -r docker network rm >/dev/null 2>&1 || true
@@ -64,7 +36,7 @@ cleanup() {
     echo "[verify] cleanup: cdk destroy (exit ${rc})"
     destroy_stacks || true
   fi
-  # The argv log may hold a value if the check regressed: delete, never print.
+  # The argv log may hold the secret: delete it, never print it.
   rm -f "${OUT_FILE}" "${ARGV_LOG}"
   exit "${rc}"
 }
@@ -74,7 +46,7 @@ fail() {
   echo "[verify] FAIL: $1" >&2
   if [ -n "${OUT_FILE}" ] && [ -f "${OUT_FILE}" ]; then
     echo "----- run-task output -----" >&2
-    # The key is masked in the dump, so a regression's evidence is safe to print.
+    # Mask the API key: it must never be printed.
     if [ -n "${API_KEY_VALUE:-}" ]; then
       sed "s/${API_KEY_VALUE}/<api-key>/g" "${OUT_FILE}" >&2
     else
@@ -108,7 +80,8 @@ docker pull "${BUSYBOX_IMAGE}"
 
 echo "[verify] step 2: pre-flight — refuse to deploy over an existing stack"
 for stack in "${PRODUCER_STACK}" "${CONSUMER_STACK}"; do
-  # Free means CloudFormation SAYS so: a credential error must not read as free.
+  # Only CloudFormation saying so means the name is free; a credential error must not read as
+  # free.
   pre_rc=0
   pre_out=$(aws cloudformation describe-stacks --stack-name "${stack}" --region "${REGION}" 2>&1) \
     || pre_rc=$?
@@ -124,8 +97,7 @@ for stack in "${PRODUCER_STACK}" "${CONSUMER_STACK}"; do
 done
 
 echo "[verify] step 3: cdk deploy producer + consumer"
-# Set before the deploy: pre-flight proved the names free, so a partial
-# deploy is ours to destroy.
+# Set before the deploy (names are proven free) so a partial deploy is destroyed too.
 WE_CREATED_STACKS=1
 cdk deploy "${PRODUCER_STACK}" "${CONSUMER_STACK}" \
   --require-approval never --no-version-reporting --no-asset-metadata --no-path-metadata \
@@ -179,8 +151,6 @@ echo "[verify] step 7: cdk destroy (consumer first) + gone-probes"
 destroy_stacks
 WE_CREATED_STACKS=0
 for stack in "${CONSUMER_STACK}" "${PRODUCER_STACK}"; do
-  # Gone means CloudFormation SAYS so: any other failure (credentials, a
-  # throttle) proves nothing.
   probe_rc=0
   probe_out=$(aws cloudformation describe-stacks --stack-name "${stack}" --region "${REGION}" 2>&1) \
     || probe_rc=$?

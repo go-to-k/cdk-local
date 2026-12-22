@@ -1,25 +1,4 @@
 #!/usr/bin/env bash
-#
-# End-to-end check of AWS Emulator mixed mode's state sources
-# (go-to-k/cdk-local#1054, go-to-k/cdkd#8374): one stack deployed TWICE under
-# the same name, with `cdk deploy`, into AWS Emulator and to real AWS.
-#
-#   A. A host CLI embedding cdk-local (host/host.mjs) with a side-aware
-#      `--from-state` (withSideAwareStateProvider; its state is JSON files):
-#      A1. --from-cfn-stack: the excepted Secret from real CloudFormation, the
-#          Table from AWS Emulator's CloudFormation, one line naming it.
-#      A2. the host ALSO has an emulator copy: the read is refused, naming
-#          how to remove each copy.
-#      A3. the emulator CloudFormation copy deleted, the host's emulator copy
-#          is read beside real CloudFormation (the cdkd#8374 setup).
-#      A4. --from-state: the real copy from the host's real side.
-#   B. Plain cdkl, --from-cfn-stack, a workload with no "real-aws" exception
-#      of its own and a bare --assume-role: the role is the REAL copy's,
-#      assumed in real AWS (role hops stay on real AWS in mixed mode).
-#
-# Requires Docker, the AWS Emulator image (default tag `aws-emulator`, override
-# with CDKL_AWS_EMULATOR_IMAGE), AWS credentials with deploy permissions, and
-# the global `cdk` CLI. Run via `/run-integ local-invoke-aws-emulator-mixed-state`.
 
 set -euo pipefail
 
@@ -48,7 +27,6 @@ export CDK_LOCAL_REPO="${REPO_ROOT}"
 export HOST_STATE_DIR="${WORK}/host-state"
 mkdir -p "${HOST_STATE_DIR}"
 
-# Every command through `emu` reads AWS Emulator, never real AWS.
 emu() {
   env -u AWS_PROFILE -u AWS_DEFAULT_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY \
     -u AWS_SESSION_TOKEN -u AWS_DEFAULT_REGION \
@@ -57,8 +35,7 @@ emu() {
     AWS_EC2_METADATA_DISABLED=true AWS_PAGER="" "$@"
 }
 
-# Ownership flags, each set only once this run owns the thing: cleanup removes
-# nothing else (another emulator on the port, a peer's stack or files).
+# Set each flag only once this run owns the thing: cleanup must not remove anyone else's.
 WE_CREATED_STACK=0
 WE_STARTED_EMULATOR=0
 SECRET_ARN=""
@@ -66,10 +43,8 @@ cleanup() {
   rc=$?
   set +e
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then
-    # The secret's ARN even when the run failed before it was read.
     if [ -z "${SECRET_ARN}" ]; then
-      # Only CloudFormation's own "this stack has no such resource" proves
-      # there is no secret to purge; anything else fails the cleanup.
+      # Only CloudFormation's "no such resource" error proves there is no secret to purge.
       if FOUND="$(aws cloudformation describe-stack-resource --stack-name "${STACK}" --region "${REGION}" \
         --logical-resource-id Secret --query 'StackResourceDetail.PhysicalResourceId' --output text 2>&1)"; then
         case "${FOUND}" in
@@ -92,8 +67,7 @@ cleanup() {
     fi
   fi
   if [ -n "${SECRET_ARN}" ]; then
-    # A stack-deleted secret waits out its recovery window: purge it, then
-    # prove it is gone (the shared orphan sweep has no Secrets Manager arm).
+    # A stack-deleted secret sits in its recovery window, so purge it explicitly.
     aws secretsmanager delete-secret --secret-id "${SECRET_ARN}" \
       --force-delete-without-recovery --region "${REGION}" >/dev/null 2>&1
     gone=0
@@ -110,7 +84,6 @@ cleanup() {
     fi
   fi
   if [ "${WE_STARTED_EMULATOR}" -eq 1 ]; then
-    # The emulator keeps everything in memory: removing it discards its copy.
     docker rm -f "${CONTAINER}" >/dev/null 2>&1
     if [ -d "${RUN_DIR}" ]; then (cd "${EMU_HOME}" && rm -rf "./${PORT}"); fi
   fi
@@ -131,8 +104,7 @@ fi
 docker pull "${IMAGE}" >/dev/null
 
 echo "[verify] step 2: pre-flight orphan scan"
-# Strict: only CloudFormation's own "does not exist" means absent; any other
-# failure (credentials, throttling) is no proof and stops the run.
+# Only "does not exist" means absent; credential or throttling errors prove nothing.
 if PROBE="$(aws cloudformation describe-stacks --stack-name "${STACK}" --region "${REGION}" 2>&1 >/dev/null)"; then
   echo "[verify] FAIL: ${STACK} already exists in CloudFormation; delete it first:" >&2
   echo "          aws cloudformation delete-stack --stack-name ${STACK} --region ${REGION}" >&2
@@ -168,8 +140,7 @@ echo "[verify] step 4: cdk deploy into AWS Emulator"
 emu cdk deploy "${STACK}" "${DEPLOY_FLAGS[@]}" --region "${REGION}"
 
 echo "[verify] step 5: cdk deploy to real AWS"
-# Owned from the deploy on: step 2 proved the name absent, and a deploy that
-# fails part-way still leaves a stack (ROLLBACK_COMPLETE) only this run made.
+# Set before deploy: a partly failed deploy still leaves a stack that only this run made.
 WE_CREATED_STACK=1
 cdk deploy "${STACK}" "${DEPLOY_FLAGS[@]}" --region "${REGION}"
 
@@ -190,7 +161,6 @@ for v in SECRET_ARN REAL_TABLE REAL_ROLE_ARN EMU_TABLE EMU_SECRET; do
 done
 echo "[verify]   real table ${REAL_TABLE}, emulator table ${EMU_TABLE}"
 
-# The host's own copies: the same logical IDs, names only the host knows.
 HOST_EMU_TABLE="host-emulator-table"
 HOST_REAL_SECRET="arn:aws:secretsmanager:${REGION}:000000000000:secret:host-real-secret"
 host_record() { # usage: host_record <table> <secret>
@@ -202,7 +172,6 @@ printf '{"Parameters":{"AWS_ENDPOINT_URL_SECRETS_MANAGER":"real-aws"}}' >"${WORK
 printf '{"Other":{"AWS_ENDPOINT_URL_SECRETS_MANAGER":"real-aws"}}' >"${WORK}/env-other.json"
 
 LOG="${WORK}/invoke.log"
-# usage: invoke <cli...> -- prints the response line; the full log is ${LOG}.
 invoke() {
   if ! "$@" >"${LOG}" 2>&1; then
     echo "[verify] FAIL: invoke failed: $*" >&2
@@ -250,11 +219,8 @@ OUT="$(invoke ${CLI} invoke "${TARGET}" --aws-emulator "${EMU}" --env-vars "${WO
   --region "${REGION}" --from-cfn-stack --assume-role)"
 expect_field "${OUT}" tableName "${EMU_TABLE}"
 expect_log "--assume-role: auto-resolved execution role from GetFunctionConfiguration: ${REAL_ROLE_ARN}"
-# The assume itself succeeded in real STS. Its session does not reach this
-# container (a workload with no "real-aws" exception gets AWS Emulator's keys
-# only), so the proof is the one signal every other outcome prints: a failure
-# ("STS AssumeRole(<arn>) failed") and a refusal emulated with session policies
-# ("AssumeRole(<arn>) was refused") both name "AssumeRole(".
+# Assumed creds don't reach this container; every assume failure or refusal log contains
+# "AssumeRole(".
 if grep -qF -- "AssumeRole(" "${LOG}"; then
   echo "[verify] FAIL: the role was resolved but not assumed as itself" >&2; cat "${LOG}" >&2; exit 1
 fi

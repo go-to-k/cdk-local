@@ -1,22 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — cdkl start-cloudfront Lambda@Edge integ test (#400)
-#
-# Serves a CloudFront distribution whose default behavior wires ONE Lambda
-# function to both the viewer-request and viewer-response event types. This
-# DOES use Docker: the Lambda@Edge function is booted in a real RIE container
-# and invoked with the Lambda@Edge event shape ({ Records: [{ cf }] }). The S3
-# origin content is served from the local BucketDeployment asset. Asserts:
-#   - GET /go  -> the viewer-request function short-circuits with a 302 -> /
-#                 (a request-stage generated response).
-#   - GET /    -> the viewer-request function continues to the origin (200, the
-#                 root page), and the viewer-response function stamps the
-#                 x-edge-stamp response header (a response-stage modification).
-#   - SIGTERM frees the listening port AND tears down the Lambda@Edge container.
-#
-# Requires Docker. Run via `/run-integ local-start-cloudfront-edge` (recommended)
-# or directly:
-#
-#     bash tests/integration/local-start-cloudfront-edge/verify.sh
 
 set -euo pipefail
 
@@ -80,26 +62,17 @@ for _ in $(seq 1 240); do
 done
 [[ "${BOOTED}" -eq 1 ]] || fail "server did not print its ready banner in time"
 
-# ---------------------------------------------------------------------------
-# 1. GET /go -> viewer-request Lambda@Edge short-circuits with a 302 redirect.
-# ---------------------------------------------------------------------------
 echo "==> GET /go (viewer-request Lambda@Edge -> 302 redirect to /)"
 GO_STATUS=$(curl -s -o /dev/null -D "${OUT_FILE}.hdr" -w '%{http_code}' "${BASE}/go") || true
 [[ "${GO_STATUS}" == "302" ]] || fail "GET /go did not get the edge 302 (got ${GO_STATUS})"
 grep -qi "location: /" "${OUT_FILE}.hdr" || fail "GET /go 302 missing the Location: / header"
 
-# ---------------------------------------------------------------------------
-# 2. GET / -> viewer-request continues to origin; viewer-response stamps header.
-# ---------------------------------------------------------------------------
 echo "==> GET / (viewer-request continues; viewer-response stamps x-edge-stamp)"
 ROOT_HEADERS=$(curl -fsS -D - -o "${BODY}" "${BASE}/") || fail "GET / failed"
 grep -qi "root page" "${BODY}" || fail "GET / did not serve the origin root page"
 echo "${ROOT_HEADERS}" | grep -qi "x-edge-stamp: edge" \
   || fail "viewer-response Lambda@Edge did not stamp the x-edge-stamp response header"
 
-# ---------------------------------------------------------------------------
-# 3. Teardown frees the port + the Lambda@Edge container.
-# ---------------------------------------------------------------------------
 echo "==> SIGTERM and verify the port is freed"
 kill -TERM "${CDKL_PID}" 2>/dev/null || true
 for _ in $(seq 1 60); do

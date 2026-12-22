@@ -1,37 +1,4 @@
 #!/usr/bin/env bash
-#
-# Real-Docker validation for `cdkl start-microvm` (issue #835): run AWS Lambda
-# MicroVMs from a CDK app's AWS::Lambda::MicrovmImage locally.
-#
-# The fixture app declares two CfnMicrovmImages of the SAME s3assets.Asset
-# directory (app/Dockerfile + app/app.js, a dependency-free server: hooks on
-# 9001, echo endpoints on 8080 and 9000). `Image` enables every hook and its
-# /ready answers 503 twice before 200; `NeverReadyImage` answers 503 forever
-# with a 3-second ReadyTimeoutInSeconds. Arms:
-#
-#   1. `Image`: /ready retried until 200, then /validate and /run; the run
-#      payload, the generated microvmId and EnvironmentVariables reach the app;
-#      8080 by default, 9000 by X-aws-proxy-port; X-aws-proxy-* headers never
-#      reach the app; invalid -> 400, unpublished -> 403, published but not
-#      listening -> 502; a WebSocket routed by lambda-microvms.port.9000 echoes,
-#      the app sees no MicroVM subprotocol, and the 101 selects lambda-microvms.
-#   2. Control endpoint: suspend (container docker-paused) -> 503 while
-#      suspended -> resume -> served,
-#      with the /suspend and /resume hooks observed.
-#   3. SIGTERM -> /terminate observed for the MicroVM, no container left.
-#   4. `--count 2`: two URLs answering with different microvmIds; SIGTERM
-#      terminates both. With `--auto-resume`, three concurrent requests to a
-#      suspended MicroVM all get 200 through ONE /resume.
-#   5. `NeverReadyImage`: boot fails non-zero with the /ready timeout message
-#      and leaves no container.
-#
-# Fully local — nothing is deployed. Run via `/run-integ local-start-microvm`
-# (recommended) or directly:
-#
-#     bash tests/integration/local-start-microvm/verify.sh
-#
-# Requires Docker. Uses host ports 18470-18474. Every curl has --max-time, so a
-# broken gate fails the arm instead of hanging it.
 
 set -euo pipefail
 
@@ -45,8 +12,6 @@ BASE_IMAGE="public.ecr.aws/docker/library/node:24-slim"
 PORT=18470
 PAYLOAD="tenant-a"
 
-# The image declares ARM_64. On an amd64 host, build and run natively instead
-# of under emulation (the app is plain JavaScript on a multi-arch base).
 case "$(uname -m)" in
   arm64 | aarch64) PLATFORM="linux/arm64" ;;
   *) PLATFORM="linux/amd64" ;;
@@ -55,8 +20,7 @@ esac
 CDKL_PID=""
 OUT_FILE="$(mktemp)"
 
-# Containers are named `cdkl-microvm-<cdkl pid>-<index>-<rand>`, so a filter on
-# this run's pid never matches a peer session's MicroVMs.
+# Container names embed the cdkl pid, so this filter never matches a peer session's MicroVMs.
 containers_of() {
   docker ps -a --filter "name=cdkl-microvm-$1-" --format '{{.Names}}' || true
 }
@@ -88,8 +52,6 @@ fail() {
   exit 1
 }
 
-# Boot `cdkl start-microvm` into the background and wait for its ready banner.
-# Truncates OUT_FILE so each run's lines are read fresh.
 boot_run() {
   : > "${OUT_FILE}"
   ${CLI} start-microvm "$@" --platform "${PLATFORM}" > "${OUT_FILE}" 2>&1 &
@@ -102,7 +64,6 @@ boot_run() {
   fail "start-microvm did not print its ready banner in time"
 }
 
-# SIGTERM the run, wait for THAT pid to exit 143 (the SIGTERM code), and require its containers gone.
 terminate_run() {
   local pid="${CDKL_PID}"
   kill -TERM "${pid}"

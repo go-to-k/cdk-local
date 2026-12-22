@@ -1,35 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — cdkl start-cloudfront integ test (#363, no AWS; Docker only for WebDist)
-#
-# Serves a static-site CloudFront distribution locally: an S3 origin whose
-# content is the BucketDeployment source asset resolved out of the cloud
-# assembly + two CloudFront Functions (a viewer-request rewrite and a
-# viewer-response header stamp). Asserts the full pipeline end to end:
-#   - GET /        -> 200, default root object (index.html), and the
-#                     viewer-response function's x-cdkl-fixture header.
-#   - GET /foo     -> the viewer-request function rewrites it to
-#                     /foo/index.html and the S3 origin serves that key.
-#   - GET /missing -> the 403 -> /404.html (200) CustomErrorResponse fires
-#                     (the SPA fallback for a missing key).
-#   - OPTIONS /    -> the behavior's ResponseHeadersPolicy CORS answers the
-#                     preflight (204 + Access-Control-Allow-Origin) and an
-#                     actual GET with an allowed Origin carries it; a
-#                     disallowed origin gets none.
-#   - --watch      -> editing the site source re-synths + swaps the routing
-#                     model under the live socket; the new content is served.
-#   - SIGTERM frees the listening port.
-#   - WebDist (go-to-k/cdkd#5516): a Lambda Web Function endpoint origin runs
-#     the revision the endpoint weights pick in a container (Docker) and the
-#     origin request is forwarded to it, with the viewer-response function and
-#     the ResponseHeadersPolicy CORS applied over its response; a /deploy/*
-#     behavior reaches a second endpoint whose code is an extract: false
-#     BucketDeployment. SIGTERM removes every web function container.
-#     The run passes --env-vars web-env.json (go-to-k/cdk-local#863): a
-#     construct-path key overrides WebRevMain's GREETING, a logical-ID key's
-#     null removes WebRevDeploy's, Parameters adds API_URL to both, and
-#     REVISION_LABEL stays as synthesized.
-#
-#     bash tests/integration/local-start-cloudfront/verify.sh
 
 set -euo pipefail
 
@@ -66,7 +35,6 @@ cleanup() {
   fi
   if [[ -n "${WEB_OUT:-}" ]]; then rm -f "${WEB_OUT}"; fi
   if [[ -n "${WEB_HEADERS_FILE:-}" ]]; then rm -f "${WEB_HEADERS_FILE}"; fi
-  # Restore any file the --watch scenario edited.
   if [[ -f site/index.html.bak ]]; then
     mv -f site/index.html.bak site/index.html
   fi
@@ -91,12 +59,7 @@ if [[ ! -d node_modules ]]; then
   vp install --prefer-offline
 fi
 
-# The --kvs-file key is a KeyValueStore HANDLE: its logical id, its construct
-# path, or its bare construct id (issue #465). We pass the bare construct id
-# `RoutesKvs` — the stable, ergonomic form — instead of the hash-suffixed logical
-# id, so this run exercises the construct-id -> logical-id normalization
-# end-to-end (the binding still matches strictly by logical id). cdkl resolves it
-# from the synthesized template's aws:cdk:path; no standalone synth + grep needed.
+# Keep the bare construct id: it exercises construct-id to logical-id resolution for --kvs-file.
 KVS_KEY="RoutesKvs"
 KVS_FILE="$(pwd)/kvs.json"
 
@@ -114,17 +77,10 @@ for _ in $(seq 1 120); do
 done
 [[ "${BOOTED}" -eq 1 ]] || fail "server did not print its ready banner in time"
 
-# ---------------------------------------------------------------------------
-# 0. A behavior whose PathPattern is a token (go-to-k/cdk-local#1010) cannot be
-#    routed locally: the boot warning names it and the guard it loses.
-# ---------------------------------------------------------------------------
 echo "==> Boot warning names the token-PathPattern behavior and its lost guard"
 grep -q 'CacheBehaviors\[2\] (TargetOriginId [^)]*) has no literal PathPattern.*WITHOUT this behavior.s CloudFront Function viewer-request' "${OUT_FILE}" \
   || fail "no boot warning naming CacheBehaviors[2] and its viewer-request guard"
 
-# ---------------------------------------------------------------------------
-# 1. Default root object + viewer-response header.
-# ---------------------------------------------------------------------------
 echo "==> GET / (default root object + viewer-response header)"
 ROOT_HEADERS=$(curl -fsS -D - -o /tmp/cdkl-cf-root.$$ "${BASE}/") || fail "GET / failed"
 grep -qi "root page" /tmp/cdkl-cf-root.$$ || fail "GET / did not serve the root index.html"
@@ -132,37 +88,19 @@ echo "${ROOT_HEADERS}" | grep -qi "x-cdkl-fixture: start-cloudfront" \
   || fail "viewer-response function header x-cdkl-fixture not present on GET /"
 rm -f /tmp/cdkl-cf-root.$$
 
-# ---------------------------------------------------------------------------
-# 2. viewer-request rewrite: /foo -> /foo/index.html.
-# ---------------------------------------------------------------------------
 echo "==> GET /foo (viewer-request rewrite -> /foo/index.html)"
 FOO_BODY=$(curl -fsS "${BASE}/foo") || fail "GET /foo failed"
 echo "${FOO_BODY}" | grep -qi "foo page" \
   || fail "viewer-request rewrite did not resolve /foo to /foo/index.html"
 
-# ---------------------------------------------------------------------------
-# 2b. KeyValueStore-backed viewer-request rewrite (--kvs-file): the /kv/*
-#     behavior's function reads cf.kvs().get('/kv/go') -> '/foo/index.html'
-#     from the local JSON map, exercising the import-cf-from-cloudfront
-#     transform + cf.kvs() runtime path with no AWS (issue #399). The
-#     --kvs-file key here is the BARE CONSTRUCT ID `RoutesKvs`, so a passing
-#     rewrite proves the construct-id -> logical-id normalization too (#465).
-# ---------------------------------------------------------------------------
 echo "==> GET /kv/go (KeyValueStore rewrite -> /foo/index.html via --kvs-file RoutesKvs=...)"
 KV_BODY=$(curl -fsS "${BASE}/kv/go") || fail "GET /kv/go failed"
 echo "${KV_BODY}" | grep -qi "foo page" \
   || fail "KeyValueStore-backed rewrite did not resolve /kv/go to /foo/index.html"
-# The binding resolved, so the unbound-KVS warning must NOT have fired.
 if grep -qi "no binding resolved it" "${OUT_FILE}"; then
   fail "the KeyValueStore association was reported unbound despite --kvs-file"
 fi
 
-# ---------------------------------------------------------------------------
-# 2c. Buffer global in a cloudfront-js-2.0 function: the /secure/* behavior's
-#     Basic-Auth function builds the expected Authorization header with
-#     Buffer.from('user:pass').toString('base64'). Previously this failed with
-#     "Buffer is not defined" (issue #410).
-# ---------------------------------------------------------------------------
 echo "==> GET /secure/x without credentials (Basic-Auth function -> 401)"
 SEC_STATUS=$(curl -s -o /dev/null -D /tmp/cdkl-cf-sec.$$ -w '%{http_code}' "${BASE}/secure/x") || true
 [[ "${SEC_STATUS}" == "401" ]] \
@@ -178,19 +116,12 @@ if grep -qi "Buffer is not defined" "${OUT_FILE}"; then
   fail "the server logged 'Buffer is not defined' — the cloudfront-js-2.0 Buffer global is missing"
 fi
 
-# ---------------------------------------------------------------------------
-# 3. CustomErrorResponses SPA fallback: missing key -> 403 -> /404.html (200).
-# ---------------------------------------------------------------------------
 echo "==> GET /does-not-exist (403 -> /404.html (200) SPA fallback)"
 MISS_STATUS=$(curl -s -o /tmp/cdkl-cf-miss.$$ -w '%{http_code}' "${BASE}/does-not-exist") || true
 [[ "${MISS_STATUS}" == "200" ]] || fail "missing key did not return the custom-error 200 (got ${MISS_STATUS})"
 grep -qi "spa fallback" /tmp/cdkl-cf-miss.$$ || fail "missing key did not serve the /404.html custom-error page"
 rm -f /tmp/cdkl-cf-miss.$$
 
-# ---------------------------------------------------------------------------
-# 4. ResponseHeadersPolicy CORS: an OPTIONS preflight is answered at the edge
-#    with the CORS headers, and an actual GET carries Access-Control-Allow-Origin.
-# ---------------------------------------------------------------------------
 echo "==> OPTIONS / preflight (ResponseHeadersPolicy CORS, allowed origin)"
 PREFLIGHT_STATUS=$(curl -s -o /dev/null -D /tmp/cdkl-cf-pre.$$ -w '%{http_code}' \
   -X OPTIONS \
@@ -211,7 +142,6 @@ CORS_HEADERS=$(curl -fsS -D - -o /dev/null -H 'Origin: http://127.0.0.1:5050' "$
   || fail "GET / with Origin failed"
 echo "${CORS_HEADERS}" | grep -qi "access-control-allow-origin: http://127.0.0.1:5050" \
   || fail "actual GET response missing Access-Control-Allow-Origin"
-# go-to-k/cdk-local#843: the rest of the ResponseHeadersPolicy over an S3 response.
 echo "${CORS_HEADERS}" | grep -qi "strict-transport-security: max-age=63072000; includeSubDomains" \
   || fail "the ResponseHeadersPolicy Strict-Transport-Security header is missing"
 echo "${CORS_HEADERS}" | grep -qi "x-content-type-options: nosniff" \
@@ -235,9 +165,6 @@ if grep -qi "access-control-allow-origin" /tmp/cdkl-cf-bad.$$; then
 fi
 rm -f /tmp/cdkl-cf-bad.$$
 
-# ---------------------------------------------------------------------------
-# 5. --watch: edit the site source, expect the new content served after reload.
-# ---------------------------------------------------------------------------
 echo "==> --watch: edit site/index.html and expect the reload to serve it"
 cp site/index.html site/index.html.bak
 printf '<!doctype html><html><body><h1>reloaded root</h1></body></html>\n' > site/index.html
@@ -249,9 +176,6 @@ done
 mv -f site/index.html.bak site/index.html
 [[ "${RELOADED}" -eq 1 ]] || fail "--watch did not serve the edited site content after a reload"
 
-# ---------------------------------------------------------------------------
-# 6. Teardown frees the port.
-# ---------------------------------------------------------------------------
 echo "==> SIGTERM and verify the port is freed"
 kill -TERM "${CDKL_PID}" 2>/dev/null || true
 for _ in $(seq 1 40); do
@@ -263,12 +187,6 @@ CDKL_PID=""
 sleep 0.5
 if lsof -ti "tcp:${PORT}" >/dev/null 2>&1; then fail "port ${PORT} still bound after shutdown"; fi
 
-# ---------------------------------------------------------------------------
-# 7. --cache-origin without --from-cfn-stack: the flag only feeds the
-#    deployed-S3 read-through reader (built solely under --from-cfn-stack), so
-#    here it is a no-op. A boot-time WARN must fire so the no-op is never
-#    silent (the main port was freed above, so reuse it).
-# ---------------------------------------------------------------------------
 echo "==> Booting with --cache-origin (no --from-cfn-stack): expect the no-op WARN"
 WARN_OUT=$(mktemp)
 ${CDKL} start-cloudfront "${TARGET}" --port "${PORT}" --cache-origin > "${WARN_OUT}" 2>&1 &
@@ -294,12 +212,7 @@ if [[ "${WARNED}" -ne 1 ]]; then
 fi
 rm -f "${WARN_OUT}"
 
-# ---------------------------------------------------------------------------
-# 8. WebDist: Lambda Web Function endpoint origins (go-to-k/cdkd#5516).
-#    start-cloudfront has no --platform, so the server runs at the runtime's
-#    cloud architecture (linux/arm64) as start-web-function does by default;
-#    on an amd64 host that container runs under emulation.
-# ---------------------------------------------------------------------------
+# start-cloudfront has no --platform, so Web Functions run as linux/arm64 (emulated on amd64).
 WEB_PORT=18364
 WEB_BASE="http://127.0.0.1:${WEB_PORT}"
 WEB_TARGET="CdkLocalStartCloudFrontFixture/WebDist"
@@ -361,8 +274,6 @@ grep -qi "x-cdkl-fixture: start-cloudfront" "${WEB_HEADERS_FILE}" \
   || web_fail "the viewer-response function did not run over the Web Function response"
 grep -qi "access-control-allow-origin: http://127.0.0.1:5050" "${WEB_HEADERS_FILE}" \
   || web_fail "the ResponseHeadersPolicy CORS header is missing on the Web Function response"
-# go-to-k/cdk-local#843: Override true replaces the origin's header, Override
-# false keeps it, and the remove list drops one.
 grep -qi "x-frame-options: DENY" "${WEB_HEADERS_FILE}" \
   || web_fail "X-Frame-Options (Override: true) did not replace the origin's SAMEORIGIN"
 grep -qi "referrer-policy: origin" "${WEB_HEADERS_FILE}" \
@@ -407,10 +318,8 @@ ORPH=$(web_orphans) || web_fail "docker ps failed"
 [[ -z "${ORPH}" ]] || web_fail "leftover web function container(s) after SIGTERM: ${ORPH}"
 if lsof -ti "tcp:${WEB_PORT}" >/dev/null 2>&1; then web_fail "port ${WEB_PORT} still bound after shutdown"; fi
 
-# 8b. A signal DURING start-up (the server container is starting, not yet
-#     serving) must still remove every web function container: they are not
-#     --rm and hold the forwarded credentials. Not reachable on the happy path
-#     above, where SIGTERM arrives after the serving handler is armed.
+# Web function containers are not --rm and hold credentials, so a start-up SIGTERM must remove
+# them.
 echo "==> WebDist: SIGTERM during start-up removes the containers booted so far"
 : > "${WEB_OUT}"
 ${CDKL} start-cloudfront "${WEB_TARGET}" --port "${WEB_PORT}" --no-pull > "${WEB_OUT}" 2>&1 &

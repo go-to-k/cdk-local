@@ -1,19 +1,6 @@
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-/**
- * Policy-free scanning primitives shared by the repo-wide AWS SDK client
- * construction audits (`tests/unit/cli/sts-client-profile-audit.test.ts`,
- * issue #245, and `tests/unit/utils/aws-proxy-client-audit.test.ts`, issue
- * #634). Each audit keeps its own POLICY (which constructions are in its
- * population, what exempts one); these helpers only answer the mechanical
- * questions — what counts as a `new X(...)` construction, what its argument
- * text is, and how to neutralize strings/comments so neither question is
- * fooled by prose. Extracted verbatim from the STS audit so the two audits
- * cannot drift on the parsing layer.
- */
-
-/** Recursively collect every `*.ts` file under `dir` (excluding `.d.ts`). */
 export function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
@@ -28,13 +15,6 @@ export function collectTsFiles(dir: string): string[] {
   return out;
 }
 
-/**
- * Blank the CONTENT of every string literal and comment, preserving length and
- * newlines, so paren balancing below cannot be thrown off by a bracket inside a
- * string. Without this, `new STSClient({ ua: '(' })` runs the argument scan to
- * EOF and any later `buildStsClientConfig(` in the file exempts it — the same
- * "a nearby mention satisfies the check" failure these audits exist to prevent.
- */
 export function blankLiterals(source: string): string {
   const out = source.split('');
   let i = 0;
@@ -74,11 +54,6 @@ export function blankLiterals(source: string): string {
   return out.join('');
 }
 
-/**
- * The balanced `(...)` argument text starting at `open` (an index of `(`), or
- * `null` when the parens never balance — an unbalanced construction is reported
- * as an offender rather than silently swallowing the rest of the file.
- */
 export function argumentText(source: string, open: number): string | null {
   let depth = 0;
   for (let i = open; i < source.length; i++) {
@@ -92,14 +67,7 @@ export function argumentText(source: string, open: number): string | null {
   return null;
 }
 
-/**
- * Walk one `new …(` expression from the `new` keyword and report the class it
- * constructs plus the index of its argument `(`. Parsed rather than
- * regex-matched so every prefix spelling resolves to the same name: a plain
- * `new STSClient(`, a member `new sts.STSClient(`, and the parenthesised
- * `new (await import('@aws-sdk/client-sts')).STSClient(` — the last of which a
- * `(?:[\w$]+\.)*` prefix regex still let through (probed 2026-08-20).
- */
+/** Parsed, not regex-matched, so `new (await import(...)).X(` is also caught. */
 export function constructionAt(
   code: string,
   newIndex: number
@@ -126,8 +94,6 @@ export function constructionAt(
   skipSpace();
   while (i < code.length) {
     if (code[i] === '(') {
-      // An argument list once a name has been read; otherwise a parenthesised
-      // constructor expression such as `(await import('...'))`.
       if (name) return { name, argOpen: i };
       if (!skipBalanced()) return null;
       skipSpace();
@@ -152,19 +118,11 @@ export function constructionAt(
   return null;
 }
 
-/**
- * Whether the contiguous `//` comment block directly above `lineNo`
- * (1-based, scanning up to six lines up) carries `marker` — the audits'
- * explicit, reasoned opt-out shape.
- */
 export function hasOptOutMarker(lines: string[], lineNo: number, marker: string): boolean {
   for (let k = lineNo - 2; k >= 0 && k >= lineNo - 7; k--) {
     const prev = (lines[k] ?? '').trim();
     if (prev.length === 0) break;
     if (!prev.startsWith('//')) break;
-    // The marker must carry a REASON: the audits' error text mandates
-    // `// <marker>: <reason>`, and a bare marker is an unexplained exemption
-    // on a security surface, which is what the opt-out exists to prevent.
     if (prev.includes(marker)) return new RegExp(`${marker}\\s*\\S`).test(prev);
   }
   return false;

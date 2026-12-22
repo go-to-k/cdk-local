@@ -1,43 +1,15 @@
 #!/usr/bin/env bash
-#
-# Real-AWS validation for `cdkl start-microvm --from-cfn-stack`.
-#
-# The fixture app has two stacks, deployed with the fixture-pinned upstream
-# CDK CLI (`aws-cdk` in package.json):
-#
-#   - a producer exporting one literal (SHARED_VALUE), and
-#   - a consumer with an SSM parameter, a build role and a CfnMicrovmImage
-#     (really built in the cloud — CloudFormation waits for it) whose
-#     EnvironmentVariables hold a literal, a `Ref` (the parameter), an
-#     `Fn::ImportValue` (the producer's export) and an `Fn::GetAtt` (the build
-#     role's Arn).
-#
-# Arms:
-#
-#   1. Baseline (no --from-cfn-stack): every intrinsic env var is warned and
-#      dropped; the literal passes.
-#   2. --from-cfn-stack: `Ref` -> the parameter's deployed physical id,
-#      `Fn::ImportValue` -> the exported literal, `Fn::GetAtt` -> warned
-#      ("could not substitute ... will be dropped") and absent — the
-#      documented boundary (ListStackResources returns physical ids only).
-#   3. Both stacks are deleted with `aws cloudformation delete-stack`
-#      (consumer first, so the import is released before the export).
-#
-# Run via `/run-integ local-start-microvm-from-cfn`. Requires Docker and AWS
-# credentials allowed to deploy in the target account (Lambda MicroVMs must be
-# available in the region). Uses host ports 18490-18491.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique names (issue #582).
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 PRODUCER_STACK="$(integ_stack_name CdkLocalMicrovmFromCfnProducer)"
 CONSUMER_STACK="$(integ_stack_name CdkLocalMicrovmFromCfnConsumer)"
 EXPORT_NAME="$(integ_scoped_name cdkl-microvm-from-cfn-shared)"
-# The producer's SSM parameter (a stack resource: the CDK CLI skips a stack
-# with none, which would leave the export uncreated). Deleted with its stack.
+# The CDK CLI skips a stack with no resources, so this parameter is needed for the export to
+# exist.
 SHARED_PARAM="$(integ_scoped_name /cdkl-integ/microvm-from-cfn/shared)"
 SHARED_VALUE="shared-from-microvm-producer" # kept in sync with the stack's SHARED_VALUE
 BASE_IMAGE="public.ecr.aws/docker/library/node:24-slim"
@@ -47,13 +19,11 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 TEST_DIR="${REPO_ROOT}/tests/integration/local-start-microvm-from-cfn"
 CLI="node ${REPO_ROOT}/dist/cli.js"
 
-# The image declares ARM_64; on an amd64 host build and run natively.
 case "$(uname -m)" in
   arm64 | aarch64) PLATFORM="linux/arm64" ;;
   *) PLATFORM="linux/amd64" ;;
 esac
 
-# The fixture-pinned upstream CDK CLI, never whatever `cdk` is on PATH.
 cdk() { "${TEST_DIR}/node_modules/.bin/cdk" "$@"; }
 
 delete_stack() { # delete_stack <name>: delete-stack, then wait for it to be gone
@@ -64,8 +34,7 @@ delete_stack() { # delete_stack <name>: delete-stack, then wait for it to be gon
 echo "[verify] region=${REGION} producer=${PRODUCER_STACK} consumer=${CONSUMER_STACK} export=${EXPORT_NAME} param=${SHARED_PARAM}"
 
 CDKL_PID=""
-# Every serve this run started: cleanup removes their containers by pid even
-# after a run's CDKL_PID was cleared (a leftover found by terminate_run).
+# Cleanup removes containers by these pids even after CDKL_PID has been cleared.
 RUN_PIDS=()
 OUT_FILE="$(mktemp)"
 WE_CREATED_STACKS=0
@@ -89,8 +58,7 @@ cleanup() {
     for name in $(containers_of "${pid}"); do docker rm -f "${name}" >/dev/null 2>&1 || true; done
   done
   rm -f "${OUT_FILE}"
-  # Gated on the sentinel: a pre-existing same-named stack (pre-flight exit)
-  # is someone else's and is never deleted here.
+  # Delete only stacks this run created, never pre-existing same-named ones.
   if [ "${WE_CREATED_STACKS}" -eq 1 ]; then
     [ "${rc}" -ne 0 ] && echo "[verify] FAIL (exit ${rc}) — deleting the fixture stacks"
     delete_stack "${CONSUMER_STACK}" || true
@@ -107,7 +75,6 @@ fail() {
   exit 1
 }
 
-# Boot `cdkl start-microvm` in the background and wait for its banner.
 boot_run() {
   : > "${OUT_FILE}"
   ${CLI} start-microvm "$@" --platform "${PLATFORM}" > "${OUT_FILE}" 2>&1 &
@@ -121,7 +88,6 @@ boot_run() {
   fail "start-microvm did not print its ready banner in time"
 }
 
-# SIGTERM the run, wait for THAT pid to exit 143 (the SIGTERM code), and require its containers gone.
 terminate_run() {
   local pid="${CDKL_PID}"
   kill -TERM "${pid}"
@@ -172,7 +138,6 @@ cdk deploy "${PRODUCER_STACK}" "${CONSUMER_STACK}" \
 REF_PHYSICAL="$(aws cloudformation list-stack-resources --stack-name "${CONSUMER_STACK}" --region "${REGION}" \
   --query "StackResourceSummaries[?ResourceType=='AWS::SSM::Parameter'].PhysicalResourceId | [0]" --output text)"
 [ -n "${REF_PHYSICAL}" ] && [ "${REF_PHYSICAL}" != "None" ] || fail "no deployed SSM parameter physical id"
-# GETATT_VALUE reads the build role's Arn, read back under --from-cfn-stack (#1063).
 BUILD_ROLE_NAME="$(aws cloudformation list-stack-resources --stack-name "${CONSUMER_STACK}" --region "${REGION}" \
   --query "StackResourceSummaries[?ResourceType=='AWS::IAM::Role' && starts_with(LogicalResourceId, 'BuildRole')].PhysicalResourceId | [0]" \
   --output text)"

@@ -1,41 +1,4 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation for `cdkl start-api` behind aws-cdk-lib's
-# `HttpUserPoolAuthorizer` (go-to-k/cdk-local#1001).
-#
-# The authorizer's JwtConfiguration.Issuer is a `Fn::Join` over
-# `Ref AWS::Region` + `Ref <UserPool>` and its Audience is
-# `[Ref <UserPoolClient>]`; `start-api` used to refuse the whole stack. This
-# fixture deploys a real Cognito user pool + HTTP API via the upstream
-# `cdk deploy`, mints real ID tokens, and asserts:
-#   - no state source: boots, warns "JwtConfiguration.Issuer is an intrinsic"
-#     (JWKS pass-through).
-#   - --from-cfn-stack: issuer + audience resolved from the deployed stack, so
-#     the real pool's JWKS is verified: client-A token -> 200 with the user's
-#     sub; tampered signature / no header -> 401; client-B token (valid
-#     signature, wrong audience) -> 401.
-#   - REST v1 `CognitoUserPoolsAuthorizer` on the same pool
-#     (go-to-k/cdk-local#1010), whose ProviderARNs is `Fn::GetAtt <Pool>.Arn`:
-#     without a state source it boots, warns once per route naming the route,
-#     and admits any Bearer token (JWKS pass-through); under --from-cfn-stack
-#     the pool resolves, a real token -> 200 with the user's sub and a garbage
-#     / tampered token or no header is denied.
-#   - go-to-k/cdk-local#1011 / #1012 / #1015, under --from-cfn-stack, each
-#     status as measured against the deployed API: REST garbage / no header ->
-#     401 Unauthorized, tampered signature -> 403 Access Denied, an access
-#     token on an unscoped method -> 401, a raw (no Bearer) ID token -> 200;
-#     REST scoped method: access token -> 200, ID token -> 401; HTTP scoped
-#     routes: carried scope -> 200, missing scope -> 403 Forbidden, a raw
-#     access token -> 200; REST TOKEN authorizer validationRegex
-#     `^Bearer [a-z]+$`: `Bearer abc` -> 200, `Bearer ABC1` -> 401. Literal
-#     scopes / regex are enforced, so no per-route warning names them.
-#
-# Run via `/run-integ local-start-api-user-pool-authorizer` or:
-#
-#     bash tests/integration/local-start-api-user-pool-authorizer/verify.sh
-#
-# Requires Docker, AWS credentials with deploy permissions, and the global
-# `cdk` (aws-cdk) CLI on $PATH.
 
 set -euo pipefail
 
@@ -92,9 +55,7 @@ fail() {
   exit 1
 }
 
-# Gate the stack cleanup on a "we created the stack" sentinel so the EXIT
-# trap never destroys a pre-existing same-named stack found by the
-# pre-flight scan.
+# Destroy only a stack this run created, never a pre-existing same-named one.
 WE_CREATED_STACK=0
 cleanup() {
   rc=$?
@@ -165,7 +126,6 @@ mint_token() {
 }
 TOKEN_A="$(mint_token "${CLIENT_A}")"
 TOKEN_B="$(mint_token "${CLIENT_B}")"
-# #1011: an access token carries scope "aws.cognito.signin.user.admin".
 ACCESS_A="$(mint_token "${CLIENT_A}" AccessToken)"
 for t in "${TOKEN_A}" "${TOKEN_B}" "${ACCESS_A}"; do
   case "${t}" in
@@ -173,9 +133,8 @@ for t in "${TOKEN_A}" "${TOKEN_B}" "${ACCESS_A}"; do
     *) echo "[verify] FAIL: minted token does not look like a JWT"; exit 1 ;;
   esac
 done
-# Tamper: flip one character in the middle of the signature segment (the last
-# character carries unused base64url bits, so flipping it can leave the bytes
-# unchanged).
+# Flip a mid-signature character: the last one has unused base64url bits and may not change the
+# bytes.
 SIG_PREFIX="${TOKEN_A%.*}"
 SIG="${TOKEN_A##*.}"
 if [ "${SIG:10:1}" = "A" ]; then FLIP="B"; else FLIP="A"; fi
@@ -183,8 +142,7 @@ TOKEN_TAMPERED="${SIG_PREFIX}.${SIG:0:10}${FLIP}${SIG:11}"
 [ "${TOKEN_TAMPERED}" != "${TOKEN_A}" ] || { echo "[verify] FAIL: tamper was a no-op"; exit 1; }
 echo "[verify]   user sub=${USER_SUB}; tokens minted"
 
-# Called directly, never inside $( ): SERVER_PID must reach this shell so
-# stop_server can reap the server. The port lands in SERVER_PORT.
+# Call directly, never inside $( ), or SERVER_PID is lost and the server cannot be reaped.
 start_server_and_get_port() {
   SERVER_PORT=""
   : >"${LOG_FILE}"
@@ -198,7 +156,6 @@ start_server_and_get_port() {
 
   local ready=0
   for _ in $(seq 1 120); do
-    # Two APIs: wait for both banners.
     if [ "$(grep -c "Server listening" "${LOG_FILE}" 2>/dev/null)" -ge 2 ]; then
       ready=1
       break
@@ -211,7 +168,6 @@ start_server_and_get_port() {
     cat "${LOG_FILE}" >&2
     return 1
   fi
-  # The stack serves an HTTP API and a REST API, each on its own port.
   SERVER_PORT="$(grep -E 'Server listening on http://[^[:space:]]+\s+\(.*HTTP API v2\)' "${LOG_FILE}" \
     | sed -E 's|.*://[^:]+:([0-9]+).*|\1|' | head -1)"
   REST_PORT="$(grep -E 'Server listening on http://[^[:space:]]+\s+\(.*REST API v1\)' "${LOG_FILE}" \
@@ -220,7 +176,6 @@ start_server_and_get_port() {
   [ -n "${REST_PORT}" ] || { echo "[verify] FAIL: no REST API port in the start-api log" >&2; return 1; }
 }
 
-# GET /rest-secure on the REST API; sets HTTP_CODE, body to BODY_FILE.
 request_rest() {
   local port="$1" auth="$2"
   if [ -n "${auth}" ]; then
@@ -232,8 +187,6 @@ request_rest() {
   fi
 }
 
-# #1011: literal scopes / validationRegex are enforced, so no per-route
-# warning may call them unchecked or unresolved.
 UNENFORCED_RE='AuthorizationScopes .*(are not checked|could not be resolved)|IdentityValidationExpression could not be applied'
 assert_no_unenforced_scope_warning() {
   if grep -Eq "${UNENFORCED_RE}" "${LOG_FILE}"; then
@@ -241,8 +194,6 @@ assert_no_unenforced_scope_warning() {
   fi
 }
 
-# GET <path> on <port>; sets HTTP_CODE, body to BODY_FILE. $3 is the
-# Authorization header value ("" = send none).
 request_path() {
   local port="$1" path="$2" auth="$3"
   if [ -n "${auth}" ]; then
@@ -254,7 +205,6 @@ request_path() {
   fi
 }
 
-# expect_status <port> <path> <auth> <code> [<exact body>] <label>
 expect_status() {
   local port="$1" path="$2" auth="$3" code="$4" body="$5" label="$6"
   request_path "${port}" "${path}" "${auth}"
@@ -267,8 +217,6 @@ expect_status() {
   echo "[verify]   ${label} -> ${code}"
 }
 
-# GET /secure; sets HTTP_CODE and writes the body to BODY_FILE. $2 is the
-# Authorization header value ("" = send none).
 request_secure() {
   local port="$1" auth="$2"
   if [ -n "${auth}" ]; then
@@ -286,7 +234,6 @@ PORT_NOSTATE="${SERVER_PORT}"
 echo "[verify]   server on port ${PORT_NOSTATE}"
 grep -q 'JwtConfiguration.Issuer is an intrinsic' "${LOG_FILE}" || \
   fail "expected the 'JwtConfiguration.Issuer is an intrinsic' warning without a state source"
-# #1010: the REST v1 Cognito authorizer's GetAtt ARN is warned per route.
 grep -q 'ProviderARNs\[0\] is an intrinsic .*JWKS pass-through admits every Bearer token on route GET /rest-secure' "${LOG_FILE}" || \
   fail "expected the per-route ProviderARNs[0] warning naming GET /rest-secure without a state source"
 OK=0
@@ -300,7 +247,6 @@ request_rest "${REST_PORT}" "Bearer ${TOKEN_A}"
 [ "${HTTP_CODE}" = "200" ] || fail "REST, no state: a real token expected 200 (pass-through), got ${HTTP_CODE}"
 grep -q 'ApiKeyRequired is not enforced .*route GET /rest-secure is served without an x-api-key check' "${LOG_FILE}" || \
   fail "expected the per-route ApiKeyRequired warning for GET /rest-secure"
-# #1011: literal scopes and a literal validationRegex are enforced, not warned.
 assert_no_unenforced_scope_warning
 echo "[verify]   REST, no state: warned per route (ProviderARNs, ApiKeyRequired); garbage and real tokens -> 200 (pass-through)"
 stop_server
@@ -341,7 +287,6 @@ request_secure "${PORT_CFN}" "Bearer ${TOKEN_B}"
 [ "${HTTP_CODE}" = "401" ] || fail "client-B token (wrong audience): expected 401, got ${HTTP_CODE}"
 echo "[verify]   client-B token (wrong audience) -> 401"
 
-# #1010: the REST v1 Cognito authorizer resolves its pool from the stack.
 if grep -q 'ProviderARNs\[0\] is an intrinsic' "${LOG_FILE}"; then
   fail "REST ProviderARNs still reported as an intrinsic under --from-cfn-stack"
 fi
@@ -355,16 +300,16 @@ done
 grep -q "\"sub\":\"${USER_SUB}\"" "${BODY_FILE}" || \
   fail "REST real token: body sub mismatch (want ${USER_SUB}): $(cat "${BODY_FILE}")"
 echo "[verify]   REST real token -> 200, sub matches"
-# #1012: the statuses the deployed REST API answers (measured).
+# These statuses were measured against the deployed REST API.
 UNAUTH='{"message":"Unauthorized"}'
 expect_status "${REST_PORT}" /rest-secure "Bearer garbage" 401 "${UNAUTH}" "REST garbage token"
 expect_status "${REST_PORT}" /rest-secure "" 401 "${UNAUTH}" "REST no header"
 expect_status "${REST_PORT}" /rest-secure "Bearer ${TOKEN_TAMPERED}" 403 '{"Message":"Access Denied"}' \
   "REST tampered signature"
-# #1015: the Bearer prefix is optional on the deployed authorizers.
+# The Bearer prefix is optional on the deployed authorizers.
 expect_status "${REST_PORT}" /rest-secure "${TOKEN_A}" 200 "" "REST raw ID token (no Bearer)"
-# #1011: an unscoped Cognito method accepts an ID token only; a scoped one an
-# access token carrying a listed scope only.
+# An unscoped Cognito method accepts only an ID token; a scoped one only an access token with the
+# scope.
 expect_status "${REST_PORT}" /rest-secure "Bearer ${ACCESS_A}" 401 "${UNAUTH}" "REST access token, unscoped method"
 expect_status "${REST_PORT}" /rest-scoped "Bearer ${ACCESS_A}" 200 "" "REST access token, scoped method"
 expect_status "${REST_PORT}" /rest-scoped "Bearer ${TOKEN_A}" 401 "${UNAUTH}" "REST ID token, scoped method"
@@ -372,7 +317,6 @@ expect_status "${PORT_CFN}" /secure-scoped-ok "Bearer ${ACCESS_A}" 200 "" "HTTP 
 expect_status "${PORT_CFN}" /secure-scoped-miss "Bearer ${ACCESS_A}" 403 '{"message":"Forbidden"}' \
   "HTTP missing scope"
 expect_status "${PORT_CFN}" /secure "${ACCESS_A}" 200 "" "HTTP raw access token (no Bearer)"
-# #1011: the TOKEN authorizer's validationRegex runs before the Lambda.
 OK=0
 for _ in $(seq 1 30); do
   request_path "${REST_PORT}" /rest-token "Bearer abc"

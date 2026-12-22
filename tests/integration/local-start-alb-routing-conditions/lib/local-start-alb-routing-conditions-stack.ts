@@ -3,45 +3,13 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import { Construct } from 'constructs';
 
-/**
- * Fixture for `cdkl start-alb` host-header + fixed-response rule routing
- * (#123 deferred listener-rule slice).
- *
- * Hand-rolls the synthesized shape of an ALB whose single HTTP:80 listener
- * routes by the request `Host` header across TWO ECS services, with a
- * fixed-response default action for requests that match neither host. L1
- * resources keep the fixture VPC-free and deterministic (cdk-local only reads
- * the template; it never deploys to AWS):
- *
- *   - listener DEFAULT action -> `fixed-response` (418, body `default-fixed`)
- *     so a request whose Host matches no rule gets a synthesized response with
- *     NO backing pool.
- *   - `host-header` `api.cdklocal.test` (ListenerRule priority 10) -> `api`
- *     service (DesiredCount=1), replies `api <hostname>`.
- *   - `host-header` `web.cdklocal.test` (ListenerRule priority 20) -> `web`
- *     service (DesiredCount=1), replies `web <hostname>`.
- *
- * Each container is a tiny Python HTTP server that replies with
- * `<role> <hostname>`, so the integ harness can assert that a request with
- * `Host: api.cdklocal.test` reaches the api service, `Host: web.cdklocal.test`
- * reaches the web service, and a request with an unmatched Host gets the
- * fixed-response default (synthesized by the front-door, no proxy).
- *
- * Bridge network mode keeps the local exec path simple. The container port is
- * published on an ephemeral host port per replica; the front-door binds the
- * listener port (remapped to a non-privileged host port via `--lb-port` in
- * verify.sh).
- *
- * `covers: AWS::ElasticLoadBalancingV2::ListenerRule` (matrix opt-in marker).
- */
-// chr(10) is a newline in the response body; kept as chr(10) so the program
-// stays a clean newline-joined array (a literal '\n' here would split the line).
+/** `covers: AWS::ElasticLoadBalancingV2::ListenerRule` (matrix opt-in marker). */
+// Keep chr(10): a literal '\n' would split the line.
 function helloServer(role: string): string {
   return [
     'import http.server,socket',
     'class H(http.server.BaseHTTPRequestHandler):',
     ' def do_GET(s):',
-    // ` host=<Host>` echoes the Host the front-door forwarded (--assume-host, #862).
     `  b=('${role} '+socket.gethostname()+' host='+str(s.headers.get('Host'))+chr(10)).encode()`,
     "  s.send_response(200);s.send_header('Content-Length',str(len(b)));s.end_headers();s.wfile.write(b)",
     ' def log_message(s,*a):pass',
@@ -94,8 +62,6 @@ export class LocalStartAlbRoutingConditionsStack extends cdk.Stack {
       loadBalancerArn: loadBalancer.ref,
       port: 80,
       protocol: 'HTTP',
-      // Default action: a fixed-response with NO backing pool. A request whose
-      // Host matches neither host-header rule gets this synthesized response.
       defaultActions: [
         {
           type: 'fixed-response',
@@ -108,7 +74,6 @@ export class LocalStartAlbRoutingConditionsStack extends cdk.Stack {
       ],
     });
 
-    // host-header api.cdklocal.test -> api service.
     new elbv2.CfnListenerRule(this, 'ApiHostRule', {
       listenerArn: listener.ref,
       priority: 10,
@@ -116,7 +81,6 @@ export class LocalStartAlbRoutingConditionsStack extends cdk.Stack {
       actions: [{ type: 'forward', targetGroupArn: apiTg.ref }],
     });
 
-    // host-header web.cdklocal.test -> web service.
     new elbv2.CfnListenerRule(this, 'WebHostRule', {
       listenerArn: listener.ref,
       priority: 20,

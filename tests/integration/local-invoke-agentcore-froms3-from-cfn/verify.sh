@@ -1,30 +1,9 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation for `cdkl invoke-agentcore` fromS3 bundles
-# with an INTRINSIC `Code.S3.Bucket` resolved via `--from-cfn-stack` (issue #157).
-#
-# The fixture stack creates a CDK-managed `s3.Bucket` and passes its `Ref`
-# (`bucket.bucketName`) as the `fromS3` artifact bucket — the common
-# "create the bundle bucket alongside the agent" pattern that the literal-bucket
-# path (#144) can't resolve locally.
-#
-# `AWS::BedrockAgentCore::Runtime` CFn validates the bundle object exists at
-# create time. The stack handles this via a `BucketDeployment` custom resource
-# the Runtime `addDependency`s, so a SINGLE `cdk deploy` uploads the bundle
-# and creates the Runtime in the right order (issue #162). verify.sh just has
-# to zip the code-agent into `bundle-source/agent.zip` BEFORE the deploy so
-# the BucketDeployment asset picks it up.
-#
-# Run via `/run-integ local-invoke-agentcore-froms3-from-cfn` (recommended).
-# Requires Docker, AWS credentials with deploy + S3 permissions, and the global
-# `cdk` CLI on $PATH.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique stack name (issue #582): every AWS-deploying fixture used to
-# hard-code ONE name, so two worktree lanes shared one CloudFormation stack.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdkLocalInvokeAgentCoreFromS3FromCfnFixture)"
 TARGET="${STACK}/S3Agent"
@@ -34,31 +13,9 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 TEST_DIR="${REPO_ROOT}/tests/integration/local-invoke-agentcore-froms3-from-cfn"
 CLI="node ${REPO_ROOT}/dist/cli.js"
 
-# --- capture (issue #577) --------------------------------------------------
-# Under `set -euo pipefail` the shape
-#     VAR=$(${CLI} invoke ... 2>/dev/null | tail -1)
-# aborts the WHOLE script at the ASSIGNMENT when the CLI exits non-zero:
-# pipefail fails the pipeline, the command substitution fails, and `set -e`
-# kills the script BEFORE the grep, before the FAIL message, and before the
-# stderr re-run each FAIL branch does for diagnosis. The operator is left
-# with no response, no assertion and no stderr -- and for a *-from-cfn-stack
-# fixture the EXIT trap then destroys the stack, taking the evidence too.
-#
-# `capture` runs the command with its exit status captured EXPLICITLY, so
-# `set -e` never fires. On a non-zero exit it prints the status, the last
-# stdout line and the tail of the captured stderr, and emits NOTHING on
-# stdout -- the assertion still runs and FAILS with its own text, and a
-# response that happened to look right never passes a failed invoke (the old
-# shape's one merit, kept; issue #733). On the happy path it emits the last
-# NON-BLANK line of stdout with stderr suppressed. That differs from the old
-# shape only when stdout ends in blank lines: the old shape yielded an empty
-# string there, this yields the last non-blank line. The stderr file is
-# trap-held on purpose (`local-invoke` asserts on its contents). Every copy
-# of this function is byte-identical; the fence is
-# tests/unit/integ-verify-capture-shape.test.ts.
+# Capture exit status so set -e can't skip FAIL branches; a failed invoke prints no stdout. All
+# copies must be byte-identical.
 CDKL_STDERR="$(mktemp)"
-# Registered immediately, matching the other fixtures: `trap cleanup EXIT` is
-# installed further down, so without this a failure in between leaks the file.
 trap 'rm -f "${CDKL_STDERR}"' EXIT
 capture() {
   local out rc=0
@@ -95,9 +52,7 @@ fi
 WE_CREATED_STACK=0
 EVENT_FILE=""
 cleanup() {
-  # rc=$? MUST be the first statement: it captures the SCRIPT's exit status.
-  # Any command above it (an `rm -f`, which always succeeds) overwrites $? and
-  # makes the `exit "${rc}"` below report 0 for a FAILED run.
+  # rc=$? must stay first, or a later command overwrites the script's exit status.
   rc=$?
   rm -f "${CDKL_STDERR}"
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then

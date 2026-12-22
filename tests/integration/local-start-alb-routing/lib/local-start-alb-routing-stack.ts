@@ -3,34 +3,8 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import { Construct } from 'constructs';
 
-/**
- * Fixture for `cdkl start-alb` path-pattern routing (#123 path-pattern slice).
- *
- * Hand-rolls the synthesized shape of an ALB whose single HTTP:80 listener
- * path-routes across TWO ECS services, using L1 resources so the fixture stays
- * VPC-free and deterministic (cdk-local only reads the template; it never
- * deploys to AWS):
- *
- *   - `web` service (DesiredCount=2) behind `WebTargetGroup` — the listener
- *     DEFAULT action forwards here.
- *   - `api` service (DesiredCount=1) behind `ApiTargetGroup` — a
- *     `AWS::ElasticLoadBalancingV2::ListenerRule` (priority 10,
- *     `path-pattern` `/api/*`) forwards here.
- *
- * Each container is a tiny Python HTTP server that replies with
- * `<role> <hostname>` (role = `web` / `api`, hostname = the docker container
- * id), so the integ harness can assert that `/` reaches the web replicas
- * (round-robin across 2) while `/api/...` is path-routed to the api service.
- *
- * Bridge network mode keeps the local exec path simple. The container port is
- * published on an ephemeral host port per replica; the front-door binds the
- * listener port (remapped to a non-privileged host port via `--lb-port` in
- * verify.sh).
- *
- * `covers: AWS::ElasticLoadBalancingV2::ListenerRule` (matrix opt-in marker).
- */
-// chr(10) is a newline in the response body; kept as chr(10) so the program
-// stays a clean newline-joined array (a literal '\n' here would split the line).
+/** `covers: AWS::ElasticLoadBalancingV2::ListenerRule` (matrix opt-in marker). */
+// Keep chr(10): a literal '\n' would split the line.
 function helloServer(role: string): string {
   return [
     'import http.server,socket',
@@ -88,7 +62,6 @@ export class LocalStartAlbRoutingStack extends cdk.Stack {
       loadBalancerArn: loadBalancer.ref,
       port: 80,
       protocol: 'HTTP',
-      // Default action -> web; the path rule below carves `/api/*` out to api.
       defaultActions: [{ type: 'forward', targetGroupArn: webTg.ref }],
     });
 
@@ -99,9 +72,6 @@ export class LocalStartAlbRoutingStack extends cdk.Stack {
       actions: [{ type: 'forward', targetGroupArn: apiTg.ref }],
     });
 
-    // go-to-k/cdk-local#857: a host-header value on the ALB's OWN DNSName
-    // (`ListenerCondition.hostHeaders([alb.loadBalancerDnsName])`) matches any
-    // Host locally, so `/own/*` reaches api by IP and by `localhost` alike.
     new elbv2.CfnListenerRule(this, 'OwnDnsNameRule', {
       listenerArn: listener.ref,
       priority: 20,
@@ -112,9 +82,6 @@ export class LocalStartAlbRoutingStack extends cdk.Stack {
       actions: [{ type: 'forward', targetGroupArn: apiTg.ref }],
     });
 
-    // A host-header value that cannot be resolved locally skips the whole rule
-    // (with a warning) instead of dropping the host condition, which would
-    // widen it to every `/param/*` request.
     const hostParam = new cdk.CfnParameter(this, 'HostParam', {
       type: 'String',
       default: 'internal.example.com',

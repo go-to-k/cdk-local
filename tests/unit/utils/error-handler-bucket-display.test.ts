@@ -1,8 +1,3 @@
-/**
- * go-to-k/cdk-local#761: the bucket in `normalizeAwsError`'s S3 messages is
- * the template's AgentCore `fromS3` bucket, so it renders through
- * `displayIdent`; the `<unknown bucket>` sentinel stays bare.
- */
 import { describe, expect, it } from 'vite-plus/test';
 import { normalizeAwsError } from '../../../src/utils/error-handler.js';
 

@@ -1,24 +1,4 @@
 #!/usr/bin/env node
-// Mint a JWT signed by the JWKS sidecar's embedded RSA-2048 private key,
-// so the local front-door's authenticate-oidc verifier accepts (or, in
-// the negative-path tests, rejects) it.
-//
-// Usage:
-//   node sign-jwt.mjs --iss <issuer> --aud <audience> --exp-offset <seconds>
-//
-// `--exp-offset` is added to `now` to compute the `exp` claim. Negative
-// values mint an already-expired token (used by the expired-JWT phase).
-//
-// All claims:
-//   iss   = --iss
-//   aud   = --aud
-//   sub   = "integ-test-subject"
-//   iat   = now (seconds)
-//   exp   = now + --exp-offset (seconds)
-//   token_use = "id"
-//
-// The signed JWT is printed to stdout on a single line, no trailing
-// newline characters in the token itself.
 
 import { createSign } from 'node:crypto';
 import { SIDECAR_PRIVATE_KEY_PEM, SIDECAR_KID } from './jwks-sidecar.mjs';

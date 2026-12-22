@@ -4,20 +4,8 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import type { Construct } from 'constructs';
 
 /**
- * Real-AWS fixture for `cdkl run-task` pulling a PRIVATE ECR image through each
- * registry host form AWS serves (issue #760): the plain host, the FIPS host and
- * the dual-stack host.
- *
- * The ECR repository is ALWAYS created, so `cdk deploy` (no context) deploys the
- * repository alone and `--from-cfn-stack` can resolve its name. The task
- * definitions exist ONLY under `-c withTasks=true`, i.e. in the local synth that
- * `cdkl run-task` reads — they are never registered in ECS. The `Repo`
- * construct path is identical in both synths, so its logical id matches.
- *
- * Each task's image is an `Fn::Sub` naming the same repository through a
- * different host, so the pull path under test (`ecs-task-resolver`'s ECR
- * classification, then `pullEcrImage`'s login + pull) is the only thing that
- * differs between the arms.
+ * Task definitions are synth-only (`-c withTasks=true`); the `Repo` construct path must match in
+ * both synths.
  */
 export class LocalRunTaskEcrPullStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -54,10 +42,7 @@ export class LocalRunTaskEcrPullStack extends cdk.Stack {
       });
     }
 
-    // go-to-k/cdkd#8418: a repository the DEPLOYED stack lacks (it exists only
-    // in this local synth), so the `--from-cfn-stack` state has no record of
-    // it. Uncovered, run-task must say the repository is not deployed (not
-    // "unsupported Fn::Join shape"); under `--image-override` it must run.
+    // Must exist only in the local synth: the deployed stack has to lack this repository.
     const undeployedRepo = new ecr.Repository(this, 'UndeployedRepo', {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });

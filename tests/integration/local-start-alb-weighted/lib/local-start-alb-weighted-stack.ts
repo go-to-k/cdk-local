@@ -4,33 +4,6 @@ import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import type { Construct } from 'constructs';
 
 /**
- * Fixture for `cdkl start-alb` weighted forward distribution
- * (issue #250, gap G5).
- *
- * Single HTTP:80 listener whose DEFAULT action is a `forward` with
- * TWO TargetGroups[] — a 60-weight `blue` target group and a
- * 40-weight `green` target group, each backed by its own
- * DesiredCount=1 ECS service. Each container replies with a stable
- * role tag (`blue` or `green`) so verify.sh can grep the response
- * body to count which target served each request.
- *
- * Real ALB picks one target group per request using its declared
- * weight; cdk-local's front-door implements the same per-request
- * weighted pick (`alb-path-matcher` + `front-door-server`).
- *
- * verify.sh sends 100 GETs in a loop and asserts the blue/green
- * count split is within +/-10% of the 60/40 declaration. The
- * tolerance is wide because 100 samples of a 60/40 binomial have
- * a single-sigma window of about +/-5 — +/-10 gives ~2 sigma
- * coverage, far enough above the noise floor to avoid flakes
- * while still detecting a broken weight implementation
- * (e.g. always-pick-first / 50/50 / 100/0).
- *
- * Bridge network mode keeps the local exec path simple. Each
- * replica publishes its container port on an ephemeral host port;
- * the front-door binds the listener port (remapped via
- * `--lb-port` in verify.sh).
- *
  * `covers: AWS::ElasticLoadBalancingV2::Listener` (forward action
  * with `ForwardConfig.TargetGroups[]` weighted distribution).
  */
@@ -89,7 +62,6 @@ export class LocalStartAlbWeightedStack extends cdk.Stack {
       type: 'application',
     });
 
-    // Weighted default-forward listener — 60/40 blue/green split.
     new elbv2.CfnListener(this, 'WebListener', {
       loadBalancerArn: loadBalancer.ref,
       port: 80,

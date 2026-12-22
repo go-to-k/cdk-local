@@ -1,17 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — local-invoke Ruby integ test (issue #248)
-#
-# Unlike most integ tests this one is fully local: no AWS resources are
-# deployed. The test exercises `cdkl invoke` end-to-end against
-# Docker + the AWS Lambda Ruby base image, which bundles the Runtime
-# Interface Emulator (RIE).
-#
-# Run via `/run-integ local-invoke-ruby` (recommended) or directly:
-#
-#     bash tests/integration/local-invoke-ruby/verify.sh
-#
-# Requires Docker. The script pulls the base image up front so the run
-# is self-sufficient (no special-case skill change needed).
 
 set -euo pipefail
 
@@ -20,28 +7,8 @@ cd "$(dirname "$0")"
 CDKL="node ../../../dist/cli.js"
 IMAGE="public.ecr.aws/lambda/ruby:3.3"
 
-# --- capture (issue #577) --------------------------------------------------
-# Under `set -euo pipefail` the shape
-#     VAR=$(${CLI} invoke ... 2>/dev/null | tail -1)
-# aborts the WHOLE script at the ASSIGNMENT when the CLI exits non-zero:
-# pipefail fails the pipeline, the command substitution fails, and `set -e`
-# kills the script BEFORE the grep, before the FAIL message, and before the
-# stderr re-run each FAIL branch does for diagnosis. The operator is left
-# with no response, no assertion and no stderr -- and for a *-from-cfn-stack
-# fixture the EXIT trap then destroys the stack, taking the evidence too.
-#
-# `capture` runs the command with its exit status captured EXPLICITLY, so
-# `set -e` never fires. On a non-zero exit it prints the status, the last
-# stdout line and the tail of the captured stderr, and emits NOTHING on
-# stdout -- the assertion still runs and FAILS with its own text, and a
-# response that happened to look right never passes a failed invoke (the old
-# shape's one merit, kept; issue #733). On the happy path it emits the last
-# NON-BLANK line of stdout with stderr suppressed. That differs from the old
-# shape only when stdout ends in blank lines: the old shape yielded an empty
-# string there, this yields the last non-blank line. The stderr file is
-# trap-held on purpose (`local-invoke` asserts on its contents). Every copy
-# of this function is byte-identical; the fence is
-# tests/unit/integ-verify-capture-shape.test.ts.
+# Capture exit status so set -e can't skip FAIL branches; a failed invoke prints no stdout. All
+# copies must be byte-identical.
 CDKL_STDERR="$(mktemp)"
 capture() {
   local out rc=0
@@ -55,10 +22,6 @@ capture() {
   fi
   printf '%s\n' "${out}" | tail -1
 }
-# Registered immediately: the first capture happens before the fixture's own
-# first `trap 'rm -f ...' EXIT`, which would otherwise leave this file behind
-# when a run fails on the very first step. Later traps replace this handler
-# and already list "${CDKL_STDERR}" themselves.
 trap 'rm -f "${CDKL_STDERR}"' EXIT
 
 echo "==> Verifying Docker is available"
@@ -73,7 +36,6 @@ if [[ ! -d node_modules ]]; then
 fi
 
 
-# Test 1 — asset-backed Ruby Lambda echoes event + env var
 echo "==> [1/4] Invoking EchoHandler with default empty event"
 RESULT_1=$(capture ${CDKL} invoke CdkLocalInvokeRubyFixture/EchoHandler --no-pull)
 echo "    response: ${RESULT_1}"
@@ -82,7 +44,6 @@ echo "${RESULT_1}" | grep -Eq '"greeting": *"hello"' || {
   exit 1
 }
 
-# Test 2 — event payload via --event
 echo "==> [2/4] Invoking EchoHandler with --event payload"
 EVENT_FILE=$(mktemp)
 trap 'rm -f "${EVENT_FILE}" "${CDKL_STDERR}"' EXIT
@@ -94,12 +55,9 @@ echo "${RESULT_2}" | grep -Eq '"key": *"value"' || {
   exit 1
 }
 
-# Test 3 — --env-vars override
 echo "==> [3/4] Invoking EchoHandler with --env-vars override"
 ENV_FILE=$(mktemp)
 trap 'rm -f "${EVENT_FILE}" "${ENV_FILE}" "${CDKL_STDERR}"' EXIT
-# Use a wildcard Parameters block so the test doesn't break if the L1
-# logical ID changes (mirrors the Python integ).
 echo '{"Parameters":{"GREETING":"overridden"}}' > "${ENV_FILE}"
 RESULT_3=$(capture ${CDKL} invoke CdkLocalInvokeRubyFixture/EchoHandler --env-vars "${ENV_FILE}" --no-pull)
 echo "    response: ${RESULT_3}"
@@ -108,7 +66,6 @@ echo "${RESULT_3}" | grep -Eq '"greeting": *"overridden"' || {
   exit 1
 }
 
-# Test 4 — inline (Code.fromInline) Ruby Lambda
 echo "==> [4/4] Invoking InlineHandler (Code.ZipFile)"
 INLINE_EVENT=$(mktemp)
 trap 'rm -f "${EVENT_FILE}" "${ENV_FILE}" "${INLINE_EVENT}" "${CDKL_STDERR}"' EXIT
