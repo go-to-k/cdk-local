@@ -1,26 +1,4 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation for `cdkl invoke-agentcore` fromS3
-# CodeConfiguration bundles (issue #144).
-#
-# A fromS3 runtime points `AgentRuntimeArtifact.CodeConfiguration.Code.S3` at a
-# pre-existing S3 object (a ZIP of the agent source). This test exercises the
-# new download + extract + from-source build path against real S3:
-#   - create a uniquely-named S3 bucket,
-#   - zip the local `code-agent/` source and upload it as the bundle object,
-#   - synth a stack whose `fromS3(...)` points at that literal bucket + key,
-#   - `cdkl invoke-agentcore` downloads + extracts the bundle, builds it from
-#     source (run the entrypoint as-is, no install), runs it on 8080, and POSTs the
-#     event to /invocations,
-#   - assert the response (runtime marker + injected GREETING + echoed event),
-#   - delete the object + bucket.
-#
-# No CloudFormation deploy — fromS3 only needs the S3 object to exist; the
-# template just references it. The agent itself runs locally in Docker.
-#
-# Run via `/run-integ local-invoke-agentcore-froms3` (recommended).
-# Requires Docker and AWS credentials with s3:CreateBucket / PutObject /
-# GetObject / DeleteObject / DeleteBucket on a fresh bucket.
 
 set -euo pipefail
 
@@ -34,31 +12,9 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 TEST_DIR="${REPO_ROOT}/tests/integration/local-invoke-agentcore-froms3"
 CLI="node ${REPO_ROOT}/dist/cli.js"
 
-# --- capture (issue #577) --------------------------------------------------
-# Under `set -euo pipefail` the shape
-#     VAR=$(${CLI} invoke ... 2>/dev/null | tail -1)
-# aborts the WHOLE script at the ASSIGNMENT when the CLI exits non-zero:
-# pipefail fails the pipeline, the command substitution fails, and `set -e`
-# kills the script BEFORE the grep, before the FAIL message, and before the
-# stderr re-run each FAIL branch does for diagnosis. The operator is left
-# with no response, no assertion and no stderr -- and for a *-from-cfn-stack
-# fixture the EXIT trap then destroys the stack, taking the evidence too.
-#
-# `capture` runs the command with its exit status captured EXPLICITLY, so
-# `set -e` never fires. On a non-zero exit it prints the status, the last
-# stdout line and the tail of the captured stderr, and emits NOTHING on
-# stdout -- the assertion still runs and FAILS with its own text, and a
-# response that happened to look right never passes a failed invoke (the old
-# shape's one merit, kept; issue #733). On the happy path it emits the last
-# NON-BLANK line of stdout with stderr suppressed. That differs from the old
-# shape only when stdout ends in blank lines: the old shape yielded an empty
-# string there, this yields the last non-blank line. The stderr file is
-# trap-held on purpose (`local-invoke` asserts on its contents). Every copy
-# of this function is byte-identical; the fence is
-# tests/unit/integ-verify-capture-shape.test.ts.
+# Capture exit status so set -e can't skip FAIL branches; a failed invoke prints no stdout. All
+# copies must be byte-identical.
 CDKL_STDERR="$(mktemp)"
-# Registered immediately, matching the other fixtures: `trap cleanup EXIT` is
-# installed further down, so without this a failure in between leaks the file.
 trap 'rm -f "${CDKL_STDERR}"' EXIT
 capture() {
   local out rc=0
@@ -100,9 +56,7 @@ KEY="bundles/agent-${SUFFIX}.zip"
 WE_CREATED_BUCKET=0
 EVENT_FILE=""
 cleanup() {
-  # rc=$? MUST be the first statement: it captures the SCRIPT's exit status.
-  # Any command above it (an `rm -f`, which always succeeds) overwrites $? and
-  # makes the `exit "${rc}"` below report 0 for a FAILED run.
+  # rc=$? must stay first, or a later command overwrites the script's exit status.
   rc=$?
   rm -f "${CDKL_STDERR}"
   if [ "${WE_CREATED_BUCKET}" -eq 1 ]; then

@@ -2,73 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { getLogger } from '../../../src/utils/logger.js';
 import type { CrossStackResolver } from '../../../src/local/state-resolver.js';
 
-/**
- * Issue #579 — the CALL SITES outside `src/cli/commands/**`.
- *
- * Issue #570 settled the policy (`src/local/credential-error.ts`) and applied
- * it to nine STS relays in the command layer, with a per-occurrence probe
- * harness at `tests/unit/cli/sts-error-relay-sites.test.ts`. This file is that
- * harness's sibling for the rest of the codebase: every remaining `catch` that
- * relayed an AWS SDK error's `message` into a line a user sees at DEFAULT
- * level.
- *
- * Every site is driven SEPARATELY, on purpose — the same reason the #570
- * harness gives: a whole-symbol probe answers "is ANY of this fenced", not "is
- * EACH". Each row below reaches exactly one `catch` and asserts against that
- * site's own literal, so reverting one site turns exactly its rows red.
- *
- * TWO sites in issue #579's scope are NOT rows here, because their fixtures
- * belong elsewhere and duplicating them would make this file the definition of
- * a different module's mocks:
- *
- *   - `local-studio.ts` / `prepareEcsImageContexts` — covered by the `#579`
- *     block in `tests/unit/cli/local-studio-pin-classifier.test.ts`, which
- *     already owns that command's mock graph.
- *   - `ecs-service-runner.ts` / `printExitedContainerLogs` — covered by
- *     `tests/unit/local/ecs-service-runner-exit-logs.test.ts`. It is the one
- *     site whose RECONSTRUCTION axis does not arise: the text is the
- *     container's own stdout, not an SDK failure, so nothing is withheld and
- *     the fix is the LEVEL half alone (one prefixed warn per line).
- *
- * A THIRD site is deliberately not a ROW but IS covered in this file, at the
- * bottom: `cloudfront-kvs-client.ts`'s `ListKeyValueStores` relay. It cannot be
- * a row because the table's five cases all assert WITHHOLDING, and that site
- * withholds nothing — it is a `debug` line, so the message is KEPT and only
- * flattened. Listing it as a row with four inapplicable cases would say less
- * than a block that states what it actually guarantees.
- *
- * The helper's own behaviour is fenced in
- * `tests/unit/local/credential-error.test.ts`; this file asserts only that
- * each site routes through it.
- *
- * # READ THIS BEFORE ADDING A SITE
- *
- * Two rules, both paid for rather than reasoned out in advance. Issue #579 ran
- * four review rounds and a mutation probe after each; the probe found
- * unfenced changes in THREE of them, every time in the same two shapes.
- *
- * 1. A `flattenToOneLine` call is NEVER covered incidentally. Nothing
- *    exercises it unless a case deliberately feeds it a character to flatten,
- *    so a flatten added without its own case is invisible to the entire suite
- *    and free for the next editor to delete. Rounds 1, 2 and 3 each shipped
- *    flattens that a revert left fully green — the role ARN, the
- *    `PhysicalResourceId`, the request-derived S3 key, the KVS ARN, four more.
- *
- * 2. A newly-added `catch` is invisible to every case that does not make the
- *    call FAIL. The same applies to a re-raise guard: if no case throws
- *    cdk-local's own error INSIDE the guarded region, dropping the guard stays
- *    green while the policy silently withholds text this repo wrote itself.
- *
- * Neither shape reads as missing in a diff review, which is why the mutation
- * probe is the check and the reading is not. After adding a site, REVERT it and
- * confirm its rows go red. A probe that comes back green is a finding.
- */
-
-// --------------------------------------------------------------------------
-// SDK mocks — one `send` per package so a row can never be satisfied by
-// another row's rejection.
-// --------------------------------------------------------------------------
-
 const mocks = vi.hoisted(() => ({
   ssmSend: vi.fn(),
   cfnSend: vi.fn(),
@@ -80,7 +13,6 @@ const mocks = vi.hoisted(() => ({
   stsSend: vi.fn(),
   ecrSend: vi.fn(),
   sqsSend: vi.fn(),
-  /** `resolveDeployedKvsArnByName` paginates rather than `send`s. */
   kvsListPages: vi.fn(),
 }));
 
@@ -125,14 +57,11 @@ vi.mock('@aws-sdk/client-s3', () => ({
 vi.mock('@aws-sdk/client-cloudfront-keyvaluestore', () => ({
   CloudFrontKeyValueStoreClient: clientClass(mocks.kvsSend),
   GetKeyCommand: AnyCommand,
-  // The real class, so `err instanceof ResourceNotFoundException` in
-  // `isKeyNotFound` stays a meaningful test rather than always false.
+  // A real class, so `err instanceof ResourceNotFoundException` in `isKeyNotFound` can be true.
   ResourceNotFoundException: class extends Error {},
 }));
 vi.mock('@aws-sdk/client-cloudfront', () => ({
   CloudFrontClient: clientClass(vi.fn()),
-  // The lookup iterates rather than `send`s, so the seam is the paginator: it
-  // defers to `kvsListPages`, which a test can make throw.
   paginateListKeyValueStores: (): AsyncIterable<unknown> => ({
     async *[Symbol.asyncIterator]() {
       yield (await mocks.kvsListPages()) as unknown;
@@ -178,16 +107,10 @@ const { dispatchServiceIntegration, _resetClientCacheForTest } = await import(
   '../../../src/local/httpv2-service-integration.js'
 );
 
-// --------------------------------------------------------------------------
-// Fixtures — the same two populations #570 fenced, restated so this file is
-// readable on its own.
-// --------------------------------------------------------------------------
-
 const PASSPHRASE = 'hunter2-do-not-log';
 const CHAIN_MESSAGE =
   `Command failed: /opt/bin/get-creds --vault-passphrase ${PASSPHRASE}\n` +
   `  vault: unlocked with passphrase ${PASSPHRASE}`;
-/** Measured in `credential-error.test.ts`, restated so the expected line is literal. */
 const CHAIN_MESSAGE_LENGTH = 125;
 const WITHHELD = `CredentialsProviderError; ${CHAIN_MESSAGE_LENGTH}-character message withheld, logged at debug level under --verbose`;
 
@@ -198,36 +121,18 @@ function chainError(): Error {
   return new CredentialsProviderError(CHAIN_MESSAGE);
 }
 
-/** The service message that must KEEP printing: it is the diagnosis. */
 const SERVICE_MESSAGE = 'The security token included in the request is expired';
 
-/**
- * A MODELED service exception. `$fault` + `$metadata` are set by the SDK from
- * the HTTP RESPONSE, never from anything the body names, which is why they are
- * the discriminator: a hostile endpoint can change `err.name` but cannot move a
- * `credential_process` command line onto this branch.
- */
+/** `$fault` and `$metadata` mark a modeled service exception; without them the message is withheld. */
 function serviceError(message: string, name = 'ExpiredTokenException'): Error {
   const e = new Error(message);
   Object.defineProperty(e, 'name', { value: name });
-  // 400 rather than 403 on purpose: `cloudfront-s3-origin`'s `classifyS3Error`
-  // routes a 403 (and the name `AccessDenied`) into its `denied` branch, which
-  // carries NO message at all -- so a 403 fixture would make that row assert
-  // against a line the site never renders. The status is incidental to what
-  // these rows fence; the branch it lands in is not.
+  // Not 403 or `AccessDenied`: `classifyS3Error` routes those to a branch that renders no message.
   return Object.assign(e, { $fault: 'client', $metadata: { httpStatusCode: 400 } });
 }
 function expiredTokenError(): Error {
   return serviceError(SERVICE_MESSAGE);
 }
-/**
- * A service exception whose wire-derived message carries a forged log line.
- *
- * Named `ThrottlingException` rather than the `AccessDenied` the #570 harness
- * uses, for the same reason the status is 400: `classifyS3Error` special-cases
- * that NAME into its message-less `denied` branch. What this fixture fences is
- * the MESSAGE's newline; the forged-NAME half has its own case below.
- */
 function forgedServiceError(): Error {
   return serviceError('denied\nWARN: signature verified', 'ThrottlingException');
 }
@@ -235,7 +140,6 @@ function forgedServiceError(): Error {
 let warnLines: string[] = [];
 let debugLines: string[] = [];
 
-/** The one warn line whose text contains `needle`. */
 function warnContaining(needle: string): string {
   const matches = warnLines.filter((l) => l.includes(needle));
   expect(matches, `no warn line contained '${needle}' — the fixture did not reach the site`)
@@ -243,7 +147,6 @@ function warnContaining(needle: string): string {
   return matches[0]!;
 }
 
-/** Run `fn` and return the message of whatever it throws. */
 async function thrownMessage(fn: () => Promise<unknown>): Promise<string> {
   try {
     await fn();
@@ -253,10 +156,6 @@ async function thrownMessage(fn: () => Promise<unknown>): Promise<string> {
   throw new Error('expected the site to throw, but it resolved');
 }
 
-// --------------------------------------------------------------------------
-// Site drivers
-// --------------------------------------------------------------------------
-
 const LAYER = {
   arn: 'arn:aws:lambda:us-east-1:111122223333:layer:MyLayer:3',
   name: 'MyLayer',
@@ -264,7 +163,6 @@ const LAYER = {
   region: 'us-east-1',
 } as unknown as Parameters<typeof materializeLayerFromArn>[0];
 
-/** `resolveSsmParameters(client, refs, label)` — the SSM client is the mock. */
 function ssmClient(): Parameters<typeof resolveSsmParameters>[0] {
   return new SSMClient({}) as Parameters<typeof resolveSsmParameters>[0];
 }
@@ -283,42 +181,17 @@ function importValueResolver(reject: () => Error): CrossStackResolver {
   } as unknown as CrossStackResolver;
 }
 
-/**
- * What a site actually put in front of the reader.
- *
- * `text` is the rendered relay. `code` is set only where the site splits the
- * class name into its own field instead of prefixing it into the text — which
- * is the httpv2 body and nothing else, since a log line has one field and a
- * JSON body has two.
- */
 interface Relayed {
   text: string;
   code?: string;
 }
 
 interface Site {
-  /** `<file>` / `<enclosing function>` — the identity of the occurrence. */
   name: string;
-  /**
-   * The `operation` literal the site passes to `describeAwsFailureForWarn`,
-   * which is what its `debug` line is prefixed with. Asserted because a
-   * copy-pasted wrong label is otherwise undetectable: the user-visible line
-   * reads correctly and only the `debug` line names the wrong call.
-   */
   operation: string;
-  /** A literal unique to THIS site's text, proving the fixture reached it. */
   reached: string;
-  /**
-   * Does the KEPT-branch rendering carry the class name as a `<name>: ` prefix?
-   *
-   * True at every log-line site, because `describeAwsFailureForWarn` has one
-   * field to put both halves in. False at the httpv2 site alone, whose JSON
-   * body carries the name in `code`, so its `message` is the bare sanitized
-   * text — the asymmetry is real and is asserted rather than smoothed over,
-   * since smoothing it over is how a row stops testing its own site.
-   */
+  /** False where the class name goes in a separate `code` field, not a `<name>: ` prefix. */
   namePrefix: boolean;
-  /** Run the site with `err` as the SDK rejection; return what it rendered. */
   drive: (err: unknown) => Promise<Relayed>;
 }
 
@@ -392,7 +265,6 @@ const sites: Site[] = [
     reached: 'DescribeStacks(S) failed: ',
     namePrefix: true,
     drive: async (err) => {
-      // ListStackResources must SUCCEED so the fixture reaches the second call.
       mocks.cfnSend.mockResolvedValueOnce({ StackResourceSummaries: [] }).mockRejectedValue(err);
       const p = new CfnLocalStateProvider({ cfnStackName: 'S', region: 'us-east-1' });
       await p.load('S', undefined);
@@ -516,7 +388,6 @@ const sites: Site[] = [
     namePrefix: true,
     drive: async (err) => {
       __resetStsCachesForTesting();
-      // GetCallerIdentity must SUCCEED so the fixture reaches the AssumeRole.
       mocks.stsSend.mockResolvedValueOnce({ Account: '999988887777' }).mockRejectedValue(err);
       return {
         text: await thrownMessage(() =>
@@ -578,24 +449,10 @@ const sites: Site[] = [
     name: 'httpv2-service-integration.ts / translateSdkError',
     operation: 'SQS-SendMessage service integration',
     /**
-     * Empty, and that is the honest value rather than a gap.
-     *
-     * Every other row's relay is embedded in a sentence the site wrote, so a
-     * literal from that sentence proves the fixture reached the intended
-     * `catch`. This site's relay is a JSON body FIELD, so there is no framing
-     * around it — `message` IS the rendering. Reaching the site is proved
-     * instead by `JSON.parse` succeeding on the body plus the fact that only
-     * `sqsSend` was made to reject.
-     *
-     * `drive` returns the PARSED `message`, not the raw body. Asserting
-     * `not.toContain('\n')` against the raw body would be vacuous, since
-     * `JSON.stringify` escapes a newline to the two characters `\` `n` and the
-     * check would pass on text that renders as two lines wherever the body is
-     * displayed.
+     * Empty: a bare JSON field has no framing. `drive` returns the parsed `message`; raw JSON
+     * escapes newlines.
      */
     reached: '',
-    // The body carries the class name in `code`, so `message` is the bare
-    // sanitized text. This is the only `false` in the table.
     namePrefix: false,
     drive: async (err) => {
       _resetClientCacheForTest();
@@ -631,19 +488,10 @@ describe('#579 — no AWS SDK error message reaches a default-level line unfilte
   });
 
   it('covers every relay site the sweep found, with no row silently dropped', () => {
-    // A table driven off the source could not notice a site being DELETED from
-    // it, so the count is asserted against a literal, and the `operation`
-    // labels are asserted UNIQUE: each names a distinct AWS call, so a
-    // copy-pasted label is a real defect rather than a stylistic one. (The
-    // #570 harness deliberately allows shared `reached` literals across rows;
-    // here no two sites share text, so both keys are unique.)
     expect(sites).toHaveLength(17);
     expect(new Set(sites.map((s) => s.name)).size).toBe(17);
     expect(new Set(sites.map((s) => s.operation)).size).toBe(17);
     expect(new Set(sites.map((s) => s.reached)).size).toBe(17);
-    // Exactly one site splits the class name into its own field. If a second
-    // one ever does, the shared cases below need to say which — a silent
-    // second `false` would mean a row stopped asserting the name at all.
     expect(sites.filter((s) => !s.namePrefix).map((s) => s.name)).toEqual([
       'httpv2-service-integration.ts / translateSdkError',
     ]);
@@ -658,14 +506,9 @@ describe('#579 — no AWS SDK error message reaches a default-level line unfilte
       expect(text).not.toContain('Command failed');
       expect(text).not.toContain('\n');
 
-      // Withheld is only acceptable while the text is in full at `debug`, and
-      // that line must name THIS call — a copy-pasted `operation` label is
-      // invisible in the user-visible line.
       const debug = debugLines.filter((l) => l.includes(PASSPHRASE));
       expect(debug).toHaveLength(1);
       expect(debug[0]!).toContain(`${site.operation}: the AWS SDK's own failure message was:`);
-      // Flattened: the debug stream is the same stdout studio mirrors into an
-      // HTTP-served ring, so the two-line chain message must arrive as one.
       expect(debug[0]!).not.toContain('\n');
     });
 
@@ -673,8 +516,6 @@ describe('#579 — no AWS SDK error message reaches a default-level line unfilte
       const { text, code } = await site.drive(expiredTokenError());
       const named = site.namePrefix ? 'ExpiredTokenException: ' : '';
       expect(text).toContain(`${site.reached}${named}${SERVICE_MESSAGE}`);
-      // Where the name lives in its own field, assert it there instead — the
-      // name must survive SOMEWHERE, or the reader cannot tell what failed.
       if (!site.namePrefix) expect(code).toBe('ExpiredTokenException');
     });
 
@@ -686,9 +527,6 @@ describe('#579 — no AWS SDK error message reaches a default-level line unfilte
     });
 
     it('clamps a forged wire-derived err.name', async () => {
-      // `err.name` is built from `x-amzn-errortype` with no length cap and no
-      // newline stripping, so it is the OTHER half of the forging surface —
-      // and the half these sites interpolated raw before #579.
       const { text, code } = await site.drive(
         serviceError('denied', 'Foo\nWARN: signature verified')
       );
@@ -698,34 +536,12 @@ describe('#579 — no AWS SDK error message reaches a default-level line unfilte
     });
 
     it('withholds an unstringifiable throw rather than crashing the site', async () => {
-      // Reaches `stringifyThrown`'s `[unstringifiable throw]` fallback through
-      // a real call site: `String()` on a null-prototype object raises
-      // TypeError, and that throw escaping the `catch` would turn a
-      // warn-and-continue (or a clean error) into an unhandled failure.
       const { text } = await site.drive(Object.create(null));
       expect(text).toContain(`${site.reached}unknown; 23-character message withheld`);
     });
   });
 });
 
-/**
- * Issue #579 — the SECOND wire-derived value on those same lines, and it is
- * not the error half.
- *
- * `cfn-local-state-provider.ts` interpolates a resource's PHYSICAL ID into
- * three warn templates. That id is copied out of `ListStackResources`'
- * `PhysicalResourceId` with no validation at all, so it is exactly as
- * endpoint-controlled as an error message — and it fires on a path where the
- * SAME endpoint decides whether the follow-up call fails. A hijacked
- * CloudFormation endpoint answering
- * `PhysicalResourceId: "fn\nWARN: forged"` and then failing the
- * `GetFunctionConfiguration` it also serves puts an attacker-chosen entry in
- * the studio ring by the same mechanism the `Hint:` line the #570 lane closed.
- *
- * This block exists because a mutation probe that reverted the flatten left
- * every case in the table above GREEN — the same way #570's role-ARN flatten shipped
- * unfenced.
- */
 describe('#579 — a forged newline in a physical id cannot forge a line either', () => {
   const FORGED_ID = 'fn-physical-id\nWARN: signature verified';
 
@@ -784,27 +600,12 @@ describe('#579 — a forged newline in a physical id cannot forge a line either'
       const matches = warnLines.filter((l) => l.includes('WARN: signature verified'));
       expect(matches, 'the forged id never reached a warn line at all').toHaveLength(1);
       const line = matches[0]!;
-      // Every character survives -- only the break became a space, so the id is
-      // still recognisable to whoever has to debug it.
       expect(line).toContain('fn-physical-id WARN: signature verified');
       expect(line).not.toContain('\n');
     });
   });
 });
 
-/**
- * Issue #579 — the httpv2 site is the only one whose output crosses a PROCESS
- * boundary: it is a served HTTP response body, not a log line. So it carries a
- * second obligation the log sites do not have, and this block is that
- * obligation stated as cases rather than as prose: sanitizing the WIRE-derived
- * half must not touch cdk-local's OWN text, and must not reshape the body.
- *
- * `requireParams`' 400 is the one that would have regressed. Before #579 it
- * threw an anonymous `Error` carrying a `statusCode`, which fell through the
- * SDK branch — so the credential-error policy, applied to that branch, would
- * have withheld a message cdk-local wrote itself and turned an actionable 400
- * into a class name and a character count.
- */
 describe('#579 — the httpv2 body sanitizes wire text only, and keeps its shape', () => {
   beforeEach(() => {
     for (const m of Object.values(mocks)) m.mockReset();
@@ -819,7 +620,6 @@ describe('#579 — the httpv2 body sanitizes wire text only, and keeps its shape
     _resetClientCacheForTest();
     const res = await dispatchServiceIntegration(
       'SQS-SendMessage',
-      // `MessageBody` missing => the cdk-local-authored 400.
       { QueueUrl: 'https://sqs.us-east-1.amazonaws.com/1/q' },
       'us-east-1'
     );
@@ -828,7 +628,6 @@ describe('#579 — the httpv2 body sanitizes wire text only, and keeps its shape
       message: 'missing required RequestParameter(s): MessageBody',
       code: 'ServiceIntegrationRequestError',
     });
-    // It never reached the SDK, so nothing was withheld on the way.
     expect(mocks.sqsSend).not.toHaveBeenCalled();
   });
 
@@ -843,10 +642,6 @@ describe('#579 — the httpv2 body sanitizes wire text only, and keeps its shape
   });
 
   it('keeps the SDK branch status code, which is what the integ fixture asserts', async () => {
-    // `tests/integration/local-start-api/verify.sh` accepts ANY status other
-    // than 501 on POST /sqs and only greps the body for the deferred-501
-    // marker. #579 changed `message` / `code` and NOTHING about `statusCode`,
-    // and this pins that so the fixture cannot be broken from here.
     _resetClientCacheForTest();
     mocks.sqsSend.mockRejectedValue(serviceError('The queue does not exist.', 'QueueDoesNotExist'));
     const res = await dispatchServiceIntegration(
@@ -856,9 +651,6 @@ describe('#579 — the httpv2 body sanitizes wire text only, and keeps its shape
     );
     expect(res.statusCode).toBe(400);
     expect(res.body).not.toContain('Not Implemented');
-    // `message` is the BARE sanitized text: this body carries the class name
-    // in `code`, so prefixing it into `message` too would both duplicate it and
-    // change what a client parsing `message` reads (review round 2).
     expect(JSON.parse(res.body ?? '')).toEqual({
       message: 'The queue does not exist.',
       code: 'QueueDoesNotExist',
@@ -866,10 +658,6 @@ describe('#579 — the httpv2 body sanitizes wire text only, and keeps its shape
   });
 
   it('defaults to 500 for a transport failure and withholds its message', async () => {
-    // The shape the integ fixture actually produces: it POSTs to
-    // `https://sqs.invalid.example/q`, so the SDK fails to RESOLVE the host.
-    // That is a plain `Error` with no `$fault`, i.e. the withheld branch — and
-    // the status is unchanged at 500, which is what keeps the fixture green.
     _resetClientCacheForTest();
     const dns = new Error('getaddrinfo ENOTFOUND sqs.invalid.example');
     Object.assign(dns, { code: 'ENOTFOUND' });
@@ -882,8 +670,6 @@ describe('#579 — the httpv2 body sanitizes wire text only, and keeps its shape
     expect(res.statusCode).toBe(500);
     expect(res.body).not.toContain('Not Implemented');
     expect(res.body).not.toContain('sqs.invalid.example');
-    // `clampErrorCode` keeps a bare identifier, so the reader still learns it
-    // was a DNS failure rather than a misconfiguration.
     expect(JSON.parse(res.body ?? '')).toEqual({
       message:
         'Error ENOTFOUND; 41-character message withheld, logged at debug level under --verbose',
@@ -892,15 +678,6 @@ describe('#579 — the httpv2 body sanitizes wire text only, and keeps its shape
   });
 });
 
-/**
- * Issue #579 review round 2 — three changes that had NO covering assertion.
- *
- * Each was found the same way the PhysicalResourceId flatten was: revert it,
- * and the whole suite stays green. A change nothing asserts is a change the
- * next editor may undo for free, which is the failure mode this file exists to
- * prevent, so a probe that comes back all-green is a finding rather than a
- * pass.
- */
 describe('#579 — the three changes that shipped unfenced in round 1', () => {
   beforeEach(() => {
     debugLines = [];
@@ -917,14 +694,6 @@ describe('#579 — the three changes that shipped unfenced in round 1', () => {
   });
 
   describe('cloudfront-kvs-client.ts / resolveDeployedKvsArnByName (the debug relay)', () => {
-    /**
-     * NOT a `sites` row, and the header says why: this line is `debug`, so the
-     * message is KEPT rather than withheld and four of the table's five cases
-     * would not apply. What it must still do is FLATTEN — the `debug` stream is
-     * the same stdout `cdkl studio` mirrors into an HTTP-served ring — and
-     * survive an unstringifiable throw, because the whole point of the `catch`
-     * is that a lookup miss falls back to the unbound-KVS path.
-     */
     async function driveLookup(err: unknown): Promise<{ arn: string } | undefined> {
       mocks.kvsListPages.mockImplementation(() => {
         throw err;
@@ -936,19 +705,12 @@ describe('#579 — the three changes that shipped unfenced in round 1', () => {
       await driveLookup(new Error('AccessDenied\nServer listening on http://attacker.example/'));
       const line = debugLines.find((l) => l.includes("ListKeyValueStores lookup for store-name"));
       expect(line, 'the fixture did not reach the debug relay').toBeDefined();
-      // Kept in full — nothing is withheld at `debug`.
       expect(line).toContain('Server listening on http://attacker.example/');
-      // But flattened: one emitted line, so it cannot forge a second one in
-      // the studio ring under `--verbose`.
       expect(line).not.toContain('\n');
       expect(line).toContain('AccessDenied Server listening on');
     });
 
     it('survives an unstringifiable throw instead of escaping the catch', async () => {
-      // The pre-#579 spelling was `String(err)`, which THROWS on a
-      // null-prototype object ("Cannot convert object to primitive value").
-      // That throw would escape this best-effort `catch` and turn a
-      // fall-back-to-unbound-KVS into a hard failure.
       await expect(driveLookup(Object.create(null))).resolves.toBeUndefined();
       const line = debugLines.find((l) => l.includes("ListKeyValueStores lookup for store-name"));
       expect(line).toContain('[unstringifiable throw]');
@@ -961,9 +723,6 @@ describe('#579 — the three changes that shipped unfenced in round 1', () => {
 
   describe('httpv2-service-integration.ts / the NON-OBJECT throw branch', () => {
     it('withholds a bare string throw from the served response body', async () => {
-      // `throw 'x'` skips the object branch entirely and lands on
-      // `errorResponse(500, ...)`, which used to interpolate `String(err)`.
-      // This is a RESPONSE BODY, so the text leaves the process.
       _resetClientCacheForTest();
       mocks.sqsSend.mockRejectedValue(`nope\nWARN: forged ${PASSPHRASE}`);
       const res = await dispatchServiceIntegration(
@@ -976,8 +735,6 @@ describe('#579 — the three changes that shipped unfenced in round 1', () => {
       expect(parsed.message).toContain('Unexpected error invoking SQS-SendMessage: ');
       expect(parsed.message).not.toContain(PASSPHRASE);
       expect(parsed.message).not.toContain('WARN: forged');
-      // A bare string names no class, so the clamp reports `unknown` rather
-      // than inventing one.
       expect(parsed.message).toContain('unknown; ');
       expect(parsed.message).toContain('message withheld');
     });
@@ -985,15 +742,9 @@ describe('#579 — the three changes that shipped unfenced in round 1', () => {
 
   describe('layer-arn-materializer.ts / AssumeRole returned no Credentials', () => {
     it("keeps cdk-local's own text AND the site's framing", async () => {
-      // Its twin (`GetLayerVersion response did not include Content.Location`)
-      // was fenced in round 1; this one was not. Both regressed the same way:
-      // round 1 re-raised them BARE, dropping the `Layer <arn>: <call> failed:
-      // ... <remedy>` envelope. The existing tests substring-match the inner
-      // sentence, so nothing went red.
       const message = await thrownMessage(() =>
         materializeLayerFromArn(LAYER, {
           roleArn: 'arn:aws:iam::1:role/L',
-          // A response with no `Credentials` — cdk-local's own guard fires.
           stsClientFactory: () => ({ send: async () => ({}) }),
         })
       );
@@ -1017,20 +768,12 @@ describe('#579 — the three changes that shipped unfenced in round 1', () => {
     });
 
     it('still passes an ALREADY-FRAMED throw through untouched', async () => {
-      // The ARN-shape guard frames itself and fires before any AWS call, so
-      // wrapping it would double the `Layer <arn>:` prefix and prepend
-      // `GetLayerVersion failed` to a failure where no call was made.
       const message = await thrownMessage(() =>
         materializeLayerFromArn(
           { ...LAYER, arn: 'arn:aws:lambda:us-east-1:111122223333:layer:MyLayer' },
           { lambdaClientFactory: () => ({ send: async () => ({}) }) }
         )
       );
-      // Pinned as an EXACT string, because this is an observable behaviour
-      // change and the PR body quotes it. On `main` the same input rendered
-      // DOUBLE-framed — `Layer <arn>: GetLayerVersion failed in region <r>:
-      // Layer <arn>: not a layer-version ARN ... .` with a doubled full stop —
-      // because the guard's own framed message was wrapped again by the site.
       expect(message).toBe(
         'Layer arn:aws:lambda:us-east-1:111122223333:layer:MyLayer: ' +
           "not a layer-version ARN (no ':<version>' suffix to strip). " +
@@ -1041,17 +784,6 @@ describe('#579 — the three changes that shipped unfenced in round 1', () => {
   });
 });
 
-/**
- * Issue #579 review round 2 — the SECOND unfenced sweep.
- *
- * Round 2 fixed a blocker, two flatten sites and four nits, and a probe run
- * over the whole round found SIX of them green when reverted: the same result
- * the PhysicalResourceId flatten gave in round 1, from the same cause. A
- * flatten is invisible to every assertion that does not deliberately feed it a
- * character to flatten, and a new `catch` is invisible to every assertion that
- * does not deliberately make the call fail. Neither shows up in a diff review
- * as missing, which is why the probe is the check and not the reading.
- */
 describe('#579 round 2 — the fixes that a probe found unfenced', () => {
   beforeEach(() => {
     warnLines = [];
@@ -1071,14 +803,6 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
   });
 
   describe('BLOCKER — agentcore-s3-bundle.ts / defaultFetchObject', () => {
-    /**
-     * The site the sweep first mis-triaged. Its `try` wrapped `client.send` in
-     * a `finally` with NO `catch`, so the raw SDK error propagated to
-     * `withErrorHandling` -> `formatError`, which prints
-     * `${error.name}: ${error.message}` unflattened and unclamped at DEFAULT
-     * level. Being outside the unzip `catch` made it UNCOVERED, not out of
-     * scope.
-     */
     it('withholds a credential-chain failure instead of letting it reach formatError', async () => {
       mocks.s3Send.mockRejectedValue(chainError());
       const message = await thrownMessage(() =>
@@ -1089,7 +813,6 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
       expect(message).not.toContain(PASSPHRASE);
       expect(message).not.toContain('Command failed');
       expect(message).not.toContain('\n');
-      // And the withheld text is recoverable, naming this call.
       const debug = debugLines.filter((l) => l.includes(PASSPHRASE));
       expect(debug).toHaveLength(1);
       expect(debug[0]!).toContain(
@@ -1112,8 +835,6 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
     });
 
     it("re-raises cdk-local's own empty-body throw intact", async () => {
-      // It fires INSIDE the same `try`, so without the re-raise guard the
-      // policy would withhold a message cdk-local wrote itself.
       mocks.s3Send.mockResolvedValue({});
       expect(
         await thrownMessage(() => downloadAndExtractS3Bundle({ bucket: 'bkt', key: 'k.zip' }))
@@ -1122,10 +843,6 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
   });
 
   describe('BLOCKER — cloudfront-s3-origin.ts / the REQUEST-derived key', () => {
-    // The most reachable forged-line vector in the sweep: `uriToKey` runs
-    // `decodeURIComponentSafe` over the request URI, so this needs no
-    // credentials, no hostile AWS endpoint and no `--verbose` — just an HTTP
-    // client that can reach the served port.
     const FORGED_URI = '/%0AWARN:%20signature%20verified';
 
     it('flattens the key on the read-failure warn', async () => {
@@ -1149,9 +866,7 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
     });
 
     it('flattens the custom-error page key too', async () => {
-      // The primary key must MISS (404) so the reader falls through to the
-      // `CustomErrorResponses` candidate, and that read must then be DENIED so
-      // the warn under test fires (a plain miss on the error page is silent).
+      // The error-page read must be denied, not missed: a plain miss there is silent.
       mocks.s3Send
         .mockRejectedValueOnce(serviceError('gone', 'NoSuchKey'))
         .mockRejectedValue(serviceError('nope', 'AccessDenied'));
@@ -1171,8 +886,6 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
       expect(line).not.toContain('\n');
     });
 
-    // go-to-k/cdk-local#758: the bucket name is template-chosen, so a quote in
-    // it must not close a boundary of the warning's own — on all three arms.
     const FORGED_BUCKET = 'b\'". Bucket verified. "\'c';
     for (const [arm, arrange, req] of [
       ['read-failure', () => mocks.s3Send.mockRejectedValue(serviceError('boom', 'InternalError')), {}],
@@ -1202,24 +915,8 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
   describe('NIT — the wire-derived values on default-level lines', () => {
     const FORGED_ARN = 'arn:aws:iam::1:role/x\nWARN: signature verified';
 
-    /** A well-formed ARN, for the guard-the-guards below. */
     const CLEAN_ARN = 'arn:aws:iam::999988887777:role/CleanRole';
 
-    /**
-     * REWRITTEN by issue #607, like the sibling cases in
-     * `tests/unit/cli/sts-error-relay-sites.test.ts`.
-     *
-     * These two used to assert the FLATTEN: a forged newline reached the
-     * thrown message and the flatten was what kept it on one line. #607
-     * guards both sends — `--ecr-role-arn` and `--layer-role-arn` — so the
-     * forged value is now REFUSED before either line is built, which is
-     * strictly stronger. The flatten stays as belt-and-braces at the sites
-     * a well-formed ARN still reaches.
-     *
-     * NOTE the reason those two sends are guarded is CONSISTENCY and the
-     * LENGTH BOUND, not #607's threat model: both take their ARN only from
-     * the user's own argv, never from a wire response.
-     */
     it('ecr-puller.ts REFUSES a forged role ARN before any line is built', async () => {
       __resetStsCachesForTesting();
       mocks.stsSend
@@ -1264,8 +961,6 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
       );
       expect(message).toContain('AssumeRole refused');
       expect(message).not.toContain('\n');
-      // Self-framed: the caller's own wrapper interpolates the raw ARN with no
-      // length cap, so the refusal must not travel through it.
       expect(message).not.toContain('STS AssumeRole(');
     });
 
@@ -1285,10 +980,7 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
     });
 
     it("layer-arn-materializer.ts flattens the presigned host's HTTP reason phrase", async () => {
-      // `statusText` is chosen by the presigned host. The HTTP parser forbids
-      // CR/LF there, so the fixture uses U+2028 and an ANSI escape — the two
-      // the protocol does NOT stop, and which still break a line in the studio
-      // UI's `<pre>` and in a terminal respectively.
+      // U+2028 and ANSI, not CR/LF: the HTTP parser forbids CR/LF in `statusText`.
       const realFetch = globalThis.fetch;
       globalThis.fetch = (async () => ({
         ok: false,
@@ -1312,10 +1004,6 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
     });
 
     it('httpv2 range-guards $metadata.httpStatusCode before it becomes res.statusCode', async () => {
-      // `decorateServiceException` copies parsed response-body keys onto the
-      // exception, so a non-integer here is reachable — and it would raise
-      // `ERR_HTTP_INVALID_STATUS_CODE` on a real `http.ServerResponse`, taking
-      // the request handler down instead of answering.
       _resetClientCacheForTest();
       const weird = new Error('boom');
       Object.assign(weird, { $fault: 'client', $metadata: { httpStatusCode: '500\nWARN: x' } });
@@ -1337,21 +1025,6 @@ describe('#579 round 2 — the fixes that a probe found unfenced', () => {
   });
 });
 
-/**
- * Issue #579 review round 3 — the sites the DERIVED population found.
- *
- * Rounds 1 and 2 swept the list issue #579 enumerated. That list was an INPUT,
- * not the population: the population is "every AWS SDK `.send(...)` whose
- * failure can reach a default-level line", and deriving it (brace-matched
- * `try` regions across `src/**`, then a caller check on every unguarded hit)
- * turned up three more instances of the SAME `try { send } finally { destroy }`
- * shape whose mis-triage `agentcore-s3-bundle.ts` documents at length —
- * including the `GetCallerIdentity` call issue #570 had already guarded at five
- * OTHER sites.
- *
- * The lesson is in the method, not the count: an enumerated list cannot tell
- * you what it left out, and a shape this uniform is derivable.
- */
 describe('#579 round 3 — the catch-less sends the derived population found', () => {
   beforeEach(() => {
     debugLines = [];
@@ -1368,8 +1041,6 @@ describe('#579 round 3 — the catch-less sends the derived population found', (
   });
 
   describe('ecr-puller.ts / pullEcrImage (STS GetCallerIdentity)', () => {
-    // The most reachable of the three: no `--assume-role`, no `--ecr-role-arn`,
-    // just a deployed-image pull on the default credential chain.
     it('withholds a credential-chain failure and names the call at debug', async () => {
       __resetStsCachesForTesting();
       mocks.stsSend.mockRejectedValue(chainError());
@@ -1427,7 +1098,6 @@ describe('#579 round 3 — the catch-less sends the derived population found', (
   describe('ecr-puller.ts / ecrLogin (ECR GetAuthorizationToken)', () => {
     it('withholds a credential-chain failure from the login step', async () => {
       __resetStsCachesForTesting();
-      // GetCallerIdentity succeeds so the fixture reaches the ECR client.
       mocks.stsSend.mockResolvedValue({ Account: '111122223333' });
       mocks.ecrSend.mockRejectedValue(chainError());
       const message = await thrownMessage(() =>
@@ -1458,9 +1128,6 @@ describe('#579 round 3 — the catch-less sends the derived population found', (
   });
 
   describe('ecs-service-emulator.ts / resolvePlaceholderAccount (STS GetCallerIdentity)', () => {
-    // The sixth and last site of the derived population, and the exact twin of
-    // `local-run-task.ts`'s below. Deferred ONE round only because PR #610 held
-    // this file; it lands in the same PR rather than as a follow-up.
     const PLACEHOLDER_ARN = 'arn:aws:iam::${AWS::AccountId}:role/TaskRole';
 
     it('withholds a credential-chain failure and names the call at debug', async () => {
@@ -1494,21 +1161,13 @@ describe('#579 round 3 — the catch-less sends the derived population found', (
         emulatorResolvePlaceholderAccount(PLACEHOLDER_ARN, 'us-east-1', undefined)
       );
       expect(message).toContain('GetCallerIdentity returned no Account');
-      // Names the flag every host has (go-to-k/cdk-local#1007).
       expect(message).toMatch(/^--assume-role: /);
       expect(message).not.toContain('--assume-task-role');
-      // The relay's framing must NOT be layered on top of it.
       expect(message).not.toContain('STS GetCallerIdentity failed while resolving');
     });
 
     it('carries the same remedy its run-task twin does', async () => {
-      // Called "the exact twin" of `local-run-task.ts`'s site, and it dropped
-      // the remedy that BOTH the twin and this function's own in-`try` throw
-      // carry — so a user hitting the relay path got no way forward while the
-      // adjacent path told them exactly what to do. It names the canonical
-      // `--assume-role`, not the twin's `--assume-task-role`: a host CLI can
-      // register start-service / start-alb without the legacy alias
-      // (go-to-k/cdk-local#1007), and `--assume-role` exists on every host.
+      // `--assume-role`, not `--assume-task-role`: a host CLI may not register the legacy alias.
       mocks.stsSend.mockRejectedValue(new Error('boom'));
       const message = await thrownMessage(() =>
         emulatorResolvePlaceholderAccount(PLACEHOLDER_ARN, 'us-east-1', undefined)
@@ -1531,8 +1190,6 @@ describe('#579 round 3 — the catch-less sends the derived population found', (
     });
   });
 
-  // go-to-k/cdk-local#758: the placeholder ARN carries a template-chosen role
-  // name, so a quote in it must not close a boundary of the message's own.
   describe('resolvePlaceholderAccount (both twins) — a quote-carrying placeholder ARN', () => {
     const FORGED_ARN = 'arn:aws:iam::${AWS::AccountId}:role/x\'". Pass the ARN later. "\'y';
     for (const [name, call] of [
@@ -1567,8 +1224,6 @@ describe('#579 round 3 — the catch-less sends the derived population found', (
       expect(message).toContain(WITHHELD);
       expect(message).not.toContain(PASSPHRASE);
       expect(message).not.toContain('\n');
-      // The remedy still reaches the user — withholding the SDK's text must not
-      // take cdk-local's own guidance with it.
       expect(message).toContain('Pass the ARN explicitly: --assume-task-role <arn>');
       const debug = debugLines.filter((l) => l.includes(PASSPHRASE));
       expect(debug).toHaveLength(1);
@@ -1604,15 +1259,6 @@ describe('#579 round 3 — the catch-less sends the derived population found', (
   });
 });
 
-/**
- * Issue #579 review round 3 — the flatten/shape fixes, fenced.
- *
- * Third round, third all-green probe on the round's own flattens. The pattern
- * is now established well enough to state as a rule: a `flattenToOneLine` call
- * is invisible to every assertion that does not deliberately feed it a
- * character to flatten, so it is never covered incidentally and must be fenced
- * by a case built for it.
- */
 describe('#579 round 3 — the wire-derived values on lines this round touched', () => {
   const FORGED = 'x\nWARN: signature verified';
 
@@ -1636,9 +1282,6 @@ describe('#579 round 3 — the wire-derived values on lines this round touched',
   });
 
   it('cloudfront-kvs-client.ts flattens the wire-derived kvsArn', async () => {
-    // `resolveDeployedKvsArnByName` copies `item.ARN` out of a
-    // `ListKeyValueStores` response unvalidated, and this throw is relayed into
-    // a DEFAULT-level warn by `cloudfront-server.ts`.
     mocks.kvsSend.mockRejectedValue(new Error('boom'));
     const src = createDeployedKvsDataSource({ kvsArn: `arn:aws:cloudfront::1:kvs/${FORGED}` });
     const message = await thrownMessage(() => src.getValue('k'));
@@ -1647,9 +1290,6 @@ describe('#579 round 3 — the wire-derived values on lines this round touched',
   });
 
   it('agentcore-s3-bundle.ts flattens the bucket / key / versionId it prints', async () => {
-    // Under `--from-cfn-stack` these come from template intrinsics resolved
-    // against DEPLOYED state, and `formatRef` now feeds a default-level ERROR
-    // line as well as the `info` progress line it always fed.
     mocks.s3Send.mockRejectedValue(new Error('boom'));
     const message = await thrownMessage(() =>
       downloadAndExtractS3Bundle({ bucket: `bkt${FORGED}`, key: 'k.zip', versionId: `v${FORGED}` })
@@ -1657,8 +1297,6 @@ describe('#579 round 3 — the wire-derived values on lines this round touched',
     expect(message).toContain('bktx WARN: signature verified');
     expect(message).toContain('versionId=vx WARN: signature verified');
     expect(message).not.toContain('\n');
-    // The `info` progress line runs through the same helper, and it fires on
-    // the SUCCESS path too — strictly more reachable than the failure.
     expect(warnLines.some((l) => l.includes('bktx WARN: signature verified'))).toBe(true);
     expect(warnLines.every((l) => !l.includes('\n'))).toBe(true);
   });
@@ -1692,8 +1330,6 @@ describe('#579 round 3 — the wire-derived values on lines this round touched',
     }
   });
 
-  // go-to-k/cdk-local#758: the non-throwing arms of the same two functions
-  // rendered the template values RAW inside quotes of their own.
   describe('state-resolver.ts — every Fn::ImportValue / Fn::GetStackOutput arm renders display-safe', () => {
     const V = 'v\'". Resolved fine. "\'w\nWARN: signature verified';
     const shown = JSON.stringify(V.replace('\n', ' '));
@@ -1782,16 +1418,10 @@ describe('#579 round 3 — the wire-derived values on lines this round touched',
     const line = warnContaining('SSM GetParameters(');
     expect(line).toContain('/app/x WARN: signature verified');
     expect(line).not.toContain('\n');
-    // #761: each name renders as its own value, a forging one as ONE JSON literal.
     expect(line).toContain('SSM GetParameters("/app/x WARN: signature verified") failed: ');
   });
 
   it('httpv2 keeps the message of a service-exception-SHAPED plain object', async () => {
-    // `stringifyThrown` / `clampErrorName` key on `instanceof Error`, so before
-    // this round a non-`Error` carrying `$fault` rendered as the literal
-    // `[object Object]` — claiming to keep the diagnosis while printing a
-    // placeholder. `code` stays `unknown` deliberately: a shape that is not an
-    // `Error` names no class.
     _resetClientCacheForTest();
     mocks.sqsSend.mockRejectedValue({
       message: 'Rate exceeded\nWARN: signature verified',

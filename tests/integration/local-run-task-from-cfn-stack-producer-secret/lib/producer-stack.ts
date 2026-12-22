@@ -13,44 +13,23 @@ export interface ProducerStackProps extends cdk.StackProps {
   readonly exportNames: ExportNames;
 }
 
-/** The plain value the consumer's Command reads; it MUST reach the argv. */
 export const PLAIN_VALUE = 'plain-export-value-v1';
 
-/**
- * The Secrets Manager secret's value. A fixture constant, not a real secret:
- * verify.sh compares its digest with what the container received.
- */
 export const DB_SECRET_VALUE = 'integ-db-secret-value-v1';
 
-/**
- * Holds the secret in a NESTED stack, so the parent re-exports its ARN as
- * CDK does: `Fn::GetAtt <Nested>.Outputs.<Path>DbSecret<hash>Ref`, a name
- * the secret-name rule would misjudge (cdkd's #6333). The producer-secret
- * check must decide it by tracing the nested output (a `Ref` to the secret,
- * an ARN), so the consumer's `Secrets` `ValueFrom` still resolves.
- */
+/** Nested on purpose: the ARN is re-exported through a nested output, which must still resolve. */
 class SecretNestedStack extends cdk.NestedStack {
   readonly secret: secretsmanager.Secret;
 
   constructor(scope: Construct, id: string) {
     super(scope, id);
     this.secret = new secretsmanager.Secret(this, 'DbSecret', {
-      // A fixture constant (see DB_SECRET_VALUE), not a credential.
       secretStringValue: cdk.SecretValue.unsafePlainText(DB_SECRET_VALUE),
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
   }
 }
 
-/**
- * Producer for `cdkl run-task --from-cfn-stack`'s producer-secret check
- * (go-to-k/cdkd#6339). It exports:
- *   - an AppSync API key (`AWS::AppSync::ApiKey.ApiKey`): a secret, which
- *     must never reach the `docker run` argv;
- *   - a plain literal, which must;
- *   - a nested stack's Secrets Manager ARN, a pointer that must resolve as a
- *     `Secrets` `ValueFrom`.
- */
 export class ProducerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ProducerStackProps) {
     super(scope, id, props);

@@ -1,27 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-api-all-stacks integ test
-#
-# Exercises `cdkl start-api --all-stacks` end-to-end against Docker + the
-# AWS Lambda Node.js base image (which bundles RIE). The fixture stands
-# up two CDK stacks, each with one HTTP API v2 + one Lambda:
-#
-#   - CdkLocalStartApiAllStacksA / PingApi  -> GET /ping -> PingHandler ("a")
-#   - CdkLocalStartApiAllStacksB / PongApi  -> GET /pong -> PongHandler ("b")
-#
-# With `--all-stacks`, cdkl serves both APIs as a union — one local HTTP
-# listener per API, each on its own auto-assigned port. The verify pipeline:
-#
-#   1. Launch `cdkl start-api --all-stacks` in the background.
-#   2. Wait for both "Server listening" lines.
-#   3. Extract the per-stack ports from the log.
-#   4. curl each route on its own port; assert the response came from the
-#      backing Lambda (greps for "stack":"a" / "stack":"b").
-#
-# Run via `/run-integ local-start-api-all-stacks` (recommended) or:
-#
-#     bash tests/integration/local-start-api-all-stacks/verify.sh
-#
-# Requires Docker.
 
 set -euo pipefail
 
@@ -42,11 +19,7 @@ if [[ ! -d node_modules ]]; then
   vp install --prefer-offline
 fi
 
-# Container-host on Linux is 'host.docker.internal' but only resolves
-# automatically on Docker Desktop. The server defaults to that, but
-# Linux CI hosts (or any docker daemon without the magic alias) need
-# the explicit `--add-host` plumbing — out of scope here, so we use
-# 127.0.0.1. Matches what the local-start-api integ does.
+# Use 127.0.0.1: host.docker.internal does not resolve on plain Linux Docker without `--add-host`.
 CONTAINER_HOST="127.0.0.1"
 
 LOG_FILE="$(mktemp)"
@@ -88,16 +61,11 @@ ${CDKL} start-api \
   >"${LOG_FILE}" 2>&1 &
 SERVER_PID=$!
 
-# With --all-stacks, cdkl launches one HTTP server per stack's API.
-# This fixture has 2 stacks × 1 API each = 2 servers expected.
 echo "==> Waiting for 2 servers (one per stack) to come up"
 EXPECTED_SERVERS=2
 READY=0
 for i in $(seq 1 60); do
-  # `grep -c` outputs "0" AND exits non-zero on zero matches, so a
-  # naive `|| echo 0` concatenates both into "0\n0" and trips up
-  # the `[[ ... -ge ... ]]` arithmetic. Capture stdout, then default
-  # to 0 only when grep actually failed.
+  # `grep -c` prints 0 AND exits non-zero on no match, so `|| echo 0` would yield "0\n0".
   count=$(grep -c "Server listening" "${LOG_FILE}" 2>/dev/null) || count=0
   if [[ "${count}" -ge "${EXPECTED_SERVERS}" ]]; then
     READY=1
@@ -114,12 +82,6 @@ fi
 echo "==> Server log preview:"
 head -40 "${LOG_FILE}" | sed 's/^/    /'
 
-# Extract per-stack ports from "Server listening on http://host:PORT  (ApiId (HTTP API v2))".
-# cdkl's listener label is the API's CDK construct ID + the API kind; the stack
-# name itself is not in the label. So we anchor by the API construct ID prefix
-# (`PingApi` / `PongApi`) — distinct across the two stacks by design — followed
-# by CDK's 8-hex-char suffix and the literal "(HTTP API v2)" kind tag, mirroring
-# the construct-ID anchor pattern the local-start-api integ uses.
 PORT_STACK_A=$(grep -E 'Server listening on http://[^[:space:]]+\s+\(PingApi[A-F0-9]{8}\s+\(HTTP API v2\)\)' \
   "${LOG_FILE}" | sed -E 's|.*://[^:]+:([0-9]+).*|\1|' | head -1)
 PORT_STACK_B=$(grep -E 'Server listening on http://[^[:space:]]+\s+\(PongApi[A-F0-9]{8}\s+\(HTTP API v2\)\)' \
@@ -134,8 +96,6 @@ if [[ -z "${PORT_STACK_A}" || -z "${PORT_STACK_B}" ]]; then
 fi
 echo "==> Listening: StackA on ${PORT_STACK_A}, StackB on ${PORT_STACK_B}"
 
-# curl wrapper with retry — RIE container boot from cold can take several
-# seconds, so a single curl may race the readiness of the warm container.
 curl_assert() {
   local label="$1" url="$2" expect="$3"
   local response=""
@@ -158,10 +118,6 @@ echo "==> Smoke-testing both stacks via curl"
 curl_assert "StackA GET /ping" "http://127.0.0.1:${PORT_STACK_A}/ping" '"stack":"a"'
 curl_assert "StackB GET /pong" "http://127.0.0.1:${PORT_STACK_B}/pong" '"stack":"b"'
 
-# Cross-check isolation: StackA's port must NOT route to StackB's handler.
-# Treat both "200" AND "empty" as failures — empty means curl could not even
-# reach the listener (connection refused / RIE container crashed), which would
-# otherwise pass silently.
 echo "==> Asserting per-stack isolation (StackA port does NOT serve /pong)"
 STATUS=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT_STACK_A}/pong" || true)
 if [[ -z "${STATUS}" || "${STATUS}" == "200" ]]; then

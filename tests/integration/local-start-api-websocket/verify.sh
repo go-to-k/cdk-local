@@ -1,27 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-api WebSocket integ test (#462, #528)
-#
-# Exercises `cdkl start-api`'s WebSocket support end-to-end against
-# Docker + the AWS Lambda Node.js base image (which bundles RIE AND the
-# @aws-sdk/client-apigatewaymanagementapi client). No AWS deploy.
-#
-# Run via `/run-integ local-start-api-websocket` (recommended) or directly:
-#
-#     bash tests/integration/local-start-api-websocket/verify.sh
-#
-# Requires Docker.
-#
-# #528 expansion: each scenario is wrapped in a `stage_*` function so a
-# failure surfaces which path broke. Stages:
-#   stage_basic         — 1 client / sendMessage echo / broadcast /
-#                         $default fallback / clean close
-#   stage_multi_client  — M4: 2 clients, broadcast from A reaches B
-#   stage_deny          — M5: $connect returns 403, client sees close 1008
-#   stage_disconnect    — M6: $disconnect Lambda fires (server log marker)
-#   stage_drain         — registry drops the entry on close (GET → 410)
-#   stage_large_payload — 64KB frame survives the dispatch path
-#   stage_sigterm_fast  — server exits within 7s of SIGTERM (no defensive
-#                         timeout fires under a clean state)
 
 set -euo pipefail
 
@@ -65,8 +42,6 @@ cleanup() {
     fi
     SIGTERM_ELAPSED=$(( $(date +%s) - t0 ))
   fi
-  # Defense-in-depth: kill every cdkl-* container that survived
-  # the graceful shutdown.
   ORPHANS=$(docker ps --filter "name=cdkl-" --format "{{.ID}}" 2>/dev/null || true)
   if [[ -n "${ORPHANS}" ]]; then
     echo "==> Cleaning up orphan containers"
@@ -78,14 +53,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# ---------------------------------------------------------------------------
-# Explicit WebSocket-API target (issue #311): `cdkl start-api <WsApi target>`
-# serves ONLY that WebSocket API. Pre-PR this threw "did not match any
-# discovered API" because the target-subset filter ignored WebSocket APIs
-# (they were always served as a group, never selectable). Boot the explicit
-# target on a separate port, assert it serves + a client round-trips, then
-# tear it down before the main no-target suite.
-# ---------------------------------------------------------------------------
 ET_TARGET="CdkLocalStartApiWebSocket/WsApi"
 ET_PORT=$(( PORT + 1 ))
 ET_LOG="$(mktemp)"
@@ -114,8 +81,6 @@ if [[ "${ET_READY}" -ne 1 ]]; then
 fi
 ET_WS_URL=$(grep -E "^Server listening on ws" "${ET_LOG}" | head -1 | sed -E 's/^Server listening on (ws[s]?:\/\/[^[:space:]]+).*/\1/')
 echo "    OK: explicit WS target serves at ${ET_WS_URL}"
-# One client round-trip through the explicitly-targeted serve (the `sendMessage`
-# route echoes the frame's `text` back via PostToConnection).
 cat > "$(pwd)/.et-client.mjs" <<'NODE'
 import { WebSocket } from 'ws';
 const ws = new WebSocket(process.argv[2]);
@@ -165,7 +130,6 @@ fi
 echo "==> Server log preview:"
 head -80 "${LOG_FILE}" | sed 's/^/    /'
 
-# Extract the ws:// URL from the listening banner.
 WS_URL=$(grep -E "^Server listening on ws" "${LOG_FILE}" | head -1 | sed -E 's/^Server listening on (ws[s]?:\/\/[^[:space:]]+).*/\1/')
 if [[ -z "${WS_URL}" ]]; then
   echo "FAIL: could not parse ws:// URL from listening banner"
@@ -174,13 +138,9 @@ if [[ -z "${WS_URL}" ]]; then
 fi
 echo "==> WebSocket URL: ${WS_URL}"
 
-# The shared @connections HTTP endpoint URL (same host + port as the
-# WebSocket; the mgmt-api pre-pass intercepts /<stage>/@connections/<id>).
 HTTP_BASE="http${WS_URL#ws}"
 
-# All client scripts go into a single file written into the fixture dir
-# so `import 'ws'` resolves against the local node_modules (a /tmp path
-# can't see our pnpm-installed deps).
+# Written into the fixture dir so `import 'ws'` resolves from its node_modules.
 CLIENT_SCRIPT="$(pwd)/.ws-client.mjs"
 cat > "${CLIENT_SCRIPT}" <<'NODE'
 import { WebSocket } from 'ws';
@@ -416,25 +376,16 @@ run_client() {
   fi
 }
 
-# stage_basic — preserves the existing 1-client smoke test.
 run_client "stage_basic" basic
 
-# M4: stage_multi_client
 run_client "stage_multi_client" multi-client
 
-# M5: stage_deny
 run_client "stage_deny" deny
 
-# Large payload
 run_client "stage_large_payload" large-payload
 
-# Registry drain
 run_client "stage_registry_drain" registry-drain
 
-# M6: stage_disconnect — assert lambda-disconnect actually fired during
-# at least one of the above clean-close paths. The server log captures
-# every container stdout line via `docker logs -f`; lambda-disconnect's
-# `console.log('$disconnect:', ...)` lands in LOG_FILE.
 echo ""
 echo "==> Stage: stage_disconnect"
 DISCONNECT_COUNT=$(grep -c '[$]disconnect:' "${LOG_FILE}" || true)
@@ -452,12 +403,7 @@ rm -f "${CLIENT_SCRIPT}"
 echo ""
 echo "==> All WebSocket assertions passed"
 
-# stage_sigterm_fast — the cleanup trap will SIGTERM the server when the
-# script exits. The trap captures SIGTERM_ELAPSED; we verify it is <7s
-# (M3 sets SHUTDOWN_DRAIN_MS=5s, plus a 2s buffer for the close-frame
-# round-trip + wss.close cleanup). A wedged shutdown that hits the
-# 120s SIGKILL would pass verify.sh silently pre-PR; this assertion
-# fires post-cleanup to catch that regression.
+# The 7s limit is the server's 5s SHUTDOWN_DRAIN_MS plus a 2s buffer.
 trap '
 cleanup
 if [[ -n "${SIGTERM_ELAPSED}" ]]; then

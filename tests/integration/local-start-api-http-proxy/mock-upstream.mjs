@@ -1,16 +1,5 @@
 #!/usr/bin/env node
-// Mock HTTP upstream for the local-start-api-http-proxy integ test.
-//
-// Boots a tiny Node HTTP server on 127.0.0.1:<port> that echoes the
-// incoming method, path, the X-Integ-Trace header (when present), and
-// the request body as a single JSON document. The cdkl start-api
-// HTTP_PROXY integration forwards every /echo request here so the
-// integ can assert header + body + method + path pass-through.
-//
-// Usage:
-//   node mock-upstream.mjs [port]
-// Defaults to port 18091, which matches the URI the fixture stack
-// declares on the HTTP_PROXY integration.
+// The default port 18091 must match the HTTP_PROXY URI in the fixture stack.
 
 import { createServer } from 'node:http';
 

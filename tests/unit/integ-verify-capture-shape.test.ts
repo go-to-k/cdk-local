@@ -4,43 +4,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
-/**
- * Fence for issue #733 (the cdk-local twin of go-to-k/cdkd#3126 / #3133): a
- * `verify.sh` that runs under `pipefail` must not read a command's output
- * with the shape
- *
- *     VAR=$(cmd ... 2>/dev/null | tail -1)
- *
- * Under `set -euo pipefail` a non-zero exit of `cmd` fails the pipeline,
- * which fails the substitution, which fails the assignment, and `set -e`
- * kills the script AT THE ASSIGNMENT -- before the assertion that would have
- * printed `FAIL: ... got: ${VAR}`, and with the command's stderr already
- * discarded. Issue #577 replaced the shape in the `local-*` fixtures with the
- * `capture` helper; four `invoke_with_retry` loops kept it (`set -e` is
- * suspended in a condition, so they ran, but every attempt's stderr was
- * gone), and the helper itself emitted the last stdout line whatever the
- * exit status, so a response that happened to look right PASSED a failed
- * invoke -- the one property the banned shape had. Both closed by #733.
- *
- * The helper keeps a TRAP-HELD stderr file (`CDKL_STDERR`) on purpose --
- * `local-invoke/verify.sh` asserts on its contents after a capture -- which
- * is the one way it differs from cdkd's per-call block.
- *
- * Three layers, each of which the others cannot replace: table tests on the
- * classifier; tree-wide zero abort-shaped captures under pipefail, every
- * `capture` copy byte-identical to `CANONICAL_CAPTURE` (and the two sibling
- * helpers to theirs), coverage floors; and real-code + bash probes -- the
- * banned shape re-introduced into a real fixture is flagged at its line, and
- * under bash the banned shape dies with no diagnostic while `capture`
- * survives with one and emits nothing. What it does NOT claim: a file that
- * does not set pipefail is out of scope (none exists; pinned), `$(cmd 2>&1 |
- * tail -1)` and `$(cmd 2>"${file}" | tail -1)` are legal, and comment lines
- * / heredoc bodies are data.
- */
-
 const INTEG_ROOT = join(import.meta.dirname, '../../tests/integration');
 
-/** `capture`, byte-identical in every fixture that defines it. */
 const CANONICAL_CAPTURE = `capture() {
   local out rc=0
   out="$("$@" 2>"\${CDKL_STDERR}")" || rc=$?
@@ -55,7 +20,6 @@ const CANONICAL_CAPTURE = `capture() {
 }
 `;
 
-/** `capture_all`, the whole-stdout sibling (`local-invoke-agentcore`). */
 const CANONICAL_CAPTURE_ALL = `capture_all() {
   local out rc=0
   out="$("$@" 2>"\${CDKL_STDERR}")" || rc=$?
@@ -70,7 +34,6 @@ const CANONICAL_CAPTURE_ALL = `capture_all() {
 }
 `;
 
-/** `invoke_capture`, `local-invoke-assume-role`'s own wrapper with the same failure contract. */
 const CANONICAL_INVOKE_CAPTURE = `invoke_capture() {
   # Run cdkl invoke and return the last JSON-looking line on stdout.
   # \`--no-pull\` skips docker pull (image already cached by step 1c) so the
@@ -102,12 +65,6 @@ const CANONICAL_INVOKE_CAPTURE = `invoke_capture() {
 }
 `;
 
-/**
- * Fixtures that define `capture`, pinned by NAME: a literal list cannot
- * silently widen to a fixture whose copy nobody compared against the
- * canonical text. Add a name when a fixture adopts the helper.
- */
-/** Any `*capture*` function definition, in any spelling, so a sibling helper cannot appear unfenced. */
 const CAPTURE_LIKE_DEFINITION = /^([A-Za-z_0-9]*capture[A-Za-z_0-9]*)\s*\(\)\s*\{/gim;
 
 const CAPTURE_FIXTURES = [
@@ -128,30 +85,18 @@ const CAPTURE_FIXTURES = [
 ].sort();
 
 interface FlaggedCapture {
-  /** 1-based number of the statement's FIRST physical line. */
   line: number;
-  /** The `$( ... )` body, nested substitutions masked. */
   body: string;
 }
 
 interface CaptureShapeClassification {
-  /** `set -euo pipefail` / `set -o pipefail` somewhere in the script. */
   setsPipefail: boolean;
-  /**
-   * Command substitutions whose body discards stderr to /dev/null and then
-   * pipes to a line picker (`tail` / `head`). Reported regardless of
-   * `setsPipefail`; the tree-wide test decides what is a violation.
-   */
   abortShapedCaptures: FlaggedCapture[];
-  /** `capture() {` is defined. */
   definesCapture: boolean;
-  /** Contains `CANONICAL_CAPTURE` verbatim. */
   hasCanonicalCaptureBlock: boolean;
-  /** Calls `capture ` in command position somewhere (outside its definition). */
   callsCapture: boolean;
 }
 
-/** Depth of `$(` left open at the end of `text` (never negative). */
 function openSubstitutions(text: string): number {
   let depth = 0;
   for (let i = 0; i < text.length; i++) {
@@ -170,35 +115,11 @@ function openSubstitutions(text: string): number {
 
 const HEREDOC_OPENER = /(?<!<)<<-?(?!<)\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/;
 
-/**
- * Joins one logical statement out of its physical lines -- a backslash
- * continuation, a line ending in `|` / `&&` / `||`, or a `$(` still open
- * at the line's end (a wrapped `R=$(cmd 2>/dev/null |` newline `tail -1)`
- * was invisible to the first cut, review of go-to-k/cdkd#3133) -- and blanks
- * comment lines and heredoc bodies, keeping the line count so a report's
- * line number is the first physical line of the statement.
- *
- * A heredoc is recognised on the PHYSICAL line that opens it, including one
- * opened inside a still-open `$(` (`V="$(python3 - <<'PY'` ... `PY` ... `)"`,
- * four of them in `dynamodb-globaltable/verify.sh`): its body is blanked
- * from there and the join resumes after the terminator. The first cut
- * joined first and looked for the opener afterwards, so the body was
- * swallowed into the statement and the terminator search ran past it to the
- * NEXT same-named terminator, blanking 53 lines of real code in that file
- * (second review round). A `<<` that is part of a here-string (`<<<`) is
- * not a heredoc, and a heredoc whose terminator never comes is not skipped
- * either: both used to blank the rest of the file, which made the fence
- * silently inert from that line on. Trailing comments stay: the banned
- * shape cannot sit inside one without also being code on that line, and a
- * quote-aware stripper is more machinery than the question needs.
- */
 function codeLines(content: string): Array<{ line: number; text: string }> {
   const raw = content.split('\n');
   const out: Array<{ line: number; text: string }> = [];
   const continues = (text: string) =>
     /(\\|\||&&)\s*$/.test(text) || openSubstitutions(text) > 0;
-  // Blank a heredoc body opened on physical line `at`; returns the index of
-  // the terminator line (also blanked), or `at` when there is no terminator.
   const skipHeredoc = (at: number): number => {
     const here = HEREDOC_OPENER.exec(raw[at]!);
     if (!here) return at;
@@ -231,12 +152,6 @@ function codeLines(content: string): Array<{ line: number; text: string }> {
   return out.sort((x, y) => x.line - y.line);
 }
 
-/**
- * Every `$( ... )` body on the line, parentheses balanced, nested
- * substitutions masked so an inner capture's redirections are never read as
- * the outer one's (each nested body is returned as its own entry). Newlines
- * inside a joined statement are ordinary whitespace here.
- */
 function substitutionBodies(text: string): string[] {
   const bodies: string[] = [];
   for (let i = 0; i < text.length - 1; i++) {
@@ -270,13 +185,6 @@ function substitutionBodies(text: string): string[] {
   return bodies;
 }
 
-/**
- * stderr to /dev/null, then (through any number of stages) a pipe into a line
- * picker, with NO `||` fallback after it. A fallback (`... | head -1 || true`)
- * hands the caller an explicit empty value to check -- issue #1120's class,
- * judged there -- so the assignment cannot abort and the diagnostic is the
- * caller's own check.
- */
 const ABORT_SHAPE = /(?:2>\s*\/dev\/null|&>\s*\/dev\/null|2>&1\s*>\s*\/dev\/null)[\s\S]*?\|\s*(?:tail|head)\b(?![\s\S]*\|\|)/;
 
 function classifyCaptureShape(content: string): CaptureShapeClassification {
@@ -287,14 +195,9 @@ function classifyCaptureShape(content: string): CaptureShapeClassification {
     for (const body of substitutionBodies(text)) {
       if (ABORT_SHAPE.test(body)) abortShapedCaptures.push({ line, body });
     }
-    // Command position only: start of line, after `$(`, or after a
-    // separator, with optional env-assignment prefixes -- `echo "... capture
-    // ..."` is prose (two fixtures say the word in a banner).
     if (/(?:^|\$\(|[;|&]\s*)\s*(?:[A-Z0-9_]+=\S+\s+)*capture\s+\S/.test(text)) callsCapture = true;
   }
   return {
-    // `set -euo pipefail`, `set -o pipefail`, `set -e -o pipefail`,
-    // `set -o errexit -o pipefail`: any `set` line whose `-o` names pipefail.
     setsPipefail: lines.some(({ text }) => /^\s*set\s+(?:-[a-zA-Z]*o|.*\s-o)\s+pipefail\b/.test(text)),
     abortShapedCaptures,
     definesCapture: /^capture\(\)\s*\{/m.test(content),
@@ -336,8 +239,6 @@ describe('classifyCaptureShape', () => {
     ['an open $( at the line end', 'R=$(\n  ${CDKL} invoke Fn 2>/dev/null | tail -1\n)'],
     ['a comment line inside the open substitution', 'R=$(${CDKL} invoke Fn 2>/dev/null |\n  # pick the response\n  tail -1)'],
   ])('flags a statement wrapped WITHOUT a backslash, at its first line: %s', (_label, stmt) => {
-    // The first cut joined backslash continuations only; a wrapped `|` or an
-    // open `$(` hid the shape entirely (review of go-to-k/cdkd#3133 (the cdkd twin)).
     const c = classifyCaptureShape(`${PIPEFAIL}${stmt}\necho after\n`);
     expect(c.abortShapedCaptures.map((f) => f.line)).toEqual([3]);
   });
@@ -347,26 +248,18 @@ describe('classifyCaptureShape', () => {
     ['||', '[ -n "$X" ] ||\n  R=$(x 2>/dev/null | tail -1)\n'],
     ['|', 'printf x |\n  R=$(x 2>/dev/null | tail -1)\n'],
   ])('attributes a statement joined after a `%s`-ending line to that line, not the next', (_op, body) => {
-    // The `|` / `&&` / `||` arm of the join is observable only through the
-    // line number: the open-`$(` arm already joins a wrapped pipe by itself.
+    // Assert the line number: the open-`$(` arm already joins a wrapped pipe, so only the line
+    // exposes this arm.
     const c = classifyCaptureShape(`${PIPEFAIL}${body}`);
     expect(c.abortShapedCaptures.map((f) => f.line)).toEqual([3]);
   });
 
   it('a heredoc opened on a CONTINUATION line inside an open $( is blanked where it starts', () => {
-    // The opener sits on the second physical line of the statement, so only
-    // the `skipHeredoc` call inside the join loop can see it; with that call
-    // gone the body is joined into the statement and its shape misreported.
     const body = ['V="$(', "  python3 - <<'PY'", 'ls 2>/dev/null | tail -1', 'PY', ')"', 'R=$(x 2>/dev/null | tail -1)', ''].join('\n');
     expect(classifyCaptureShape(`${PIPEFAIL}${body}`).abortShapedCaptures.map((f) => f.line)).toEqual([8]);
   });
 
   it('a heredoc opened inside an open $( is blanked in place and the join resumes after its terminator', () => {
-    // Second review round: joining first and looking for the opener
-    // afterwards swallowed the body into the statement, and the terminator
-    // search then ran to the NEXT same-named terminator -- 53 real lines of
-    // dynamodb-globaltable/verify.sh went inert. Both directions pinned: the
-    // real statement after the block is seen, the body's own shape is not.
     const body = [
       `V="$(python3 - <<'PY'`,
       'print(1)',
@@ -419,21 +312,16 @@ describe('classifyCaptureShape', () => {
     ['a bare-word here-string', 'read -r x <<< foo\nR=$(x 2>/dev/null | tail -1)\n'],
     ['a quoted here-string', "read -r x <<< 'foo'\nR=$(x 2>/dev/null | tail -1)\n"],
     ['a heredoc whose terminator never comes', 'echo "<<EOF"\nR=$(x 2>/dev/null | tail -1)\n'],
-    // The here-string's word DOES appear later as a standalone line, so the
-    // unterminated-heredoc guard cannot rescue this one: only the `<<<`
-    // exclusion keeps line 4 visible (second review round).
+    // The word must reappear on its own line, or the unterminated-heredoc guard hides a broken
+    // `<<<` exclusion.
     ['a here-string whose word later closes a would-be heredoc', 'for w in a; do\n  read -r x <<< done\n  R=$(x 2>/dev/null | tail -1)\ndone\n'],
   ])('does not blank the rest of the file after %s', (_label, body) => {
-    // Both shapes used to open a heredoc that never closed, so every later
-    // line was data and the fence was silently inert from there on.
     const c = classifyCaptureShape(`${PIPEFAIL}${body}`);
     const expected = body.split('\n').findIndex((l) => l.includes('2>/dev/null')) + 3;
     expect(c.abortShapedCaptures.map((f) => f.line)).toEqual([expected]);
   });
 
   it('attributes a nested substitution\'s redirections to the inner body only', () => {
-    // The outer `$( ... )` carries no silenced stderr of its own; the inner
-    // one does and is the one flagged.
     const c = classifyCaptureShape(`${PIPEFAIL}R=$(echo "$(x 2>/dev/null | tail -1)" | tr a b)\n`);
     expect(c.abortShapedCaptures).toHaveLength(1);
     expect(c.abortShapedCaptures[0]!.body).toBe('x 2>/dev/null | tail -1');
@@ -455,7 +343,6 @@ describe('classifyCaptureShape', () => {
     expect(c.definesCapture).toBe(true);
     expect(c.hasCanonicalCaptureBlock).toBe(true);
     expect(c.callsCapture).toBe(true);
-    // A one-character drift in the helper is a different helper.
     const drifted = CANONICAL_CAPTURE.replace('tail -20', 'tail -10');
     const d = classifyCaptureShape(`${PIPEFAIL}${drifted}R=$(capture true)\n`);
     expect(d.definesCapture).toBe(true);
@@ -478,8 +365,6 @@ describe('classifyCaptureShape', () => {
 describe('codeLines / substitutionBodies', () => {
   it('keeps the physical line count while blanking comments and heredoc bodies', () => {
     const lines = codeLines('a\n# c\ncat <<EOF\nbody\nEOF\nb \\\n  c\nd\n');
-    // Body AND terminator lines are kept as blanks, so every physical line
-    // but a joined continuation has an entry and the numbering stays honest.
     expect(lines.map((l) => [l.line, l.text])).toEqual([
       [1, 'a'],
       [2, ''],
@@ -503,9 +388,6 @@ describe('tree-wide (issue #733)', () => {
   const fixtures = readFixtures();
 
   it('sees the corpus (coverage floors)', () => {
-    // 58 fixtures carried a verify.sh at the sweep, every one setting
-    // pipefail. A scanner that parsed nothing would report zero violations
-    // just the same.
     expect(fixtures.length).toBeGreaterThanOrEqual(55);
     expect(fixtures.filter((f) => f.setsPipefail).length).toBeGreaterThanOrEqual(55);
   });
@@ -535,16 +417,11 @@ describe('tree-wide (issue #733)', () => {
     const byName = new Map(fixtures.map((f) => [f.name, f.content]));
     expect(byName.get('local-invoke-agentcore')!.includes(CANONICAL_CAPTURE_ALL)).toBe(true);
     expect(byName.get('local-invoke-assume-role')!.includes(CANONICAL_INVOKE_CAPTURE)).toBe(true);
-    // The contract itself, on all three: a non-zero exit logs the last stdout
-    // line and returns BEFORE any stdout is emitted.
     for (const block of [CANONICAL_CAPTURE, CANONICAL_CAPTURE_ALL, CANONICAL_INVOKE_CAPTURE]) {
       expect(block).toContain('[verify] last stdout line:');
-      // `indexOf` alone would be -1 without the `return` and still "less
-      // than" -- the presence check first keeps the ordering check honest.
       expect(block).toContain('return 0');
       expect(block.indexOf('return 0')).toBeLessThan(block.lastIndexOf("printf '%s"));
     }
-    // Nothing else in the tree defines a capture-like helper without the fence knowing.
     const others = fixtures
       .flatMap((f) => [...f.content.matchAll(CAPTURE_LIKE_DEFINITION)].map((m) => `${f.name}:${m[1]}`))
       .filter((x) => !/:(capture|capture_all|invoke_capture)$/.test(x));
@@ -557,10 +434,6 @@ describe('tree-wide (issue #733)', () => {
   });
 
   it('no heredoc opener line ends in a continuation (the scanner\'s stated assumption)', () => {
-    // `cat <<EOF \` puts the body after the LOGICAL line in bash; the scanner
-    // blanks from the physical opener line and would then join the line after
-    // the terminator. Zero such lines in the corpus (round-3 review); this
-    // pins the assumption rather than modelling the case.
     const offenders = fixtures.flatMap((f) =>
       f.content
         .split('\n')
@@ -572,16 +445,11 @@ describe('tree-wide (issue #733)', () => {
   });
 
   it('every EXIT trap re-armed after CDKL_STDERR is created still removes it (the trap-held file has no per-call rm)', () => {
-    // The fixtures rebuild `trap 'rm -f ...' EXIT` cumulatively (7 times in
-    // local-invoke, 8 in agentcore); one re-arm that drops the name leaks a
-    // file per run, and the helper's byte-identity cannot see it.
     const offenders: string[] = [];
     for (const f of fixtures.filter((x) => x.definesCapture || /invoke_capture\(\)/.test(x.content))) {
       const lines = f.content.split('\n');
       const created = lines.findIndex((l) => /^\s*CDKL_STDERR="\$\(mktemp\)"/.test(l));
       expect(created, `${f.name}: CDKL_STDERR is never created`).toBeGreaterThanOrEqual(0);
-      // Both function shapes: multi-line `name() {` ... `}` and the one-line
-      // `name() { ...; }` that `local-list` / `local-studio` write.
       const removers = new Set(
         [...f.content.matchAll(/^([A-Za-z_][A-Za-z0-9_]*)\(\)\s*\{([^\n]*\}\s*$|\n[\s\S]*?\n\})/gm)]
           .filter((m) => /rm -f[^\n]*\$\{CDKL_STDERR\}/.test(m[2]!))
@@ -594,8 +462,6 @@ describe('tree-wide (issue #733)', () => {
         const ok = /\$\{CDKL_STDERR\}/.test(l) || [...removers].some((fn) => new RegExp(`\\b${fn}\\b`).test(l));
         if (!ok) offenders.push(`${f.name}/verify.sh:${k + 1}: ${l.trim()}`);
       });
-      // A fixture that never arms an EXIT trap after the mktemp leaks the
-      // file every run and would otherwise pass this check vacuously.
       if (armed === 0) offenders.push(`${f.name}/verify.sh: no EXIT trap armed after CDKL_STDERR is created`);
     }
     expect(offenders).toEqual([]);
@@ -645,10 +511,7 @@ describe('real-code probes (issue #733)', () => {
 });
 
 describe('bash behavior (the convention itself, not the scanner)', () => {
-  // A stub CLI: prints one stdout line, one stderr line, exits 7.
   const STUB = 'stub() { echo "partial"; echo "boom: the real cause" >&2; return 7; }\n';
-  // The helper's stderr file is trap-held by the fixture; the harness plays
-  // that role.
   const PRELUDE = 'CDKL_STDERR="$(mktemp)"\ntrap \'rm -f "${CDKL_STDERR}"\' EXIT\n';
 
   function runScript(body: string) {
@@ -695,7 +558,6 @@ describe('bash behavior (the convention itself, not the scanner)', () => {
     expect(all.stderr).toContain('last stdout line: partial');
     const ok = runScript(`${CANONICAL_CAPTURE_ALL}two() { echo one; echo two; }\nR=$(capture_all two)\necho "got: [$R]"\n`);
     expect(ok.stdout).toContain('got: [one\ntwo]');
-    // invoke_capture prefixes the CLI itself; give it a stub CLI.
     const inv = runScript(`CLI=stubcli\nstubcli() { shift; stub; }\n${CANONICAL_INVOKE_CAPTURE}R=$(invoke_capture Fn)\necho "got: [$R]"\n`);
     expect(inv.stdout).toContain('got: []');
     expect(inv.stderr).toContain('cdkl invoke exited 7');

@@ -1,26 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-api-http-proxy integ test (issue #250, gap G2)
-#
-# Exercises `cdkl start-api`'s REST v1 HTTP_PROXY happy path end-to-end.
-# Boots a local mock HTTP server on 127.0.0.1:18091 that echoes the
-# request method + path + headers + body. The fixture stack declares
-# `ANY /echo` as an HTTP_PROXY integration to that URL.
-#
-# Phases:
-#   1. GET /echo with `X-Integ-Trace: hello-G2`. Assert 200 +
-#      response body contains the echoed method (`GET`), path
-#      (`/echo`), AND the trace header value — proving header
-#      pass-through to the upstream.
-#   2. POST /echo with a JSON payload. Assert 200 + response body
-#      contains the echoed payload — proving body pass-through.
-#
-# Run via `/run-integ local-start-api-http-proxy` (recommended) or:
-#
-#     bash tests/integration/local-start-api-http-proxy/verify.sh
-#
-# Requires Docker (for the Lambda RIE base image cdkl pulls during
-# start-api boot, even though no Lambda is invoked in this fixture —
-# start-api still preheats the base image).
 
 set -euo pipefail
 
@@ -80,8 +58,6 @@ if [[ ! -d node_modules ]]; then
   vp install --prefer-offline
 fi
 
-# Start the mock upstream first so cdkl HTTP_PROXY dispatches reach
-# a live listener.
 echo "==> Starting mock upstream on ${MOCK_URL}"
 node mock-upstream.mjs "${MOCK_PORT}" >"${MOCK_LOG}" 2>&1 &
 MOCK_PID=$!
@@ -129,9 +105,6 @@ if ! grep -q "Server listening" "${LOG_FILE}"; then
   exit 1
 fi
 
-# -----------------------------------------------------------------------
-# PHASE 1 — GET /echo with X-Integ-Trace header.
-# -----------------------------------------------------------------------
 echo ""
 echo "==> Phase 1: GET /echo with trace header"
 RESP_FILE="$(mktemp)"
@@ -161,9 +134,6 @@ if ! echo "${BODY}" | grep -q '"traceHeader":"hello-G2"'; then
 fi
 echo "    [GET /echo: method + path + header pass-through] OK"
 
-# -----------------------------------------------------------------------
-# PHASE 2 — POST /echo with JSON body.
-# -----------------------------------------------------------------------
 echo ""
 echo "==> Phase 2: POST /echo with JSON body"
 RESP_FILE="$(mktemp)"
@@ -185,8 +155,7 @@ if ! echo "${BODY}" | grep -q '"method":"POST"'; then
   echo "FAIL: response body did not echo method=POST"
   exit 1
 fi
-# The mock embeds the request body verbatim as a string under
-# `"body":"..."`. Look for the original JSON payload substring.
+# The mock embeds the request body as a string, so match substrings rather than the raw JSON.
 if ! echo "${BODY}" | grep -q 'hello' || ! echo "${BODY}" | grep -q 'world'; then
   echo "FAIL: response body did not forward the POST request body (body pass-through broken)"
   exit 1

@@ -1,30 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-alb-weighted integ test (issue #250, gap G5)
-#
-# Exercises `cdkl start-alb`'s weighted forward distribution.
-# Listener default action is a `forward` with two TargetGroups[]:
-# `blue` at weight 60, `green` at weight 40. Two DesiredCount=1 ECS
-# services back them; each replies with its role tag (`blue` /
-# `green`).
-#
-# verify.sh:
-#   1. Boots `cdkl start-alb` against the fixture.
-#   2. Waits for the front-door + both replicas to come up
-#      (initial poll: `curl /` until we've seen BOTH roles at least
-#      once, so the assertion phase starts with both replicas in
-#      the pool).
-#   3. Sends 100 GETs in a sequential loop and counts the
-#      `blue` / `green` responses.
-#   4. Asserts the split is within +/- 10 of the 60/40 target
-#      (`50 <= blue <= 70`, `30 <= green <= 50`). The window is
-#      wider than the binomial 1-sigma (~5) so the test isn't flaky
-#      on a fair PRNG, but tight enough to catch a broken
-#      implementation (always-pick-first / 50/50 / 100/0).
-#   5. Clean teardown.
-#
-# Run via `/run-integ local-start-alb-weighted` (recommended) or:
-#
-#     bash tests/integration/local-start-alb-weighted/verify.sh
 
 set -euo pipefail
 
@@ -97,10 +71,7 @@ if [[ "${BOOTED}" -ne 1 ]]; then
   exit 1
 fi
 
-# Wait until BOTH replicas have answered at least once. Without this
-# step the first ~20 requests can land before the slower replica is
-# fully ready, biasing the count in a way that has nothing to do with
-# the weighted-pick implementation.
+# Warm up until both replicas answer, or early requests skew the weighted count.
 echo "==> Waiting for both replicas to serve at least once (warmup)"
 SEEN_BLUE=0
 SEEN_GREEN=0
@@ -129,9 +100,6 @@ if [[ "${WARMUP_OK}" -ne 1 ]]; then
 fi
 echo "    [warmup: blue + green both serving] OK"
 
-# -----------------------------------------------------------------------
-# 100-sample weighted-distribution count.
-# -----------------------------------------------------------------------
 echo ""
 echo "==> Sending 100 GETs and counting blue/green responses"
 TOTAL=100
@@ -159,11 +127,6 @@ if [[ "$((BLUE + GREEN))" -ne "${TOTAL}" ]]; then
   exit 1
 fi
 
-# +/-10 window around the 60/40 target. Wide enough that a fair 60/40
-# PRNG passes comfortably (binomial 1-sigma is ~5), tight enough to
-# catch a broken implementation. Stricter check: each tail must hit
-# at least 1 (catches "always-pick-first" / 100/0 regressions even
-# if the warmup just-happened-to see both once).
 EXPECTED_BLUE=60
 EXPECTED_GREEN=40
 TOL=10
@@ -182,9 +145,6 @@ if [[ "${GREEN}" -lt "${GREEN_LO}" || "${GREEN}" -gt "${GREEN_HI}" ]]; then
 fi
 echo "    [blue/green split within +/-${TOL} of 60/40] OK"
 
-# -----------------------------------------------------------------------
-# Teardown
-# -----------------------------------------------------------------------
 echo ""
 echo "==> SIGTERM cdk-local + assert clean teardown"
 kill -TERM "${CDKL_PID}"

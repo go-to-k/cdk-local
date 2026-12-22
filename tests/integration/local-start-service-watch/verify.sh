@@ -1,39 +1,8 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-service-watch integ test
-# (Phase 1 of issue #214 — single-replica rebuild-on-change)
-#
-# Exercises `cdkl start-service --watch` end-to-end against real Docker.
-# Deploys nothing.
-#
-# What it proves:
-#   1. Editing the CDK app's asset SOURCE (webapp/server.sh) re-synths,
-#      rebuilds the asset image, and replaces the single replica — the
-#      served response changes from v1 to v2 without a `^C` / re-launch.
-#   2. Loop-safety: the reload's own re-synth writes into cdk.out/ do
-#      NOT re-trigger the watcher. Exactly ONE reload fires per source
-#      edit.
-#   3. cdk.json `watch.exclude` is honored: touching an excluded path
-#      (a *.md file) triggers no reload.
-#   4. Clean teardown on SIGTERM (exit 143): no leftover cdkl-* containers /
-#      networks after the emulator exits.
-#
-# Run via `/run-integ local-start-service-watch` (recommended) or
-# directly:
-#
-#     bash tests/integration/local-start-service-watch/verify.sh
-#
-# Requires Docker.
 
 set -euo pipefail
 
-# --- built-image cleanup (issue #603) ---------------------------------------
-# Sourced BEFORE the `cd` below, matching the idiom the other _lib consumers
-# use: `${BASH_SOURCE[0]}` holds the path this script was INVOKED with, so it
-# stops resolving the moment the cwd changes.
-# Namespace(s) for this fixture: the replicas run a `ContainerImage.fromAsset` image (one at boot, one per watcher rebuild).
-# The snapshot/delta primitive is shared because it DELETES images on a daemon
-# other lanes share; see tests/integration/_lib/image-cleanup.sh for why it is
-# not copied per fixture and what it deliberately fails closed on.
+# Source before the `cd`: `${BASH_SOURCE[0]}` is relative to the invocation cwd.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/image-cleanup.sh"
 
 cd "$(dirname "$0")"
@@ -67,8 +36,6 @@ term_server() {
 }
 
 restore_source() {
-  # Put the committed v1 source back so the working tree is unchanged
-  # whether the test passed, failed, or was interrupted mid-edit.
   if [[ -f "${SERVER_SH_BACKUP}" ]]; then
     cp "${SERVER_SH_BACKUP}" "${SERVER_SH}"
     rm -f "${SERVER_SH_BACKUP}"
@@ -84,13 +51,11 @@ cleanup() {
   docker network ls --filter "name=cdkl-" --format '{{.ID}}' \
     | xargs -r docker network rm >/dev/null 2>&1 || true
   rm -f "${LOG_FILE}"
-  # LAST: `docker image rm` is unforced, so it must run after the container
-  # sweep above has released the tags.
+  # Must run after the container sweep: `docker image rm` is unforced.
   integ_image_cleanup_run
 }
 trap cleanup EXIT INT TERM
 
-# Pre-test orphan sweep — a failed previous run can leak cdkl-* state.
 echo "==> Pre-test orphan sweep"
 docker ps -a --filter "name=cdkl-" --format '{{.ID}}' \
   | xargs -r docker rm -f >/dev/null 2>&1 || true
@@ -100,15 +65,8 @@ docker network ls --filter "name=cdkl-" --format '{{.ID}}' \
 echo "==> Verifying Docker is available"
 docker version --format '{{.Server.Version}}' >/dev/null
 
-# Snapshot AFTER the daemon check, so a docker-down run fails at the friendly
-# step above and the `[ -f ]` guard makes the cleanup a no-op.
-#
-# The `docker pull`s below run AFTER this snapshot, which looks unsafe and is
-# not: they pull `amazon/...` and `public.ecr.aws/...` base images, none of
-# which can match this fixture's `cdkl-*` reference filter, so they cannot
-# enter the delta. If you ever widen the filter or add a pull INTO the
-# namespace, move it above this line -- otherwise the cleanup would delete a
-# shared base image that other fixtures and other lanes depend on.
+# Snapshot after the daemon check. A pull matching `cdkl-*` must precede it, or cleanup deletes a
+# shared image.
 integ_image_cleanup_init 'cdkl-run-task-*'
 
 echo "==> Pulling fixture images"
@@ -165,7 +123,6 @@ if [[ "${BOOTED}" -ne 1 ]]; then
   exit 1
 fi
 
-# The boot line must name source-tree watching (not cdk.out watching).
 if ! grep -q "for source changes" "${LOG_FILE}"; then
   echo "FAIL: startup did not announce source-tree watching"
   cat "${LOG_FILE}"
@@ -174,9 +131,6 @@ fi
 
 URL="http://127.0.0.1:${HOST_PORT}/"
 
-# Poll a URL until the response body contains a needle, or fail. busybox
-# httpd is fork-per-request but the first request after replica boot
-# races docker's port mapping — retry generously.
 curl_until() {
   local label="$1" url="$2" needle="$3" tries="$4"
   local response=""
@@ -254,9 +208,7 @@ echo "    [reload complete] OK"
 echo "==> Asserting the service now serves v2 (re-synth + asset rebuild + replica swap)"
 curl_until "GET / (v2)" "${URL}" '^v2$' 60
 
-# Loop-safety: the reload re-synths INTO cdk.out/, which is excluded from
-# the watch. Those writes must NOT re-trigger the watcher. Give any
-# runaway loop a few seconds to manifest, then assert exactly one reload.
+# The wait gives a runaway reload loop time to show up.
 echo "==> Asserting loop-safety (re-synth writes do not re-trigger the watcher)"
 sleep 4
 RELOADS_AFTER_EDIT="$(reload_count)"
@@ -268,8 +220,6 @@ if [[ "${RELOADS_AFTER_EDIT}" != "1" ]]; then
 fi
 echo "    [loop-safe: exactly 1 reload] OK"
 
-# Excluded path: cdk.json watch.exclude lists *.md. Writing one must NOT
-# trigger a reload.
 echo "==> Asserting watch.exclude is honored (*.md write triggers no reload)"
 echo "excluded change at $(date)" >"${PROBE_EXCLUDED}"
 sleep 3
@@ -301,7 +251,6 @@ if [[ "${EXITED}" -ne 1 ]]; then
   kill -KILL "${CDKL_PID}" 2>/dev/null || true
   exit 1
 fi
-# Issue #893: a SIGTERM stop exits with the shell-convention 143.
 CDKL_RC=0
 wait "${CDKL_PID}" 2>/dev/null || CDKL_RC=$?
 CDKL_PID=""

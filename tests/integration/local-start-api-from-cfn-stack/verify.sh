@@ -1,43 +1,9 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation for `cdkl start-api --from-cfn-stack`.
-#
-# Why this exists: the originally-reported bug was on `start-api` — an
-# env var set to `Fn::GetAtt <SiblingFn>.Arn` warn-and-dropped under
-# `--from-cfn-stack` because `ListStackResources` returns physical IDs
-# only (no attributes). This integ deploys a fixture stack via the
-# upstream `cdk deploy` (CloudFormation, not a host CLI), starts the
-# Function-URL-fronted echo Lambda locally with `cdkl start-api`, and
-# asserts BOTH:
-#   - existing behavior: TABLE_NAME (Ref) substitutes, STATIC_VALUE
-#     (literal) passes through, and the baseline (no flag) drops both
-#     intrinsics.
-#   - new behavior: SIBLING_ARN (Fn::GetAtt .Arn) is recovered from the
-#     deployed function's already-resolved Environment.Variables.
-#
-# Steps:
-#   1. install + build cdk-local (root) + docker pull
-#   2. cdk deploy CdkLocalStartApiFromCfnStackFixture-<lane> (upstream CDK CLI)
-#   3. read deployed table name + sibling ARN from AWS
-#   4. baseline: cdkl start-api (no flag) — assert TABLE_NAME / SIBLING_ARN
-#      come through as "unset" (intrinsic-valued, default warn-and-drop).
-#   5. cdkl start-api --from-cfn-stack — assert TABLE_NAME is the deployed
-#      table name and SIBLING_ARN is the deployed sibling ARN.
-#   6. cdk destroy --force
-#
-# Run via `/run-integ local-start-api-from-cfn-stack` (recommended) or:
-#
-#     bash tests/integration/local-start-api-from-cfn-stack/verify.sh
-#
-# Requires Docker AND AWS credentials with deploy permissions. Also
-# requires the global `cdk` (aws-cdk) CLI on $PATH.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique stack name (issue #582): every AWS-deploying fixture used to
-# hard-code ONE name, so two worktree lanes shared one CloudFormation stack.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdkLocalStartApiFromCfnStackFixture)"
 IMAGE="public.ecr.aws/lambda/nodejs:20"
@@ -46,9 +12,9 @@ CONTAINER_HOST="127.0.0.1"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 TEST_DIR="${REPO_ROOT}/tests/integration/local-start-api-from-cfn-stack"
 CLI="node ${REPO_ROOT}/dist/cli.js"
-# issue #784: the stack's secret password (kept in sync with the stack).
+# Keep in sync with the stack's secret password.
 DYNREF_SECRET_PASSWORD="dynref-api-pw-3b81d0"
-# A NoEcho template parameter's default (kept in sync with the stack).
+# Keep in sync with the stack's NoEcho parameter default.
 NOECHO_PW_VALUE="noecho-api-pw-8e40c2"
 SECRET_ARN=""
 
@@ -69,8 +35,6 @@ docker pull "${IMAGE}"
 LOG_FILE="$(mktemp)"
 SERVER_PID=""
 
-# Stop the running start-api server (if any) between the baseline and
-# --from-cfn-stack passes, and on exit. SIGTERM -> 60s grace -> SIGKILL.
 stop_server() {
   if [[ -n "${SERVER_PID:-}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
     kill -TERM "${SERVER_PID}" 2>/dev/null || true
@@ -85,15 +49,11 @@ stop_server() {
   SERVER_PID=""
 }
 
-# Gate the stack cleanup on a "we created the stack" sentinel so the EXIT
-# trap never destroys a pre-existing same-named stack found by the
-# pre-flight scan.
+# Destroy only a stack this run created, never a pre-existing same-named one.
 WE_CREATED_STACK=0
 cleanup() {
   rc=$?
   stop_server
-  # Defense-in-depth: kill every cdkl-* container regardless of how the
-  # server cleaned up (catches a server that crashed before dispose()).
   ORPHANS=$(docker ps --filter "name=cdkl-" --format "{{.ID}}" 2>/dev/null || true)
   if [[ -n "${ORPHANS}" ]]; then
     echo "[verify] cleaning up orphan containers"
@@ -104,8 +64,7 @@ cleanup() {
     (cd "${TEST_DIR}" && cdk destroy "${STACK}" --force --region "${REGION}" \
       --no-version-reporting --no-asset-metadata --no-path-metadata) || true
   fi
-  # issue #784: a stack-deleted secret may linger in its recovery window;
-  # purge it so no secret outlives the run. Best-effort, idempotent.
+  # A stack-deleted secret may linger in its recovery window, so force-purge it.
   if [ -n "${SECRET_ARN}" ]; then
     aws secretsmanager delete-secret --secret-id "${SECRET_ARN}" \
       --force-delete-without-recovery --region "${REGION}" >/dev/null 2>&1 || true
@@ -123,9 +82,7 @@ if aws cloudformation describe-stacks --stack-name "${STACK}" --region "${REGION
 fi
 
 echo "[verify] step 3: cdk deploy (upstream CDK CLI)"
-# Set the sentinel BEFORE `cdk deploy`: pre-flight verified the namespace
-# is clean, so once we issue the deploy we OWN it (cdk destroy is a no-op
-# on stacks that never reached AWS).
+# Set the sentinel before `cdk deploy` so a partial deploy is still destroyed.
 WE_CREATED_STACK=1
 cdk deploy "${STACK}" \
   --require-approval never \
@@ -134,7 +91,7 @@ cdk deploy "${STACK}" \
   --no-path-metadata \
   --region "${REGION}"
 echo "[verify] step 3 ok: cdk deploy completed"
-# Record the secret ARN at once, so every later failure can purge it.
+# Record the secret ARN at once so any later failure can still purge it.
 SECRET_ARN=$(aws cloudformation describe-stack-resources \
   --stack-name "${STACK}" \
   --region "${REGION}" \
@@ -177,9 +134,6 @@ if [ -z "${DEPLOYED_SIBLING_ARN}" ] || [ "${DEPLOYED_SIBLING_ARN}" = "None" ]; t
   exit 1
 fi
 
-# Start `cdkl start-api` with the given extra args, wait for the Function
-# URL server to bind, and echo its port on stdout. The server PID lands
-# in the global SERVER_PID so stop_server / cleanup can reap it.
 start_server_and_get_port() {
   : >"${LOG_FILE}"
   # shellcheck disable=SC2086
@@ -196,7 +150,6 @@ start_server_and_get_port() {
       ready=1
       break
     fi
-    # Bail early if the server died.
     kill -0 "${SERVER_PID}" 2>/dev/null || break
     sleep 0.5
   done
@@ -209,7 +162,6 @@ start_server_and_get_port() {
     | sed -E 's|.*://[^:]+:([0-9]+).*|\1|' | head -1
 }
 
-# curl the Function URL server (serves any path) with a cold-boot retry.
 curl_echo() {
   local port="$1"
   local response=""
@@ -253,25 +205,19 @@ RESULT_FROM_CFN=$(curl_echo "${PORT_FROM_CFN}")
 echo "[verify]   response: ${RESULT_FROM_CFN}"
 SERVER_LOG="$(cat "${LOG_FILE}")"
 stop_server
-# issue #784: the same-stack secretsmanager reference reaches the container
-# resolved; cdkl's own --verbose output (docker run argv included) carries
-# neither the plaintext nor the token's resolution, only the debug marker.
 echo "${RESULT_FROM_CFN}" | grep -q "\"dynrefSecret\":\"${DYNREF_SECRET_PASSWORD}\"" || {
   echo "[verify] FAIL: expected DYNREF_SECRET resolved to the secret's password (issue #784), got: ${RESULT_FROM_CFN}"; exit 1;
 }
 echo "${SERVER_LOG}" | grep -q 'Resolved secretsmanager dynamic reference' || {
   echo "[verify] FAIL: expected the debug line recording the secretsmanager resolution (positive control)"; exit 1;
 }
-# Positive control for the argv negative below: the `docker run` debug line
-# is in the log, carrying DYNREF_SECRET in the value-less `-e KEY` form.
+# Positive control: without this debug line, the argv negative check below proves nothing.
 DOCKER_RUN_LINE=$(echo "${SERVER_LOG}" | grep -E '(^| )run .* -e ' | grep -- '-e DYNREF_SECRET' | head -1)
 echo "${DOCKER_RUN_LINE}" | grep -qE -- '-e DYNREF_SECRET( |$)' || {
   echo "[verify] FAIL: no 'docker run' debug line with a value-less '-e DYNREF_SECRET' in the --verbose log (issue #784)"
   echo "${SERVER_LOG}" | tail -20
   exit 1
 }
-# issue #784: a deployed-env fill whose template value MAY be a secret (a Ref
-# to a NoEcho parameter) reaches the container value-less, never inline.
 echo "${RESULT_FROM_CFN}" | grep -q "\"noechoPw\":\"${NOECHO_PW_VALUE}\"" || {
   echo "[verify] FAIL: expected NOECHO_PW filled from the deployed env, got: ${RESULT_FROM_CFN}"; exit 1;
 }
@@ -281,9 +227,8 @@ echo "${DOCKER_RUN_LINE}" | grep -qE -- '-e NOECHO_PW( |$)' || {
 if echo "${SERVER_LOG}" | grep -qE "NOECHO_PW=|${NOECHO_PW_VALUE}"; then
   echo "[verify] FAIL: the NoEcho-backed fill appears in cdkl's own --verbose output (issue #784)"; exit 1;
 fi
-# issue #784: a deployed-env fill whose template value cannot be a secret
-# (the GetAtt-recovered SIBLING_ARN) stays inline as configuration. The debug
-# line masks every -e value, so the inline FORM reads `-e "SIBLING_ARN=***"` (shell-quoted).
+# The debug line masks every -e value, so an inline value reads `SIBLING_ARN=***`, possibly
+# shell-quoted.
 echo "${DOCKER_RUN_LINE}" | grep -qE -- '-e "?SIBLING_ARN=\*\*\*"?( |$)' || {
   echo "[verify] FAIL: expected the GetAtt fill inline as -e SIBLING_ARN=<value> (masked on the debug line as ***; the value itself is asserted on the function response): ${DOCKER_RUN_LINE}"
   exit 1

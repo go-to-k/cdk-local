@@ -1,37 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-alb-redirect integ test (issue #250, gap G4)
-#
-# Exercises `cdkl start-alb`'s redirect-action path end-to-end. The
-# fixture stack declares an HTTP:80 listener whose DEFAULT action is
-# a redirect to:
-#
-#   Protocol   = HTTPS
-#   Host       = redirected.cdklocal.test
-#   Port       = 443
-#   Path       = /relocated/#{path}
-#   StatusCode = HTTP_302
-#
-# `#{path}` is ALB's placeholder for the original request path (sans
-# leading slash); cdk-local's front-door substitutes it.
-#
-# The default port 443 + protocol HTTPS triggers cdk-local's
-# `isDefaultPort` branch (omits the port from the resolved Location),
-# matching real ALB behavior.
-#
-# Phases:
-#   1. `GET /foo/bar` -> 302 +
-#      `Location: https://redirected.cdklocal.test/relocated/foo/bar`.
-#   2. `GET /baz` -> 302 +
-#      `Location: https://redirected.cdklocal.test/relocated/baz`.
-#      Two different paths confirm `#{path}` is per-request, not
-#      cached / interned.
-#   3. Clean teardown — no leftover Docker containers / networks
-#      (the fixture has no ECS service so the only thing to clean
-#      is the front-door socket).
-#
-# Run via `/run-integ local-start-alb-redirect` (recommended) or:
-#
-#     bash tests/integration/local-start-alb-redirect/verify.sh
 
 set -euo pipefail
 
@@ -62,9 +29,6 @@ echo "==> Pre-test orphan sweep"
 cleanup
 
 echo "==> Verifying Docker is available"
-# The redirect fixture has no ECS service, but start-alb's emulator
-# still wants Docker available for sidecar setup paths. Surface a
-# clear error if Docker isn't running.
 docker version --format '{{.Server.Version}}' >/dev/null
 
 echo "==> Installing fixture deps"
@@ -109,24 +73,16 @@ if ! grep -q "ALB front-door: http://127.0.0.1:${LB_HOST_PORT}" "${OUT_FILE}"; t
 fi
 echo "    [front-door banner] OK"
 
-# A redirect default action serves immediately — no replica needed. Poll a
-# couple of times in case the front-door socket takes a moment to bind.
 echo ""
 echo "==> Phase 1: GET /foo/bar -> 302 + Location"
 READY=0
 LAST_STATUS=""
 LAST_LOC=""
 for _ in $(seq 1 30); do
-  # `-D-` writes headers to stdout; we grep for status + Location.
   RAW=$(curl -sS -o /dev/null -D- --max-time 5 \
     "http://127.0.0.1:${LB_HOST_PORT}/foo/bar" 2>&1 || true)
   LAST_STATUS=$(echo "${RAW}" | head -1 | tr -d '\r')
-  # Capture the VALUE, not the whole header line. HTTP header names are
-  # case-insensitive (RFC 9110 5.1) and this server emits `location`
-  # lowercase, so comparing the name is comparing something the protocol
-  # does not promise -- which is exactly how this fixture came to be red on
-  # main (issue #592): the `-i` here said the case was not guaranteed, and
-  # the comparison below then required a capital `L`.
+  # Match the header name case-insensitively: the server emits lowercase `location`.
   LAST_LOC=$(echo "${RAW}" | grep -i '^Location:' | head -1 | tr -d '\r' \
     | sed -E 's/^[Ll]ocation:[[:space:]]*//')
   if [[ "${LAST_STATUS}" == HTTP/*\ 302* ]]; then

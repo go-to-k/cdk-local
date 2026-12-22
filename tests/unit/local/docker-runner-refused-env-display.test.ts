@@ -1,9 +1,3 @@
-/**
- * go-to-k/cdk-local#761: the refused sensitive env keys come from the
- * template (a task definition's `Secrets`, a Lambda's SecureString env), so
- * each one renders as its own value — bare when plain, one JSON literal
- * otherwise — and a forged key cannot write a clause of its own into the warn.
- */
 import { describe, expect, it } from 'vite-plus/test';
 import { describeRefusedSensitiveEnvKeys } from '../../../src/local/docker-runner.js';
 

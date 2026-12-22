@@ -1,36 +1,9 @@
 #!/usr/bin/env bash
-#
-# Real-AWS validation for `cdkl start-cloudfront --from-cfn-stack` on a Lambda
-# Function URL origin (issue #380).
-#
-# The front-door Lambda path (start-cloudfront's Function URL origin) now
-# resolves its container env through the SAME shared helper as `cdkl invoke`,
-# so a Function URL origin Lambda gets its declared env vars + --from-cfn-stack
-# intrinsic substitution + --assume-role creds. The only way to exercise the
-# state round-trip is to deploy via the upstream `cdk` CLI and serve locally.
-#
-# Steps:
-#   1. install + build cdk-local + fixture deps + docker pull
-#   2. pre-flight orphan scan, then cdk deploy (upstream CDK CLI)
-#   3. read the deployed DynamoDB table's physical name from CloudFormation
-#   4. --from-cfn-stack: serve the distribution + curl through the CDN ->
-#      assert the Lambda saw TABLE_NAME == the deployed table name (intrinsic
-#      env var resolved), STATIC_VALUE == the literal, and the viewer-response
-#      header is stamped.
-#   5. baseline (no --from-cfn-stack): assert TABLE_NAME == "unset" (the
-#      intrinsic is dropped) while STATIC_VALUE still passes through.
-#   6. cdk destroy --force + Lambda container / port sweep.
-#
-# Run via `/run-integ local-start-cloudfront-lambda-url-from-cfn-stack`.
-# Requires Docker, AWS credentials with deploy permissions, and the global
-# `cdk` (aws-cdk) CLI on $PATH.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique stack name (issue #582): every AWS-deploying fixture used to
-# hard-code ONE name, so two worktree lanes shared one CloudFormation stack.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdkLocalStartCfFnUrlFromCfnFixture)"
 TARGET="${STACK}/ApiDist"
@@ -62,7 +35,6 @@ stop_server() {
 cleanup() {
   rc=$?
   stop_server
-  # Belt-and-suspenders: remove any Function URL origin Lambda container.
   docker ps -aq --filter name=cdkl-alblambda- | xargs -r docker rm -f >/dev/null 2>&1 || true
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then
     echo "[verify] teardown: cdk destroy ${STACK}"
@@ -81,8 +53,6 @@ fail() {
   exit 1
 }
 
-# boot_and_get <port> <body-out> [extra cdkl flags...]
-# Boots `cdkl start-cloudfront` and GETs `/` through the CDN once.
 boot_and_get() {
   local port="$1" body_out="$2"
   shift 2

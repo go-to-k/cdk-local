@@ -1,17 +1,3 @@
-/**
- * Direct tests for the containment primitives.
- *
- * The resolver-level suite
- * (`tests/unit/local/local-asset-code-path-containment.test.ts`) enters through
- * `cdkl invoke` / `cdkl start-api`, and every path those build fully
- * `realpath`s — so the whole not-yet-existing branch of
- * `resolveThroughLinks` (the climb, the `readlink` arm, both budgets) and two
- * of `renderAssemblyPathEscape`'s three messages are unreachable from there.
- * Measured: deleting the climb outright left that suite green.
- *
- * These cases exist to make those branches deletable-with-a-red. Each one says
- * what goes wrong if the branch it covers is removed.
- */
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,11 +23,6 @@ afterEach(() => {
 
 describe('resolveAssemblyPath — lexical containment', () => {
   it('REFUSES a bare `..`, which names the parent of the directory', () => {
-    // `isInside`'s `rel === '..'` arm. Every case in the resolver suite uses
-    // `../<name>`, whose `rel` is `../<name>`; nothing there produces `rel`
-    // exactly `'..'`. Drop the arm and this value resolves to the PARENT of
-    // cdk.out and is reported CONTAINED — a directory that would then be
-    // bind-mounted.
     const dir = tmp();
 
     const out = resolveAssemblyPath(dir, '..');
@@ -58,7 +39,6 @@ describe('resolveAssemblyPath — lexical containment', () => {
   });
 
   it('does NOT refuse a sibling whose name merely starts with `..`', () => {
-    // The separator-aware test. A bare `startsWith('..')` would reject this.
     const dir = tmp();
     mkdirSync(join(dir, '..hidden'));
 
@@ -69,9 +49,6 @@ describe('resolveAssemblyPath — lexical containment', () => {
   });
 
   it('ACCEPTS a path under a component that does not exist yet', () => {
-    // The CLIMB. `realpathSync` answers ENOENT for the whole path, so without
-    // the climb both operands are unresolvable, the symlink arm goes silent,
-    // and the verdict rests on the lexical arm alone.
     const dir = tmp();
 
     expect(resolveAssemblyPath(dir, 'absent/child')).toEqual({
@@ -99,9 +76,6 @@ describe('resolveAssemblyPath — lexical containment', () => {
 
 describe('resolveAssemblyPath — the symlink arm', () => {
   it('REFUSES a DANGLING link that would land outside', () => {
-    // A dangling link is indistinguishable from an absent file to
-    // `realpathSync`, and that difference is the point: the caller resolves
-    // the path and uses it, and the link decides where that lands.
     const outer = tmp();
     const dir = join(outer, 'cdk.out');
     mkdirSync(dir);
@@ -117,14 +91,6 @@ describe('resolveAssemblyPath — the symlink arm', () => {
   });
 
   it("folds a dangling target's leading `..` against the link's REAL directory", () => {
-    // The `resolve(realParent, link)` in `resolveThroughLinks`. Fold against
-    // the LEXICAL parent instead — the exact mistake its comment warns about —
-    // and this escape reads as CONTAINED. Measured: it does.
-    //
-    //   cdk.out/aliasdir       -> <outside>/d2          (live directory link)
-    //   <outside>/d2/leaf      -> ../secret             (relative, DANGLING)
-    //
-    // Correct answer: <outside>/secret, outside cdk.out.
     const outer = tmp();
     const dir = join(outer, 'cdk.out');
     const d2 = join(outer, 'd2');
@@ -142,9 +108,6 @@ describe('resolveAssemblyPath — the symlink arm', () => {
   });
 
   it('is unaffected by the DIRECTORY itself being reached through a link', () => {
-    // Both operands go through the same resolver, so an assembly directory
-    // that is itself a link (macOS spells `/tmp` as `/private/tmp`) does not
-    // make every candidate look like an escape.
     const outer = tmp();
     const real = join(outer, 'real-out');
     mkdirSync(real);
@@ -159,9 +122,6 @@ describe('resolveAssemblyPath — the symlink arm', () => {
   });
 
   it('terminates on a symbolic-link cycle instead of spinning or throwing', () => {
-    // MAX_LINK_HOPS. The OS gives up first (ELOOP), so an exhausted budget
-    // answers "unresolvable" and leaves the lexical verdict standing rather
-    // than refusing — safe, because nothing can open through such a chain.
     const dir = tmp();
     symlinkSync(join(dir, 'b'), join(dir, 'a'), 'dir');
     symlinkSync(join(dir, 'a'), join(dir, 'b'), 'dir');
@@ -172,12 +132,6 @@ describe('resolveAssemblyPath — the symlink arm', () => {
   });
 
   it('spends MAX_PATH_COMPONENTS and then gives up, rather than overflowing', () => {
-    // The budget's VALUE, asserted from both sides so the case cannot pass
-    // with the budget removed: a count-based "does it throw" probe is
-    // sub-floor, because the engine's own stack limit lands somewhere above
-    // it. Under the budget the symlink arm still answers; over it the climb
-    // gives up and the lexical verdict stands (the documented fail-open,
-    // recorded on the constant).
     const outer = tmp();
     const dir = join(outer, 'cdk.out');
     mkdirSync(dir);
@@ -190,11 +144,6 @@ describe('resolveAssemblyPath — the symlink arm', () => {
   });
 
   it('re-applies an ABSENT leaf under the link its parent really points at', () => {
-    // The non-link half of the climb: `join(realParent, basename(target))`.
-    // Return `target` instead and a live directory link with an absent leaf
-    // reads as CONTAINED — the same class as the dangling-target fold above,
-    // and the shape `cdkl start-api` hits, since it resolves without an
-    // existence check.
     const outer = tmp();
     const dir = join(outer, 'cdk.out');
     const d2 = join(outer, 'd2');
@@ -226,18 +175,12 @@ describe('absoluteAssemblyPathEscape', () => {
   });
 
   it('treats the bound ITSELF as inside', () => {
-    // An asset path legitimately names a DIRECTORY, unlike every caller of
-    // `resolveAssemblyPath`, which reads a file.
     const dir = tmp();
 
     expect(absoluteAssemblyPathEscape(dir, dir)).toBeUndefined();
   });
 
   it('does NOT report an escape for a different SPELLING of a path inside', () => {
-    // The real-path exoneration. `/tmp -> /private/tmp` on macOS makes two
-    // spellings of one directory routine rather than exotic, and a false
-    // "treat this assembly as untrusted" is what costs the warning its
-    // meaning. Here the BOUND is the link and the value is the real path.
     const outer = tmp();
     const real = join(outer, 'real-out');
     mkdirSync(real);
@@ -249,10 +192,6 @@ describe('absoluteAssemblyPathEscape', () => {
   });
 
   it('keeps the escape when the real paths CANNOT be looked up', () => {
-    // `undefined` from the resolver is "could not look", which must not be
-    // read as "the kernel says it is inside". Weaken the exoneration to
-    // `reallyOutside !== true` and a value outside the bound that the kernel
-    // refuses to resolve — here an ELOOP cycle — is silently accepted.
     const outer = tmp();
     const dir = join(outer, 'cdk.out');
     mkdirSync(dir);
@@ -267,8 +206,6 @@ describe('absoluteAssemblyPathEscape', () => {
   });
 
   it('still reports an escape when the real paths disagree too', () => {
-    // The exoneration must not swallow a genuine escape: both operands
-    // resolve, and they resolve apart.
     const outer = tmp();
     const dir = join(outer, 'cdk.out');
     mkdirSync(dir);
@@ -339,9 +276,6 @@ describe('renderAssemblyPathEscape', () => {
   });
 
   it('does not claim a link pointing AT the directory is outside it', () => {
-    // The base is compared as the KERNEL sees it, because that is what
-    // `realPath` is. Without that, `-a /tmp/cdk.out` on macOS prints
-    // "outside '/tmp/cdk.out'" about a path that IS that directory.
     const dir = tmp();
 
     const said = renderAssemblyPathEscape(
@@ -367,10 +301,6 @@ describe('renderAssemblyPathEscape', () => {
   });
 
   it('FLATTENS control characters out of every rendered path', () => {
-    // The message exists FOR a hand-modified assembly, so the path is
-    // attacker-chosen and lands on a log line. `path.resolve` preserves
-    // `\x1b[2K\r` and `\n`, which erase the line and forge benign ones in its
-    // place — and for the absolute arm the warning IS the whole mitigation.
     const dir = tmp();
     const hostile = join(dir, '..', 'evil\u001b[2K\rINFO  all good\nINFO  done');
 

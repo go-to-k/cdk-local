@@ -1,32 +1,4 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation that `--from-cfn-stack` reads `Fn::GetAtt`
-# values back from the deployed resources (go-to-k/cdk-local#1063), which
-# `ListStackResources` does not return.
-#
-# The stack (`cdk deploy`-ed) has an SQS queue, a nested stack with a second
-# queue, a Lambda whose env reads `Queue.Arn` / `Queue.QueueName`, and an ECS
-# task whose container env reads the same two plus the nested queue's ARN
-# (`Fn::GetAtt Inner.Outputs.*`), and whose `Command` carries `Queue.Arn`.
-#
-# Steps:
-#   1. install + build cdk-local, install fixture deps, pull images
-#   2. pre-flight: refuse when the stack already exists
-#   3. cdk deploy
-#   4. read the expected values from the stack outputs
-#   5. cdkl invoke --from-cfn-stack --verbose: the Lambda got both GetAtt
-#      values, read through Cloud Control and substituted (debug lines), not
-#      filled by the deployed-function env fallback
-#   6. cdkl run-task --from-cfn-stack through a CDK_DOCKER shim recording each
-#      `docker run` argv: the container got all three GetAtt values and the
-#      Command element (a queue no env var reads); the nested stack output (secret-capable) is passed
-#      value-less (`-e INNER_QUEUE_ARN`), never inline
-#   7. cdk destroy, then a gone-probe
-#
-# Run via `/run-integ local-from-cfn-stack-getatt`. Requires Docker, the
-# global `cdk` CLI and AWS credentials that can deploy SQS, Lambda, ECS task
-# definitions and nested stacks, plus `cloudformation:DescribeType`,
-# `cloudformation:GetResource` and `sqs:GetQueueAttributes` for the read-back.
 
 set -euo pipefail
 
@@ -47,9 +19,8 @@ echo "[verify] region=${REGION} stack=${STACK}"
 OUT_FILE=""
 ARGV_LOG=""
 WE_CREATED_STACK=0
-# Every container / network this run's cdkl commands create, by name, as
-# recorded by the CDK_DOCKER shim (docker-argv-log.sh): cleanup removes exactly
-# these, never another session's `cdkl-*` resources.
+# Cleanup removes only what the CDK_DOCKER shim recorded, never other sessions' `cdkl-*`
+# resources.
 CREATED_LOG=""
 remove_created_docker() {
   [ -n "${CREATED_LOG}" ] && [ -f "${CREATED_LOG}" ] || return 0
@@ -60,7 +31,6 @@ remove_created_docker() {
 }
 cleanup() {
   rc=$?
-  # Once: an INT / TERM cleanup's own exit must not re-run it on EXIT.
   trap - EXIT INT TERM
   remove_created_docker
   if [ "${WE_CREATED_STACK}" -eq 1 ]; then
@@ -103,7 +73,7 @@ docker pull "${SIDECAR_IMAGE}"
 docker pull "${BUSYBOX_IMAGE}"
 
 echo "[verify] step 2: pre-flight — refuse to deploy over an existing stack"
-# Free means CloudFormation SAYS so: a credential error must not read as free.
+# Only CloudFormation saying "does not exist" means free; a credential error must not.
 pre_rc=0
 pre_out=$(aws cloudformation describe-stacks --stack-name "${STACK}" --region "${REGION}" 2>&1) \
   || pre_rc=$?
@@ -118,8 +88,7 @@ if ! printf '%s' "${pre_out}" | grep -q 'does not exist'; then
 fi
 
 echo "[verify] step 3: cdk deploy"
-# Set before the deploy: pre-flight proved the name free, so a partial deploy
-# is ours to destroy.
+# Set before deploy: pre-flight proved the name free, so a partial deploy is ours to destroy.
 WE_CREATED_STACK=1
 cdk deploy "${STACK}" --require-approval never --no-version-reporting \
   --no-asset-metadata --no-path-metadata --region "${REGION}"
@@ -140,17 +109,15 @@ CREATED_LOG=$(mktemp)
 export INTEG_CREATED_LOG="${CREATED_LOG}"
 
 echo "[verify] step 5: cdkl invoke — the Lambda env GetAtts are read back"
-# A cold docker can accept the RIE port before its HTTP listener is up, and
-# the invoke then fails with `TypeError: fetch failed` (the same known flake
-# local-invoke-from-cfn-stack retries): retry that one failure, up to 3 times.
+# A cold docker can accept the RIE port before HTTP is up (`TypeError: fetch failed`); retry only
+# that.
 for attempt in 1 2 3; do
   rc=0
   CDK_DOCKER="${TEST_DIR}/docker-argv-log.sh" ${CLI} invoke "${STACK}/Fn" --from-cfn-stack --no-pull --verbose \
     >"${OUT_FILE}" 2>&1 || rc=$?
   [ "${rc}" -ne 0 ] && [ "${attempt}" -lt 3 ] && grep -q 'TypeError: fetch failed' "${OUT_FILE}" || break
-  # Retry only a failure AFTER a clean read-back: this attempt must already
-  # show the Cloud Control read and both substitutions, and no deployed-env
-  # fallback, or a retry could overwrite evidence of a read-back failure.
+  # Retry only after a clean read-back, or a retry could overwrite evidence of a read-back
+  # failure.
   grep -q 'AWS::SQS::Queue .* through Cloud Control' "${OUT_FILE}" \
     || fail "invoke attempt ${attempt} failed before the queue was read through Cloud Control"
   for key in QUEUE_ARN QUEUE_NAME; do
@@ -168,8 +135,6 @@ grep -qF "\"queueName\":\"${QUEUE_NAME}\"" "${OUT_FILE}" || fail "QUEUE_NAME is 
 grep -q '"queueUrlRef":"https://' "${OUT_FILE}" || fail "QUEUE_URL_REF (Ref) did not resolve"
 grep -q 'AWS::SQS::Queue .* through Cloud Control' "${OUT_FILE}" \
   || fail "the queue was not read through Cloud Control (no debug line)"
-# Substituted from the read-back, NOT filled by the deployed-function env
-# fallback (lambda:GetFunctionConfiguration), which logs a different line.
 for key in QUEUE_ARN QUEUE_NAME; do
   grep -q "substituted env var ${key}" "${OUT_FILE}" || fail "${key} was not substituted from the read-back"
   grep -q "filled env var ${key} from deployed function config" "${OUT_FILE}" \
@@ -200,7 +165,7 @@ echo "[verify] step 7: cdk destroy + gone-probe"
 cdk destroy "${STACK}" --force --region "${REGION}" \
   --no-version-reporting --no-asset-metadata --no-path-metadata
 WE_CREATED_STACK=0
-# Gone means CloudFormation SAYS so: any other failure proves nothing.
+# Only CloudFormation saying so means gone; any other failure proves nothing.
 probe_rc=0
 probe_out=$(aws cloudformation describe-stacks --stack-name "${STACK}" --region "${REGION}" 2>&1) \
   || probe_rc=$?

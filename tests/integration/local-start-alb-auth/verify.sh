@@ -1,27 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — cdkl start-alb authenticate-cognito guard integ test
-#
-# Names an ALB whose default action is `authenticate-cognito` -> `forward`,
-# and walks the two ends of the local guard:
-#
-#   PHASE A — guard ENFORCING (default):
-#     `cdkl start-alb` (no --no-verify-auth)
-#     curl http://...  WITHOUT Authorization -> 401 + WWW-Authenticate: Bearer
-#
-#   PHASE B — guard BYPASSED:
-#     `cdkl start-alb --no-verify-auth`
-#     curl http://...  WITHOUT Authorization -> 200 "replica <hostname>"
-#
-# Together these prove the auth-check is wired into the front-door (401
-# fires before forward) AND that `--no-verify-auth` short-circuits the
-# whole check for local-dev convenience. JWT verification paths
-# (signature / iss / aud / exp against the JWKS / OIDC discovery URL)
-# are covered by `tests/unit/local/cognito-jwt.test.ts` — out of scope
-# here.
-#
-# Requires Docker.
-#
-#     bash tests/integration/local-start-alb-auth/verify.sh
 
 set -euo pipefail
 
@@ -66,9 +43,6 @@ if [[ ! -d node_modules ]]; then
   vp install --prefer-offline
 fi
 
-# wait_for_boot — poll the cdkl log for the boot banner, then for the
-# front-door to start serving (which may take a few seconds longer than
-# the banner under slow Docker daemons).
 wait_for_boot() {
   local out_file="$1"
   for _ in $(seq 1 90); do
@@ -87,8 +61,6 @@ wait_for_boot() {
   return 1
 }
 
-# term_cdkl — gracefully tear down the currently-running cdkl front-door
-# between phase A and phase B so each phase starts from a clean slate.
 term_cdkl() {
   if [[ -n "${CDKL_PID:-}" ]] && kill -0 "${CDKL_PID}" 2>/dev/null; then
     kill -TERM "${CDKL_PID}" 2>/dev/null || true
@@ -105,9 +77,6 @@ term_cdkl() {
     | xargs -r docker network rm >/dev/null 2>&1 || true
 }
 
-# =============================================================================
-# PHASE A — guard ENFORCING: no --no-verify-auth, no Authorization header.
-# =============================================================================
 PHASE_A_LOG=$(mktemp)
 trap 'rm -f "${PHASE_A_LOG}" "${PHASE_B_LOG:-}"; cleanup' EXIT
 
@@ -121,9 +90,6 @@ CDKL_PID=$!
 echo "==> Waiting for boot banner"
 wait_for_boot "${PHASE_A_LOG}"
 
-# The front-door binds the listener port immediately after the boot banner.
-# Wait until the socket is accepting connections (any HTTP response code
-# is fine here — 401 is the expected one, and that proves the guard fires).
 echo "==> Waiting for the front-door to respond on host port ${LB_HOST_PORT}"
 SAW_RESPONSE=0
 for _ in $(seq 1 60); do
@@ -146,8 +112,6 @@ if [[ "${SAW_RESPONSE}" -ne 1 ]]; then
 fi
 
 echo "==> Asserting unauthenticated GET returns 401"
-# `-i` includes headers so we can also assert the WWW-Authenticate response
-# header tells the caller HOW to authenticate (Bearer realm).
 RESP=$(curl -sS -i --max-time 5 "http://127.0.0.1:${LB_HOST_PORT}/" 2>&1)
 STATUS_LINE=$(echo "${RESP}" | head -1)
 if ! echo "${STATUS_LINE}" | grep -qE 'HTTP/[0-9.]+ 401'; then
@@ -166,9 +130,6 @@ echo "==> Phase A: tearing down before phase B"
 term_cdkl
 rm -f "${PHASE_A_LOG}"
 
-# =============================================================================
-# PHASE B — guard BYPASSED: --no-verify-auth, no Authorization header.
-# =============================================================================
 PHASE_B_LOG=$(mktemp)
 
 echo ""

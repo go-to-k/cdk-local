@@ -8,41 +8,8 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
- * Fixture stack for `cdkl invoke` provided.* + go1.x integ test
- * (issue #248, final sub-PR).
- *
- * Five Lambdas:
- *   - `BootstrapHandler` — asset-backed `provided.al2023` function. The
- *     asset directory contains a statically-linked `bootstrap` binary
- *     compiled from `lambda/main.go` inside a Docker Go toolchain
- *     container; the OS-only Lambda runtime invokes it via the Lambda
- *     Runtime API. Architecture pinned to `x86_64` so the linux/amd64
- *     bootstrap built in CI matches the base image's default platform.
- *   - `BootstrapZipHandler` — same compiled handler, but `Code.fromAsset`
- *     points at a `.zip` FILE (built by verify.sh) whose `bootstrap` is a
- *     SYMLINK to the real binary (`bootstrap -> SwiftMathAlgorithm`), exactly
- *     how Swift / many `provided.*` runtimes ship it. CDK keeps it zipped
- *     (`aws:asset:path` -> `asset.<hash>.zip`), so cdkl must (a) recreate the
- *     symlink (not write the link-target path as a text file) and (b) preserve
- *     the real binary's executable bit — otherwise RIE fork/exec's a
- *     non-executable and fails with `Runtime.InvalidEntrypoint` /
- *     `exec format error` (or `permission denied`).
- *   - `ProvidedAl2023InlineHandler` — `CfnFunction` with `Code: { ZipFile }`
- *     and `runtime: provided.al2023`. cdk-local's local invoke must reject
- *     with the "use Code.fromAsset" message — `provided.*` runtimes ship
- *     arbitrary native binaries that can't be expressed as inline source.
- *   - `ProvidedAl2InlineHandler` — same as above but `runtime: provided.al2`.
- *     Smoke-tests that both `provided.*` variants reject identically.
- *   - `Go1xHandler` — `CfnFunction` with `runtime: go1.x`. AWS Lambda
- *     deprecated this runtime on 2024-01-08 and removed its base image,
- *     so cdk-local must reject with a migration pointer to provided.al2023.
- *     CfnFunction is the L1 escape hatch because `lambda.Runtime.GO_1_X`
- *     still exists in CDK but our CDK lib version may or may not refuse
- *     it at synth time depending on CDK release; we want the rejection
- *     to come from cdk-local, not the construct.
- *
- * No AWS deploy required — the integ runs against the synthesized
- * cdk.out only, mirroring the other local-invoke fixtures.
+ * x86_64 matches the linux/amd64 bootstrap. go1.x uses CfnFunction so cdk-local, not CDK, rejects
+ * it.
  */
 export class LocalInvokeProvidedStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -51,8 +18,6 @@ export class LocalInvokeProvidedStack extends cdk.Stack {
     new lambda.Function(this, 'BootstrapHandler', {
       runtime: lambda.Runtime.PROVIDED_AL2023,
       architecture: lambda.Architecture.X86_64,
-      // For `provided.*` runtimes the Lambda runtime invokes /var/task/bootstrap
-      // regardless of the Handler value; CDK requires the field to be non-empty.
       handler: 'bootstrap',
       code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/build')),
       environment: {
@@ -62,11 +27,6 @@ export class LocalInvokeProvidedStack extends cdk.Stack {
       memorySize: 256,
     });
 
-    // Same handler, but `Code.fromAsset` points at a `.zip` FILE (built by
-    // verify.sh) whose `bootstrap` is a SYMLINK to the real binary — how Swift
-    // / many `provided.*` runtimes ship it. CDK stages it as `asset.<hash>.zip`;
-    // cdkl must recreate the symlink + preserve the binary's exec bit, or RIE
-    // fork/exec's a non-executable and fails with `exec format error`.
     new lambda.Function(this, 'BootstrapZipHandler', {
       runtime: lambda.Runtime.PROVIDED_AL2023,
       architecture: lambda.Architecture.X86_64,
@@ -110,9 +70,6 @@ export class LocalInvokeProvidedStack extends cdk.Stack {
 
     new lambda.CfnFunction(this, 'Go1xHandler', {
       runtime: 'go1.x',
-      // Go 1.x's pre-OAL Handler was the compiled binary name on the
-      // classpath. Doesn't matter for the integ — cdk-local rejects with a
-      // deprecation message before touching the asset.
       handler: 'main',
       role: inlineRole.roleArn,
       code: {

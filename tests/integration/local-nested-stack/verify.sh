@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-#
-# verify.sh — local-nested-stack integ test (go-to-k/cdk-local#986)
-#
-# Fully local: no AWS resources are deployed. A CDK `NestedStack` (and a
-# NestedStack inside it) holds Lambdas, a REST API, a Fargate task and an ECS
-# service. `invoke`, `run-task` and `start-service` address them by construct
-# path (`Stack/Inner/Fn`) or `Stack:LogicalId`, and a single-top-level-stack
-# app auto-picks the nested API under `start-api` with no `--stack`.
-#
-# Run via `/run-integ local-nested-stack` (recommended) or directly:
-#
-#     bash tests/integration/local-nested-stack/verify.sh
-#
-# Requires Docker.
 
 set -euo pipefail
 
@@ -100,9 +86,7 @@ docker pull "${TASK_IMAGE}"
 echo "[verify] step 2: synthesize and read the logical ids from the nested templates"
 rm -rf "${TEST_DIR}/cdk.out"
 (cd "${TEST_DIR}" && CDK_OUTDIR=cdk.out node bin/app.ts >/dev/null)
-# The nested template files are named after the nested stack's construct path.
 nested_logical_id() {
-  # $1 = construct-path suffix of the Lambda (e.g. Inner/Deeper/DeepFn)
   node -e '
     const fs = require("fs");
     const dir = "cdk.out";
@@ -124,7 +108,6 @@ INNER_LOGICAL_ID="$(nested_logical_id inner)"
 echo "[verify]   InnerFn=${INNER_LOGICAL_ID} DeepFn=${DEEP_LOGICAL_ID}"
 
 assert_who() {
-  # $1 = description, $2 = expected who, rest = command
   local desc="$1" want="$2"
   shift 2
   local out

@@ -1,39 +1,9 @@
 #!/usr/bin/env bash
-#
-# Real-AWS validation for `cdkl start-cloudfront --from-cfn-stack` serving an S3
-# origin from the DEPLOYED bucket on demand (issue #405).
-#
-# The front/back-split case: the CDK repo defines the CloudFront distribution +
-# S3 bucket, but the static files are uploaded out of band (a separate frontend
-# repo / pipeline), so there is NO BucketDeployment source asset to serve
-# locally. --from-cfn-stack resolves the deployed bucket's physical NAME from
-# the stack's resources (ListStackResources), and a local request reads the
-# object from real S3 on demand (GetObject). The only way to exercise the
-# deployed-bucket resolution + the real-S3 read is to deploy via the upstream
-# `cdk` CLI, upload content out of band, and serve locally. No Docker (pure S3
-# + CloudFront routing).
-#
-# Steps:
-#   1. install + build cdk-local + fixture deps
-#   2. pre-flight orphan scan, then cdk deploy (upstream CDK CLI) — the BUCKET
-#      ALONE (the slow CloudFront distribution is local-synth-only)
-#   3. upload content OUT OF BAND (aws s3 cp), i.e. NO BucketDeployment
-#   4. --from-cfn-stack: GET / -> the deployed bucket's index.html (read from
-#      real S3); GET a nested asset; GET a missing route -> the SPA fallback;
-#      --cache-origin -> a cached object survives an out-of-band S3 delete
-#   5. baseline (no --from-cfn-stack): the S3 origin is unresolved -> 502
-#   6. cdk destroy --force (autoDeleteObjects empties the bucket) + port sweep
-#
-# Run via `/run-integ local-start-cloudfront-s3-from-cfn-stack`. Requires AWS
-# credentials with deploy permissions + s3:PutObject / s3:GetObject on the
-# fixture bucket, and the global `cdk` (aws-cdk) CLI on $PATH.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique stack name (issue #582): every AWS-deploying fixture used to
-# hard-code ONE name, so two worktree lanes shared one CloudFormation stack.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdkLocalStartCfS3FromCfnFixture)"
 TARGET="${STACK}/SiteDist"
@@ -82,7 +52,6 @@ fail() {
   exit 1
 }
 
-# boot_and_get <port> <uri> <body-out> [extra cdkl flags...]
 boot_and_get() {
   local port="$1" uri="$2" body_out="$3"
   shift 3
@@ -90,8 +59,7 @@ boot_and_get() {
   if lsof -ti "tcp:${port}" >/dev/null 2>&1; then
     lsof -ti "tcp:${port}" | xargs -r kill -9 || true
   fi
-  # -c withDistribution=true synths the distribution side locally (the deployed
-  # stack is bucket-only); --from-cfn-stack (when passed) resolves the bucket.
+  # The deployed stack is bucket-only; `-c withDistribution=true` synths the distribution locally.
   ${CLI} start-cloudfront "${TARGET}" --port "${port}" --region "${REGION}" \
     -c withDistribution=true "$@" > "${OUT_FILE}" 2>&1 &
   CDKL_PID=$!
@@ -168,9 +136,6 @@ grep -qi "deployed s3 root" "${BODY_FILE}" \
   || fail "missing route did not fall back to /index.html from real S3"
 
 echo "[verify] step 4d: --cache-origin — a cached object survives an out-of-band S3 delete"
-# Boot WITH --cache-origin and keep the server up across two requests + an S3
-# delete in between. A read caches index.html; deleting it from S3 then GETting
-# again must STILL serve it (proving the read-through cache, not a re-read).
 : > "${OUT_FILE}"
 if lsof -ti "tcp:${PORT_CFN}" >/dev/null 2>&1; then lsof -ti "tcp:${PORT_CFN}" | xargs -r kill -9 || true; fi
 ${CLI} start-cloudfront "${TARGET}" --port "${PORT_CFN}" --region "${REGION}" \
@@ -193,7 +158,6 @@ echo "[verify]   after-delete status=${cached} body=$(cat "${BODY_FILE}")"
 [ "${cached}" = "200" ] || fail "--cache-origin did not serve the deleted object from cache (got ${cached})"
 grep -qi "deployed s3 root" "${BODY_FILE}" \
   || fail "--cache-origin did not serve the original cached index.html after the S3 delete"
-# Re-upload so step 5 (and any rerun) starts clean.
 echo '<h1>deployed s3 root</h1>' > "${BODY_FILE}"
 aws s3 cp "${BODY_FILE}" "s3://${BUCKET}/index.html" --content-type text/html --region "${REGION}" >/dev/null
 

@@ -4,10 +4,6 @@ import { LocalInvokeAgentCoreFromS3Stack } from '../lib/local-invoke-agentcore-f
 
 const app = new cdk.App();
 
-// The bundle's S3 location is injected at synth time (`-c bundleBucket=... -c
-// bundleKey=...`) by verify.sh, which creates the bucket + uploads the zipped
-// code-agent first. fromS3 needs a literal bucket + key in the template, which
-// is exactly what these literal context values produce.
 const bundleBucket = app.node.tryGetContext('bundleBucket');
 const bundleKey = app.node.tryGetContext('bundleKey');
 if (typeof bundleBucket !== 'string' || typeof bundleKey !== 'string') {

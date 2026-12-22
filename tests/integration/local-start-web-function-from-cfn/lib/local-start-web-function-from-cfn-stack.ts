@@ -9,19 +9,17 @@ import type { Construct } from 'constructs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-/** The literal the producer exports (kept in sync with verify.sh). */
+/** Must stay in sync with verify.sh. */
 export const SHARED_VALUE = 'shared-from-webfn-producer';
 
 export interface ProducerStackProps extends cdk.StackProps {
   readonly exportName: string;
-  /** Lane-unique name of the producer's SSM parameter. */
   readonly parameterName: string;
 }
 
 /**
- * Exports one literal, consumed through `Fn::ImportValue`. The stack holds a
- * real resource (an SSM parameter carrying the literal): the CDK CLI skips a
- * stack with no resources, which would leave the export uncreated.
+ * The SSM parameter is required: the CDK CLI skips a stack with no resources, so the export would
+ * not exist.
  */
 export class ProducerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ProducerStackProps) {
@@ -41,32 +39,16 @@ export interface WebFunctionConsumerStackProps extends cdk.StackProps {
   readonly exportName: string;
   readonly functionName: string;
   /**
-   * The versioned code bucket verify.sh owns, and the uploaded object's
-   * version. The Lambda Web service reads the code itself as
-   * `lambda.amazonaws.com`, which the CDK bootstrap asset bucket grants
-   * nothing; verify.sh's bucket policy grants it. Unset (a bare synth), the
-   * revision points at the asset bucket.
+   * The Lambda Web service reads code as lambda.amazonaws.com, which the CDK bootstrap asset
+   * bucket does not grant.
    */
   readonly codeBucket?: string;
   readonly codeVersion?: string;
 }
 
 /**
- * One web function with ONE revision (so the function itself is the target),
- * whose `ServiceConfig.EnvironmentVariables` carry the three intrinsic shapes
- * `--from-cfn-stack` treats differently:
- *
- * - `REF_VALUE` — `Ref` to a same-stack SSM parameter: resolved to its
- *   deployed physical id (the CloudFormation-generated parameter name).
- * - `IMPORTED_VALUE` — `Fn::ImportValue` of the producer's export: resolved
- *   through `ListExports`.
- * - `GETATT_VALUE` — `Fn::GetAtt` of the execution role's `Arn`: not in
- *   ListStackResources, read back from the role through Cloud Control
- *   (go-to-k/cdk-local#1063).
- *
- * The execution role trusts the account root as well as Lambda, so a bare
- * `--assume-role` (resolving the GetAtt ExecutionRoleArn by the role's
- * deployed name and Path) can be assumed by the developer's credentials.
+ * The execution role also trusts the account root so developer credentials can assume it via bare
+ * --assume-role.
  */
 export class WebFunctionConsumerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: WebFunctionConsumerStackProps) {
@@ -81,7 +63,7 @@ export class WebFunctionConsumerStack extends cdk.Stack {
         new iam.ServicePrincipal('lambda.amazonaws.com'),
         new iam.AccountRootPrincipal()
       ),
-      // A non-root Path, so the bare --assume-role ARN must carry it.
+      // A non-root Path on purpose: the bare --assume-role ARN must carry it.
       path: '/webfn-from-cfn/',
     });
 
@@ -89,8 +71,8 @@ export class WebFunctionConsumerStack extends cdk.Stack {
     new CfnWebFunctionRevision(this, 'Rev', {
       functionName: fn.ref,
       buildConfig: {
-        // The key stays the asset's `<hash>.zip`, so `cdkl` still matches the
-        // staged asset in cdk.out; only the bucket (and version) differ.
+        // Keep the key as the asset's `<hash>.zip` so cdkl still matches the staged asset in
+        // cdk.out.
         codeConfig: {
           s3Object: {
             bucket: props.codeBucket ?? code.s3BucketName,
@@ -110,7 +92,7 @@ export class WebFunctionConsumerStack extends cdk.Stack {
         },
       },
     });
-    // verify.sh reads the asset key here to upload the code under it.
+    // verify.sh reads this output to upload the code under the asset key.
     new cdk.CfnOutput(this, 'CodeKey', { value: code.s3ObjectKey });
   }
 }

@@ -1,45 +1,9 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation for `cdkl invoke --assume-role` in both
-# the EXPLICIT (`--assume-role <arn>`) and BARE (`--assume-role` +
-# `--from-cfn-stack`) forms.
-#
-# The fixture deploys a CFn stack with one Lambda whose execution role
-# trusts both `lambda.amazonaws.com` AND the deploying account's root,
-# so a developer can `sts:AssumeRole` into it locally. The Lambda's
-# handler calls `sts:GetCallerIdentity` and returns the result; verify.sh
-# greps for the `assumed-role/<RoleName>` pattern that proves cdkl wrote
-# the assumed-role STS credentials into the container's AWS_* env vars.
-#
-# Two test cases:
-#   1. Baseline: `cdkl invoke --from-cfn-stack <stack>` (no --assume-role)
-#      -> With no credential flag and no AWS_ACCESS_KEY_ID in the
-#         environment, the container gets the host's default-chain
-#         credentials (#872), so the Lambda sees the HOST caller's ARN.
-#         The assertion is that it equals the host's caller ARN and is NOT
-#         an assumed-role identity (no implicit role assumption).
-#   2. Explicit: `cdkl invoke --from-cfn-stack <stack> --assume-role <arn>`
-#      -> Lambda sees `arn:aws:sts::<account>:assumed-role/<RoleName>/<...>`.
-#   3. Bare:     `cdkl invoke --from-cfn-stack <stack> --assume-role`
-#      -> cdkl auto-resolves the exec-role ARN. The static state lookup
-#         misses on a sibling-stack role (`ListStackResources` returns the
-#         role's name, not its ARN), so the live fallback via
-#         `lambda:GetFunctionConfiguration.Role` covers this case (#181 /
-#         #185). Same assumed-role marker as test 2.
-#
-# Run via `/run-integ local-invoke-assume-role` (recommended) or directly:
-#
-#     bash tests/integration/local-invoke-assume-role/verify.sh
-#
-# Requires Docker + AWS credentials with deploy permissions in the target
-# account, plus the upstream `cdk` CLI on $PATH.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique stack name (issue #582): every AWS-deploying fixture used to
-# hard-code ONE name, so two worktree lanes shared one CloudFormation stack.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdkLocalInvokeAssumeRoleFixture)"
 IMAGE="public.ecr.aws/lambda/nodejs:20"
@@ -62,12 +26,7 @@ docker version --format '{{.Server.Version}}' >/dev/null
 echo "[verify] step 1c: pulling ${IMAGE} (one-time, ~600MB if not cached)"
 docker pull "${IMAGE}"
 
-# Sentinel gates the cleanup trap: only run `cdk destroy` on a stack
-# THIS run created, never on a pre-existing one with the same name.
 WE_CREATED_STACK=0
-# Scratch file for invoke_capture's stderr (issue #577). Created here, BEFORE
-# `trap cleanup EXIT` is installed, so the trap that removes it can never fire
-# before the first write.
 CDKL_STDERR="$(mktemp)"
 cleanup() {
   rc=$?
@@ -89,10 +48,7 @@ if aws cloudformation describe-stacks --stack-name "${STACK}" --region "${REGION
 fi
 
 echo "[verify] step 3: cdk deploy (upstream CDK CLI)"
-# Set the sentinel BEFORE `cdk deploy` so an early-failure path still
-# triggers the destroy attempt — pre-flight has already verified the
-# namespace is clean, so we own it from this point on. Mirrors the
-# pattern in local-invoke-from-cfn-stack.
+# Set before deploy so a partially failed deploy is still destroyed.
 WE_CREATED_STACK=1
 cdk deploy "${STACK}" \
   --require-approval never \
@@ -117,9 +73,6 @@ ROLE_NAME="${ROLE_ARN##*/}"
 echo "[verify]   role: ${ROLE_ARN}"
 echo "[verify]   account: ${ACCOUNT}"
 
-# IAM role propagation is eventually consistent — sts:AssumeRole can
-# fail with "no identity-based policy allows the action" for ~5-10s
-# after the role is created. Retry up to 30s before failing.
 echo "[verify] step 4b: wait for sts:AssumeRole to succeed (IAM propagation)"
 PROPAGATED=0
 for _ in $(seq 1 15); do
@@ -139,23 +92,8 @@ fi
 echo "[verify]   IAM trust propagated"
 
 invoke_capture() {
-  # Run cdkl invoke and return the last JSON-looking line on stdout.
-  # `--no-pull` skips docker pull (image already cached by step 1c) so the
-  # repeat invocations are fast.
-  #
-  # The exit status is captured EXPLICITLY (issue #577). The old shape,
-  #     ${CLI} invoke "$@" --no-pull 2>/dev/null | tail -1
-  # aborted the WHOLE script at the caller's ASSIGNMENT when cdkl exited
-  # non-zero: pipefail failed the pipeline, the command substitution failed,
-  # and `set -e` killed the script BEFORE the grep, before the FAIL message
-  # and before that branch's stderr re-run -- then the EXIT trap destroyed
-  # the stack, taking the evidence with it. All the operator saw was
-  # `[verify] FAIL (exit 1) - attempting cdk destroy to clean up`.
-  #
-  # Now a non-zero exit prints the status, the last stdout line and the
-  # captured stderr, and emits NOTHING, so the assertion still runs and its
-  # FAIL branch is actually reachable -- and a response that happened to
-  # look right never passes a failed invoke (issue #733).
+  # Capture exit status so set -e can't skip the caller's FAIL branch; a failed invoke prints no
+  # stdout.
   local out rc=0
   out="$(${CLI} invoke "$@" --no-pull 2>"${CDKL_STDERR}")" || rc=$?
   if [ "${rc}" -ne 0 ]; then
@@ -169,12 +107,7 @@ invoke_capture() {
 }
 
 echo "[verify] step 5: baseline — cdkl invoke --from-cfn-stack (no --assume-role)"
-# Since #872 (documented in docs/cli-reference.md and docs/local-emulation.md),
-# a Lambda container gets the host's default-chain credentials when the
-# environment holds no AWS_ACCESS_KEY_ID. So the in-container STS call
-# resolves the HOST caller's identity. Assertions: it equals the host's
-# caller ARN, and it is NOT an assumed-role ARN (cdkl did NOT secretly
-# assume the execution role on the user's behalf).
+# With no AWS_ACCESS_KEY_ID set, the container gets the host's default-chain credentials.
 HOST_ARN=$(aws sts get-caller-identity --query 'Arn' --output text)
 RESULT_BASELINE=$(invoke_capture "${STACK}/EchoIdentityHandler" --from-cfn-stack)
 echo "[verify]   response: ${RESULT_BASELINE}"

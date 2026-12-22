@@ -1,39 +1,9 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation for `cdkl invoke-agentcore --from-cfn-stack`
-# (issue #130, follow-up #147).
-#
-# `cdkl invoke-agentcore --from-cfn-stack` runs the agent LOCALLY and only
-# READS the deployed stack's state, so the deployed AgentCore Runtime need
-# not be healthy — it only has to exist. This exercises the --from-cfn-stack
-# SSM resolution end-to-end against real AWS:
-#   - GREETING: a Ref to an AWS::SSM::Parameter::Value<String> CFn parameter
-#     (plain String) — resolved from SSM, kept inline on the docker argv.
-#   - API_KEY:  a second SSM param swapped to a SecureString after deploy —
-#     resolved with WithDecryption AND kept OFF the docker argv (issue #99
-#     mechanism, mirrored for invoke-agentcore).
-#   - STATIC_VALUE: a literal — confirms the normal-case passthrough.
-#   - JwtAgent (go-to-k/cdk-local#1010): a Cognito-backed customJwtAuthorizer
-#     whose DiscoveryUrl is an Fn::Join over the pool and whose AllowedClients
-#     is `Ref <Client>`. Without a state source it is served unverified with a
-#     warning naming the runtime and DiscoveryUrl; under --from-cfn-stack both
-#     resolve, so no token / a garbage token is rejected and a real token for
-#     the client is accepted.
-#
-# Steps: deploy via upstream cdk -> swap api-key to SecureString -> baseline
-# invoke (both SSM env vars drop) -> --from-cfn-stack invoke (both resolve)
-# -> --verbose off-argv assertion -> cdk destroy + delete SSM params.
-#
-# Run via `/run-integ local-invoke-agentcore-from-cfn` (recommended).
-# Requires Docker, AWS credentials with deploy permissions, and the global
-# `cdk` CLI on $PATH.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique stack name (issue #582): every AWS-deploying fixture used to
-# hard-code ONE name, so two worktree lanes shared one CloudFormation stack.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdkLocalInvokeAgentCoreFromCfnFixture)"
 TARGET="${STACK}/EchoAgent"
@@ -100,9 +70,8 @@ WE_CREATED_PARAM=1
 aws ssm put-parameter --name "${GREETING_PARAM}" --value "${GREETING_VALUE}" \
   --type String --overwrite --region "${REGION}" >/dev/null
 echo "[verify]   put ${GREETING_PARAM}=${GREETING_VALUE}"
-# api-key starts as a plain String — CloudFormation rejects an
-# AWS::SSM::Parameter::Value<String> template parameter that points at a
-# SecureString. Swapped to a SecureString after deploy.
+# Starts as String: CloudFormation rejects an SSM String-typed parameter pointing at a
+# SecureString.
 aws ssm put-parameter --name "${API_KEY_PARAM}" --value "${API_KEY_PLACEHOLDER}" \
   --type String --overwrite --region "${REGION}" >/dev/null
 echo "[verify]   put ${API_KEY_PARAM}=${API_KEY_PLACEHOLDER} (String, pre-deploy)"
@@ -198,8 +167,7 @@ if echo "${DOCKER_RUN_LINE}" | grep -q "${API_KEY_VALUE}"; then
   echo "[verify] FAIL: decrypted SecureString value LEAKED onto the docker run argv: ${DOCKER_RUN_LINE}"
   exit 1
 fi
-# Control: the plain String GREETING keeps the inline `-e KEY=VALUE` form; the
-# debug line masks every -e value, so it reads `-e "GREETING=***"` (shell-quoted).
+# The debug line masks every -e value, hence `GREETING=***`.
 echo "${DOCKER_RUN_LINE}" | grep -qE -- '-e "?GREETING=\*\*\*"?( |$)' || {
   echo "[verify] FAIL: expected the plain String GREETING to stay inline as -e GREETING=<value> (control), got: ${DOCKER_RUN_LINE}"
   exit 1
@@ -265,7 +233,7 @@ case "${ACCESS_TOKEN}" in
   eyJ*.*.*) ;;
   *) echo "[verify] FAIL: minted access token does not look like a JWT"; exit 1 ;;
 esac
-# The info line lands on stdout, the response is its last line.
+# The info line also lands on stdout; the response is the last line.
 JWT_STDOUT="$(mktemp)"
 ${CLI} invoke-agentcore "${JWT_TARGET}" --from-cfn-stack --bearer-token "${ACCESS_TOKEN}" \
   >"${JWT_STDOUT}" 2>"${JWT_ERR}" || {

@@ -1,43 +1,8 @@
 #!/usr/bin/env bash
-# verify.sh — local-start-service-watch-fast integ test
-# (Phase 4 of issue #214 — bind-mount source fast path)
-#
-# Exercises `cdkl start-service --watch`'s classifier dispatch against
-# real Docker. Deploys nothing.
-#
-# What it proves:
-#   1. Editing the asset's interpreted-language SOURCE (webapp/server.cjs)
-#      routes through the Phase 4 fast path: the classifier logs
-#      `verdict=soft-reload`, the runner emits the
-#      "Soft-reloaded replica r0 ... restart + TCP-ready probe complete;
-#      Cloud Map + front-door re-published." line, and the served
-#      response transitions from v1 to v2 WITHOUT a `docker build` or
-#      shadow boot.
-#   2. Editing the asset's Dockerfile routes through the rebuild fallback:
-#      the classifier logs `verdict=rebuild (Dockerfile edit (Dockerfile))`,
-#      the runner emits the Phase 1-3 "Rolling replica ... single-replica
-#      reload complete" line, and the served response transitions from
-#      v2 to v3 (proving the fallback still works).
-#   3. Clean teardown on SIGTERM (no leftover cdkl-* containers /
-#      networks).
-#
-# Run via `/run-integ local-start-service-watch-fast` (recommended) or
-# directly:
-#
-#     bash tests/integration/local-start-service-watch-fast/verify.sh
-#
-# Requires Docker.
 
 set -euo pipefail
 
-# --- built-image cleanup (issue #603) ---------------------------------------
-# Sourced BEFORE the `cd` below, matching the idiom the other _lib consumers
-# use: `${BASH_SOURCE[0]}` holds the path this script was INVOKED with, so it
-# stops resolving the moment the cwd changes.
-# Namespace(s) for this fixture: the replicas run a `ContainerImage.fromAsset` image; only the Dockerfile-edit phase rebuilds (the source edit is the soft-reload path, which builds nothing).
-# The snapshot/delta primitive is shared because it DELETES images on a daemon
-# other lanes share; see tests/integration/_lib/image-cleanup.sh for why it is
-# not copied per fixture and what it deliberately fails closed on.
+# Source before the `cd`: a relative ${BASH_SOURCE[0]} stops resolving once the cwd changes.
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/image-cleanup.sh"
 
 cd "$(dirname "$0")"
@@ -73,8 +38,6 @@ term_server() {
 }
 
 restore_source() {
-  # Put the committed v1 source back so the working tree is unchanged
-  # whether the test passed, failed, or was interrupted mid-edit.
   if [[ -f "${SERVER_CJS_BACKUP}" ]]; then
     cp "${SERVER_CJS_BACKUP}" "${SERVER_CJS}"
     rm -f "${SERVER_CJS_BACKUP}"
@@ -93,13 +56,11 @@ cleanup() {
   docker network ls --filter "name=cdkl-" --format '{{.ID}}' \
     | xargs -r docker network rm >/dev/null 2>&1 || true
   rm -f "${LOG_FILE}"
-  # LAST: `docker image rm` is unforced, so it must run after the container
-  # sweep above has released the tags.
+  # `docker image rm` is unforced, so run it after the container sweep has released the tags.
   integ_image_cleanup_run
 }
 trap cleanup EXIT INT TERM
 
-# Pre-test orphan sweep — a failed previous run can leak cdkl-* state.
 echo "==> Pre-test orphan sweep"
 docker ps -a --filter "name=cdkl-" --format '{{.ID}}' \
   | xargs -r docker rm -f >/dev/null 2>&1 || true
@@ -109,15 +70,8 @@ docker network ls --filter "name=cdkl-" --format '{{.ID}}' \
 echo "==> Verifying Docker is available"
 docker version --format '{{.Server.Version}}' >/dev/null
 
-# Snapshot AFTER the daemon check, so a docker-down run fails at the friendly
-# step above and the `[ -f ]` guard makes the cleanup a no-op.
-#
-# The `docker pull`s below run AFTER this snapshot, which looks unsafe and is
-# not: they pull `amazon/...` and `public.ecr.aws/...` base images, none of
-# which can match this fixture's `cdkl-*` reference filter, so they cannot
-# enter the delta. If you ever widen the filter or add a pull INTO the
-# namespace, move it above this line -- otherwise the cleanup would delete a
-# shared base image that other fixtures and other lanes depend on.
+# Snapshot after the daemon check; pulls matching the filter must precede it or cleanup deletes
+# them.
 integ_image_cleanup_init 'cdkl-run-task-*'
 
 echo "==> Pulling fixture images"
@@ -208,10 +162,6 @@ curl_until() {
 echo "==> Asserting the service serves v1 before any edit"
 curl_until "GET / (v1)" "${URL}" '^v1$' 60
 
-# -----------------------------------------------------------------------
-# PHASE 4 FAST PATH — source-only edit
-# -----------------------------------------------------------------------
-
 echo "==> Editing webapp/server.cjs (v1 -> v2) to trigger the fast path"
 cat >"${SERVER_CJS}" <<'EOF'
 // server.cjs — mutated to v2 by verify.sh (Phase 4 soft-reload path)
@@ -262,7 +212,6 @@ echo "    [soft-reload complete] OK"
 echo "==> Asserting the service now serves v2 (docker cp + docker restart; no rebuild)"
 curl_until "GET / (v2)" "${URL}" '^v2$' 60
 
-# The fast path MUST NOT have triggered the rebuild rolling primitive.
 REBUILD_VERDICTS_AFTER_V2="$(rebuild_verdict_count)"
 if [[ "${REBUILD_VERDICTS_AFTER_V2}" -ne 0 ]]; then
   echo "FAIL: expected 0 rebuild verdicts after the source-only edit, got ${REBUILD_VERDICTS_AFTER_V2}"
@@ -277,10 +226,6 @@ if [[ "${ROLLING_AFTER_V2}" -ne 0 ]]; then
 fi
 echo "    [fast path: no rebuild, no shadow boot] OK"
 
-# -----------------------------------------------------------------------
-# REBUILD FALLBACK — Dockerfile edit
-# -----------------------------------------------------------------------
-
 echo "==> Editing webapp/Dockerfile (bump base image revision) to force the rebuild path"
 cat >"${DOCKERFILE}" <<'EOF'
 FROM public.ecr.aws/docker/library/node:22-alpine
@@ -291,8 +236,6 @@ ENV PHASE4_DOCKERFILE_EDIT=1
 EXPOSE 8080
 CMD ["node", "/app/server.cjs"]
 EOF
-# We also need to bump server.cjs to v3 so the user-visible response
-# changes — otherwise we couldn't tell the rebuild apart from a noop.
 cat >"${SERVER_CJS}" <<'EOF'
 // server.cjs — mutated to v3 by verify.sh (Phase 4 rebuild fallback)
 const http = require('http');
@@ -346,10 +289,6 @@ echo "    [rolling primitive completed] OK"
 
 echo "==> Asserting the service now serves v3 (full rebuild + replica swap)"
 curl_until "GET / (v3)" "${URL}" '^v3$' 60
-
-# -----------------------------------------------------------------------
-# TEARDOWN
-# -----------------------------------------------------------------------
 
 echo "==> SIGTERM the emulator and assert no leftover containers / networks"
 term_server

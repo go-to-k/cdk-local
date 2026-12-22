@@ -9,26 +9,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { proxyAwareFetch, resetProxySchemeWarnings } from '../../../src/utils/aws-proxy.js';
 import { getLogger, setLogger } from '../../../src/utils/logger.js';
 
-/**
- * Issue go-to-k/cdk-local#647 — `proxyAwareFetch` driven against REAL
- * loopback servers rather than a mocked `fetch`, because the whole defect
- * was that the request never went where the code looked like it went. A
- * mock of the thing under test could not have caught it: what has to be
- * observed is which SOCKET the bytes arrive on.
- *
- * Two servers stand in for the two ends:
- *
- *   - an ORIGIN (`node:http`) that records what it received, and
- *   - a PROXY, in the two shapes a forward proxy actually takes — an HTTP
- *     server receiving an absolute-form request line (`GET
- *     http://host:port/path`) for a plain-http target, and a raw TCP
- *     recorder capturing the `CONNECT host:443` a TLS target tunnels
- *     through. The CONNECT recorder answers 502 without opening the
- *     tunnel, exactly like `tests/integration/local-invoke/proxy-recorder.mjs`:
- *     the assertion is that the request TRIED to tunnel, not that anything
- *     was reached.
- */
-
 const PROXY_ENV_KEYS = [
   'https_proxy',
   'HTTPS_PROXY',
@@ -52,10 +32,8 @@ interface Origin {
   port: number;
   requests: string[];
   /**
-   * `accept-encoding` per request — the observable that tells the two
-   * transports apart. undici sends `gzip, deflate…`; the hand-rolled path
-   * sends exactly `identity`. Without it, "went direct" and "went through
-   * the hand-rolled agent, which then chose direct" look identical.
+   * undici sends `gzip, deflate…`, the hand-rolled path sends `identity`: this tells the two
+   * transports apart.
    */
   acceptEncodings: string[];
   close: () => Promise<void>;
@@ -83,22 +61,13 @@ async function startOrigin(handler: (path: string) => OriginHandlerResult): Prom
     acceptEncodings,
     close: () =>
       new Promise<void>((resolve) => {
-        // `close()` alone waits for every open connection, and a keep-alive
-        // socket is open until the agent decides otherwise — so without this
-        // the afterEach hangs to its 10 s timeout and reports the failure
-        // against whichever test happened to run last.
+        // `close()` alone waits on keep-alive sockets and hangs the afterEach.
         server.closeAllConnections();
         server.close(() => resolve());
       }),
   };
 }
 
-/**
- * A forward proxy for plain-http targets. A proxied client sends the
- * request line in ABSOLUTE form, so `req.url` here is the full target URL —
- * which is exactly the evidence that the request was proxied rather than
- * sent direct.
- */
 async function startHttpProxy(handler: (target: string) => OriginHandlerResult): Promise<Origin> {
   return startOrigin(handler);
 }
@@ -109,7 +78,6 @@ interface ConnectRecorder {
   close: () => Promise<void>;
 }
 
-/** Records the first request line of every connection, then answers 502. */
 async function startConnectRecorder(): Promise<ConnectRecorder> {
   const lines: string[] = [];
   const sockets: NetSocket[] = [];
@@ -128,8 +96,7 @@ async function startConnectRecorder(): Promise<ConnectRecorder> {
     lines,
     close: () =>
       new Promise<void>((resolve) => {
-        // The stalled-CONNECT case deliberately leaves a socket open, and
-        // nothing else will close it — see the http helper above.
+        // The stalled-CONNECT case leaves a socket open; `close()` hangs unless it is destroyed.
         for (const sock of sockets) sock.destroy();
         server.close(() => resolve());
       }),
@@ -142,12 +109,6 @@ interface RawProxy {
   close: () => Promise<void>;
 }
 
-/**
- * A forward proxy that answers with RAW BYTES, for responses a `node:http`
- * server refuses to emit — a reason phrase carrying a control character, or
- * no response at all. `reply: null` accepts the connection and stays silent,
- * which is what a hung proxy looks like.
- */
 async function startRawProxy(reply: string | null): Promise<RawProxy> {
   const lines: string[] = [];
   const sockets: NetSocket[] = [];
@@ -166,22 +127,14 @@ async function startRawProxy(reply: string | null): Promise<RawProxy> {
     lines,
     close: () =>
       new Promise<void>((resolve) => {
-        // The stalled-CONNECT case deliberately leaves a socket open, and
-        // nothing else will close it — see the http helper above.
+        // The stalled-CONNECT case leaves a socket open; `close()` hangs unless it is destroyed.
         for (const sock of sockets) sock.destroy();
         server.close(() => resolve());
       }),
   };
 }
 
-/**
- * A logger stand-in that keeps the real ConsoleLogger PROTOTYPE. Spreading the
- * instance (`{ ...previous }`) copies only its own fields — `level` /
- * `useColors` — and drops every prototype method, so a `getLogger().debug(...)`
- * inside the captured window would fail as `debug is not a function` rather
- * than as an assertion. Twin of the helper in `aws-proxy.test.ts`; ONE spelling
- * per file, because a comment saying so did not stop a second one appearing.
- */
+/** Keep the prototype: spreading a ConsoleLogger instance drops its methods. */
 function stubLogger(previous: object, warn: unknown): Record<string, unknown> {
   const stub = Object.assign(
     Object.create(Object.getPrototypeOf(previous) as object) as Record<string, unknown>,
@@ -201,17 +154,10 @@ describe('proxyAwareFetch (issue #647)', () => {
       saved.set(key, process.env[key]);
       delete process.env[key];
     }
-    // Module-level memo in `aws-proxy.ts`. Reset HERE rather than inside the
-    // one case that asserts a warn count: an inline reset leaves the scheme
-    // memoized for every case BELOW it, so a warn-count case added later
-    // would silently measure zero.
     resetProxySchemeWarnings();
   });
 
   afterEach(async () => {
-    // `try/finally`: a closer that rejects must not skip the remaining
-    // closers OR the env restore, or one failure leaks proxy variables into
-    // every later case in this file.
     try {
       for (const close of closers.splice(0)) await close().catch(() => undefined);
     } finally {
@@ -241,10 +187,8 @@ describe('proxyAwareFetch (issue #647)', () => {
     expect(origin.acceptEncodings[0]).toContain('gzip');
   });
 
-  // A NON-loopback target, because loopback is exempt by construction (see
-  // `isLoopbackHost`). `.invalid` never resolves, so "went direct" is not
-  // merely unobserved here — it is impossible: a direct attempt fails DNS
-  // instead of returning the proxy's body.
+  // Must be non-loopback (loopback is exempt); `.invalid` never resolves, so a direct attempt
+  // cannot succeed.
   const REMOTE = 'http://origin.invalid';
 
   it('routes an http target THROUGH the proxy, in absolute form, when HTTP_PROXY is set', async () => {
@@ -269,8 +213,6 @@ describe('proxyAwareFetch (issue #647)', () => {
     process.env['HTTP_PROXY'] = proxy.url;
     process.env['NO_PROXY'] = 'origin.invalid';
 
-    // Exempt, so it is attempted DIRECTLY and fails DNS. The proxy seeing
-    // nothing is the assertion; the rejection is how we know it went direct.
     await expect(proxyAwareFetch(`${REMOTE}/x`)).rejects.toThrow();
     expect(proxy.requests).toEqual([]);
   });
@@ -283,22 +225,10 @@ describe('proxyAwareFetch (issue #647)', () => {
     expect(await (await proxyAwareFetch(`${origin.url}/jwks.json`)).text()).toBe('direct-body');
     expect(origin.requests).toEqual(['GET /jwks.json']);
     expect(proxy.requests).toEqual([]);
-    // Handed back to the platform fetch, not merely routed direct by the
-    // agent — see the NO_PROXY case below for why the distinction needs its
-    // own observable.
     expect(origin.acceptEncodings[0]).toContain('gzip');
   });
 
   it('a LEADING SPACE in the proxy value still TUNNELS on this half too', async () => {
-    // The trim's comment says it moves `proxyAwareFetch` from its not-proxied
-    // branch to tunnelling, and until now only the AGENT half fenced it:
-    // deleting `.trim()` reddened three cases in `aws-proxy.test.ts` and ZERO
-    // here. Issue 663 was precisely a divergence between these two halves, so
-    // a claim about the fetch half belongs in the fetch half's suite.
-    //
-    // The discriminator is WHICH SOCKET serves the body: `origin.invalid`
-    // never resolves, so an untrimmed value going direct fails outright, while
-    // a trimmed one reaches the recorder.
     const proxy = track(await startHttpProxy(() => ({ body: 'proxy-body' })));
     process.env['HTTP_PROXY'] = ` ${proxy.url}`;
 
@@ -307,22 +237,6 @@ describe('proxyAwareFetch (issue #647)', () => {
   });
 
   it('a LOOPBACK target under an unspeakable proxy is silent — the loopback check must run FIRST', async () => {
-    // The ORDER of the two arms in `proxyAwareFetch`'s short-circuit is
-    // load-bearing, and nothing fenced it: swapping them to
-    // `resolveProxyForTarget(...) === '' || isLoopbackHost(...)` leaves every
-    // other case in this file green, because the RESPONSE is identical either
-    // way. What changes is that `resolveProxyForTarget` runs for a target it
-    // was never going to proxy, and warns.
-    //
-    // The cost is not cosmetic. A developer with `ALL_PROXY=socks5://...`
-    // exported gets a default-level warning on EVERY loopback read — studio's
-    // own traffic, a local IdP's JWKS on each verification — telling them a
-    // request went direct when going direct was the correct and intended
-    // behaviour for that target all along. Log noise on a CORRECT config, and
-    // on the one path where a real proxy warning matters.
-    //
-    // The agent half fences the same property with its NO_PROXY-exempt case;
-    // this is the fetch half's.
     const origin = track(await startOrigin(() => ({ body: 'loopback-body' })));
     process.env['ALL_PROXY'] = 'socks5://127.0.0.1:1080';
     const warn = vi.fn();
@@ -335,19 +249,10 @@ describe('proxyAwareFetch (issue #647)', () => {
     } finally {
       setLogger(previous);
     }
-    // Guard-the-guard: the request really happened, so "zero warns" is not
-    // the vacuous silence of a call that never ran.
     expect(origin.requests).toEqual(['GET /jwks.json']);
     expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([]);
   });
 
-  // Every spelling `URL.hostname` can produce for this machine. The IPv6
-  // arms are the ones that mattered: `URL` KEEPS an IPv6 literal's brackets
-  // and canonicalises the address inside them, so an earlier revision
-  // comparing against a bare `'::1'` matched nothing and an IPv6-loopback
-  // issuer was proxied — the silent accept-all downgrade the rule exists to
-  // prevent. Bracketed / expanded / IPv4-mapped / trailing-dot forms all
-  // reach `isLoopbackHost` looking different from what a reader expects.
   it.each([
     '127.0.0.1',
     '127.4.5.6',
@@ -357,16 +262,11 @@ describe('proxyAwareFetch (issue #647)', () => {
     '[::1]',
     '[0:0:0:0:0:0:0:1]',
     '[::ffff:127.0.0.1]',
-    // A WILDCARD is a bind address, not a destination: connecting to it
-    // reaches this machine, and `http://0.0.0.0:8080/realms/x` is an ordinary
-    // local-IdP issuer spelling. An earlier revision proxied it.
     '0.0.0.0',
     '[::]',
   ])('treats %s as loopback', async (host) => {
     const proxy = track(await startHttpProxy(() => ({ body: 'proxy-body' })));
     process.env['HTTP_PROXY'] = proxy.url;
-    // Nothing listens, so it fails — but it must fail DIRECTLY, which is
-    // what an empty proxy log shows.
     await expect(proxyAwareFetch(`http://${host}:1/x`)).rejects.toThrow();
     expect(proxy.requests).toEqual([]);
   });
@@ -382,11 +282,6 @@ describe('proxyAwareFetch (issue #647)', () => {
   );
 
   it('bounds a proxy that accepts TCP and never answers CONNECT — req.setTimeout does not arm until the tunnel exists', async () => {
-    // The PRODUCTION shape: an https target tunnels, and `https-proxy-agent`
-    // assigns the request its socket only after CONNECT completes. A
-    // socket-level timeout is therefore never armed here, which is how one
-    // looks correct on the plain-http path while leaving the real case
-    // unbounded. Measured before the fix: still hanging at 5000 ms.
     const stalling = track(await startRawProxy(null));
     process.env['HTTPS_PROXY'] = stalling.url;
 
@@ -408,9 +303,7 @@ describe('proxyAwareFetch (issue #647)', () => {
     );
 
     expect(recorder.lines).toEqual(['CONNECT cognito-idp.us-east-1.amazonaws.com:443 HTTP/1.1']);
-    // The tunnel is refused, and `https-proxy-agent` surfaces the proxy's own
-    // refusal as the response rather than throwing — which is why the caller
-    // sees a non-ok Response here and falls back gracefully.
+    // `https-proxy-agent` surfaces a refused CONNECT as the response instead of throwing.
     expect(response.ok).toBe(false);
     expect(response.status).toBe(502);
   });
@@ -420,9 +313,6 @@ describe('proxyAwareFetch (issue #647)', () => {
     process.env['HTTPS_PROXY'] = recorder.url;
     process.env['NO_PROXY'] = '127.0.0.1';
 
-    // Port 1 on loopback refuses immediately, so the DIRECT attempt fails
-    // without DNS and without touching a real host — the assertion is only
-    // that it never reached the recorder.
     await expect(proxyAwareFetch('https://127.0.0.1:1/jwks.json')).rejects.toThrow();
     expect(recorder.lines).toEqual([]);
   });
@@ -458,7 +348,6 @@ describe('proxyAwareFetch (issue #647)', () => {
 
     const response = await proxyAwareFetch('http://origin.invalid/layer.zip');
     expect(await response.text()).toBe(payload);
-    // The wire headers no longer describe what the caller holds.
     expect(response.headers.get('content-encoding')).toBeNull();
     expect(response.headers.get('content-length')).toBeNull();
   });
@@ -496,9 +385,6 @@ describe('proxyAwareFetch (issue #647)', () => {
   });
 
   it('re-evaluates routing PER HOP — a redirect onto a loopback target leaves the proxy', async () => {
-    // The check lives inside the redirect loop precisely so a chain can cross
-    // the NO_PROXY / loopback boundary. Hoisting it out leaves every other
-    // redirect case green, because they never cross one.
     const origin = track(await startOrigin(() => ({ body: 'origin-direct' })));
     const proxy = track(
       await startHttpProxy(() => ({
@@ -512,7 +398,6 @@ describe('proxyAwareFetch (issue #647)', () => {
     const response = await proxyAwareFetch('http://origin.invalid/start');
 
     expect(await response.text()).toBe('origin-direct');
-    // Hop 1 was proxied; hop 2 landed on loopback and went DIRECT.
     expect(proxy.requests).toEqual(['GET http://origin.invalid/start']);
     expect(origin.requests).toEqual(['GET /moved']);
   });
@@ -523,8 +408,7 @@ describe('proxyAwareFetch (issue #647)', () => {
     );
     process.env['HTTP_PROXY'] = proxy.url;
 
-    // A presigned URL carries `X-Amz-Signature` in its query string, so an
-    // error message naming the URL is a credential in a log line.
+    // The error must not name the URL: a presigned query string is a credential.
     await expect(proxyAwareFetch('http://origin.invalid/loop?X-Amz-Signature=leak')).rejects.toThrow(
       /Too many redirects \(more than 20\)$/
     );
@@ -579,9 +463,6 @@ describe('proxyAwareFetch (issue #647)', () => {
   );
 
   it('refuses a status outside 200-599 by name — `Response` would throw a bare RangeError', async () => {
-    // On the JWKS path an exception is not a failed read, it is the
-    // pass-through fallback that accepts every token, so a hostile origin
-    // must not be able to reach it through an unnamed error.
     const proxy = track(await startRawProxy('HTTP/1.1 700 Weird\r\nContent-Length: 2\r\n\r\nhi'));
     process.env['HTTP_PROXY'] = proxy.url;
 
@@ -591,12 +472,8 @@ describe('proxyAwareFetch (issue #647)', () => {
   });
 
   it('does NOT abort a slow-but-progressing transfer — the bound is inactivity, not total time', async () => {
-    // A wall-clock TOTAL would kill a 250 MB layer ZIP crossing a corporate
-    // proxy that `fetch` would have completed. Six chunks at 60 ms each is
-    // 360 ms of transfer under a 400 ms bound: it survives only if the timer
-    // re-arms on every chunk. The per-chunk gap is deliberately well under the
-    // bound — an event-loop stall makes the interval and the timer due in the
-    // same timers phase, and a thin margin lets the timeout win.
+    // Keep each chunk gap well under the bound: after an event-loop stall, a thin margin lets the
+    // timeout win.
     const server: TcpServer = createTcpServer((sock) => {
       sock.once('data', () => {
         sock.write('HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n');
@@ -621,20 +498,11 @@ describe('proxyAwareFetch (issue #647)', () => {
   });
 
   it('rejects when the proxy itself is DOWN — the commonest misconfiguration', async () => {
-    // Nothing listens on port 1, so the agent's connect fails and the request
-    // emits `error`. That path (`req.on('error', fail)`) was reachable by no
-    // other case, and it is the one that feeds the flattening assertions in
-    // `proxy-aware-fetch-bindings.test.ts`.
     process.env['HTTP_PROXY'] = 'http://127.0.0.1:1';
     await expect(proxyAwareFetch('http://origin.invalid/x')).rejects.toThrow(/ECONNREFUSED/);
   });
 
   it('re-evaluates the SCHEME per hop — a redirect can cross from a speakable proxy to one that is not', async () => {
-    // The scheme check sits inside the redirect loop for the same reason the
-    // NO_PROXY one does: `getProxyForUrl` picks by the TARGET's scheme, so an
-    // http -> https redirect can move from HTTP_PROXY to HTTPS_PROXY and land
-    // on a proxy these agents cannot speak. Hoisting the check out of the loop
-    // leaves every other redirect case green.
     const proxy = track(
       await startHttpProxy(() => ({
         status: 302,
@@ -653,10 +521,6 @@ describe('proxyAwareFetch (issue #647)', () => {
     } finally {
       setLogger(previous);
     }
-    // Hop 1 went through the speakable proxy; hop 2's https target resolved to
-    // the SOCKS proxy, warned, and was handed to undici, whose DNS lookup of
-    // a `.invalid` host fails. Speaking HTTP at the SOCKS port instead would
-    // surface ECONNREFUSED from `node:http` and no warn at all.
     expect(proxy.requests).toEqual(['GET http://origin.invalid/start']);
     expect(err).toBeInstanceOf(TypeError);
     expect(warn.mock.calls.map((c) => String(c[0]))).toHaveLength(1);
@@ -664,11 +528,6 @@ describe('proxyAwareFetch (issue #647)', () => {
   });
 
   it('WARNS once, naming the scheme, when it falls back past a SOCKS proxy', async () => {
-    // The fallback used to be silent on this half (issue
-    // go-to-k/cdk-local#663 folded both halves onto one
-    // `resolveProxyForTarget`, which warns). Silence is what made
-    // "refuse loudly" arguable: a user whose direct egress is blocked
-    // otherwise gets a transport error pointing at nothing.
     process.env['ALL_PROXY'] = 'socks5://user:s3cr3t@127.0.0.1:1080';
     const warn = vi.fn();
     const previous = getLogger();
@@ -686,15 +545,6 @@ describe('proxyAwareFetch (issue #647)', () => {
   });
 
   it('falls back to a DIRECT request when the proxy is SOCKS — these agents speak only HTTP CONNECT', async () => {
-    // `getProxyForUrl` honours `ALL_PROXY=socks5://...`, but `https-proxy-agent`
-    // would construct happily and then talk HTTP at a SOCKS port. Before this
-    // seam existed the read went direct and WORKED, and an unreachable JWKS
-    // accepts every token — so falling back beats failing.
-    // A NON-loopback target, or `isLoopbackHost` decides first and the SOCKS
-    // arm is never reached. Both paths then FAIL, so the discriminator is
-    // WHOSE failure: undici's `TypeError: fetch failed` (fell back to direct,
-    // DNS fails) vs `node:http` connecting to the SOCKS port and getting
-    // `ECONNREFUSED` from an HTTP agent that should never have been built.
     process.env['ALL_PROXY'] = 'socks5://127.0.0.1:1080';
 
     const err = await proxyAwareFetch('http://origin.invalid/x').catch((e: unknown) => e as Error);
@@ -703,9 +553,6 @@ describe('proxyAwareFetch (issue #647)', () => {
   });
 
   it('sends its own accept / accept-encoding on the PROXIED side too', async () => {
-    // These headers are this file's transport discriminator, and only the
-    // direct side asserted them — deleting the headers object left every
-    // case green.
     const proxy = track(await startHttpProxy(() => ({ body: 'proxy-body' })));
     process.env['HTTP_PROXY'] = proxy.url;
 
@@ -725,8 +572,6 @@ describe('proxyAwareFetch (issue #647)', () => {
   });
 
   it.each([205, 304])('treats %i as a null-body status', async (status) => {
-    // `Response` throws when a null-body status is given a body, so getting
-    // this wrong turns an ordinary response into an exception.
     const proxy = track(await startRawProxy(`HTTP/1.1 ${status} X\r\nContent-Length: 0\r\n\r\n`));
     process.env['HTTP_PROXY'] = proxy.url;
 
@@ -746,8 +591,6 @@ describe('proxyAwareFetch (issue #647)', () => {
   });
 
   it('leaves a body whose declared encoding FAILS to decode untouched — a truncated layer ZIP would be silent corruption', async () => {
-    // The header says gzip and the bytes are not. This is the arm that keeps
-    // a corrupt download recognisable instead of half-decoded.
     const proxy = track(
       await startHttpProxy(() => ({
         headers: { 'content-encoding': 'gzip' },
@@ -790,9 +633,6 @@ describe('proxyAwareFetch (issue #647)', () => {
   });
 
   it('drops a reason-phrase byte `Response` would reject, instead of turning a 404 into a throw', async () => {
-    // node:http accepts a control character in the reason phrase; the
-    // `Response` constructor does not ("Invalid statusText"). Without the
-    // sanitiser a hostile origin turns any response into an exception.
     const proxy = track(
       await startRawProxy('HTTP/1.1 404 Not\u0001Found\r\nContent-Length: 4\r\n\r\nnope')
     );
@@ -811,23 +651,12 @@ describe('proxyAwareFetch (issue #647)', () => {
     await expect(
       proxyAwareFetch('http://origin.invalid/x?X-Amz-Signature=leak', { timeoutMs: 150 })
     ).rejects.toThrow('Proxied request stalled for 150 ms with no progress');
-    // Still no URL in the message.
     await expect(
       proxyAwareFetch('http://origin.invalid/x?X-Amz-Signature=leak', { timeoutMs: 150 })
     ).rejects.toThrow(/^(?!.*X-Amz-Signature).*$/s);
   });
 
   it('hands a NO_PROXY-exempt NON-loopback target back to the platform fetch', async () => {
-    // The target must be NON-loopback, or `isLoopbackHost` decides first and
-    // the NO_PROXY arm is never the one under test — which is how an earlier
-    // version of this case stayed green with the short-circuit deleted.
-    //
-    // Nothing resolves `origin.invalid`, so both paths FAIL; the discriminator
-    // is WHOSE failure it is. undici raises `TypeError: fetch failed` (the
-    // real cause on `.cause`); `node:http` raises a plain `Error:
-    // getaddrinfo ENOTFOUND …`. An empty proxy log cannot tell them apart,
-    // because `EnvRoutingProxyAgent.connect` consults `getProxyForUrl` too
-    // and would also route this direct.
     const proxy = track(await startHttpProxy(() => ({ body: 'proxy-body' })));
     process.env['HTTP_PROXY'] = proxy.url;
     process.env['NO_PROXY'] = 'origin.invalid';

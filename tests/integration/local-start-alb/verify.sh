@@ -1,15 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — cdkl start-alb front-door integ test (#86, no AWS deploy)
-#
-# Names an Application Load Balancer; cdkl boots the 2-replica ECS Service
-# behind it (LoadBalancers[] -> TargetGroup <- ALB HTTP:80 Listener). Each
-# replica is a tiny Python HTTP server that returns its own hostname. Asserts:
-#   - The host-side ALB front-door endpoint comes up on the --lb-port host port.
-#   - curl-ing it repeatedly returns HTTP 200 and reaches >= 2 distinct
-#     replicas (round-robin across the local replica pool).
-#   - SIGTERM tears every container + network + front-door socket down.
-#
-#     bash tests/integration/local-start-alb/verify.sh
 
 set -euo pipefail
 
@@ -57,13 +46,6 @@ OUT_FILE=$(mktemp)
 NOLB_OUT=$(mktemp)
 trap 'rm -f "${OUT_FILE}" "${NOLB_OUT}"; cleanup' EXIT
 
-# ---------------------------------------------------------------------------
-# Issue #351: start-alb WITHOUT --lb-port. The ALB's deployed listeners are on
-# 80 / 443 (privileged); rather than crash with EACCES, the front-door must
-# auto-remap each to an OS-assigned high host port + log a WARN, and still
-# serve. (Without this fix, an ALB on 80/443 was un-startable — which is what
-# broke `cdkl studio` Start on an ALB.)
-# ---------------------------------------------------------------------------
 echo "==> start-alb WITHOUT --lb-port: privileged 80/443 auto-remap to high host ports (issue #351)"
 ${CDKL} start-alb CdkLocalStartAlbFixture:WebLB --container-host 127.0.0.1 > "${NOLB_OUT}" 2>&1 &
 NOLB_PID=$!
@@ -81,11 +63,9 @@ done
 if [[ "${NOLB_OK}" -ne 1 ]]; then
   echo "FAIL: start-alb without --lb-port did not come up within 90s"; cat "${NOLB_OUT}"; exit 1
 fi
-# The privileged-port auto-remap WARN must fire for listener 80.
 if ! grep -qE "listener port 80 is privileged .* serving it on host port [0-9]+ instead" "${NOLB_OUT}"; then
   echo "FAIL: no privileged-port auto-remap WARN for listener 80 (issue #351)"; cat "${NOLB_OUT}"; exit 1
 fi
-# Parse the auto-assigned host port for listener 80 from its front-door banner + curl it.
 NOLB_PORT=$(grep -E "ALB front-door: http://127.0.0.1:[0-9]+ \(listener port 80\)" "${NOLB_OUT}" \
   | grep -oE "127.0.0.1:[0-9]+" | grep -oE "[0-9]+$" | head -1)
 if [[ -z "${NOLB_PORT}" ]]; then
@@ -104,10 +84,7 @@ echo "    OK: privileged 80 auto-remapped to ${NOLB_PORT} + serving (no --lb-por
 kill -INT "${NOLB_PID}" 2>/dev/null; wait "${NOLB_PID}" 2>/dev/null || true
 cleanup
 
-# Issue #889 — count running task containers (not the metadata sidecar, which
-# holds the same chain) whose env carries the fake default-chain key this run
-# booted with (no credential flag). Other lanes' containers never carry it.
-# Unique per run, so a concurrent run of this fixture never matches.
+# Skip the metadata sidecar (same credential chain); `$$` keeps concurrent runs from matching.
 FAKE_CHAIN_KEY="FAKEINTEGKEY0889X$$"
 count_default_chain_containers() {
   local n=0 id
@@ -121,12 +98,7 @@ count_default_chain_containers() {
 }
 
 echo "==> start-alb: naming the ALB (DesiredCount=2 backing service); HTTP:80 -> :${LB_HOST_PORT}, HTTPS:443 -> :${LB_HOST_PORT_HTTPS}"
-# Remap both privileged listener ports (80 / 443) to non-privileged host ports
-# so the front-door binds without root (the macOS Docker Desktop privileged-port
-# path). No --tls flag: the HTTPS:443 listener exercises the #198 default —
-# served over plain HTTP locally, with X-Forwarded-Proto: https preserved.
-# The target sits BETWEEN the two --lb-port flags: each flag takes one value,
-# so the target after one is still the target (issue #1020).
+# The target deliberately sits between the two --lb-port flags.
 env -u AWS_PROFILE -u AWS_SESSION_TOKEN AWS_ACCESS_KEY_ID="${FAKE_CHAIN_KEY}" AWS_SECRET_ACCESS_KEY=integ-fake-secret-889 \
   ${CDKL} start-alb \
   --container-host 127.0.0.1 \
@@ -165,9 +137,6 @@ fi
 echo "    OK: HTTP front-door banner present"
 
 echo "==> Asserting the cloud-HTTPS listener is served over HTTP locally + the degradation warning fired (#198)"
-# Without --tls the cloud-HTTPS:443 listener must come up as `http://...` on
-# the wire (NOT `https://...`) and the per-listener warning must be logged so
-# the degradation is never silent.
 if ! grep -q "ALB front-door: http://127.0.0.1:${LB_HOST_PORT_HTTPS}" "${OUT_FILE}"; then
   echo "FAIL: cloud-HTTPS listener was not served over plain HTTP on host port ${LB_HOST_PORT_HTTPS}"
   echo "----- service output -----"; cat "${OUT_FILE}"; echo "--------------------------"
@@ -202,8 +171,6 @@ fi
 echo "    OK: front-door serving"
 
 echo "==> Asserting round-robin reaches >= 2 distinct replicas"
-# 20 requests is comfortably more than enough to hit both replicas under a
-# round-robin (the pool rotates per request).
 HOSTS_FILE=$(mktemp)
 for _ in $(seq 1 20); do
   curl -fsS "http://127.0.0.1:${LB_HOST_PORT}/" 2>/dev/null | awk '{print $2}' >> "${HOSTS_FILE}" || true
@@ -231,18 +198,11 @@ fi
 echo "    OK: ${CHAIN_COUNT} replica containers carry the default-chain key"
 
 echo "==> curl-ing the cloud-HTTPS listener's host port over plain HTTP (no -k); asserting X-Forwarded-Proto: https reaches the upstream"
-# #198 default: cloud-HTTPS listener served over HTTP locally. The replica
-# echoes only its hostname (not headers), so we assert (a) plain HTTP succeeds
-# and (b) explicitly that an attempt to negotiate TLS fails fast — which would
-# be the case before #198 (when the listener bound HTTPS with a self-signed
-# cert that lacked the local trust chain).
 if ! curl -fsS --max-time 5 "http://127.0.0.1:${LB_HOST_PORT_HTTPS}/" >/dev/null 2>&1; then
   echo "FAIL: plain HTTP curl against the cloud-HTTPS host port ${LB_HOST_PORT_HTTPS} failed"
   echo "----- service output -----"; cat "${OUT_FILE}"; echo "--------------------------"
   exit 1
 fi
-# curl will report SSL handshake failure when the server speaks plain HTTP —
-# the exact symptom the local-dev wanted: NO TLS friction on the HTTPS port.
 if curl -fsS --max-time 5 "https://127.0.0.1:${LB_HOST_PORT_HTTPS}/" >/dev/null 2>&1; then
   echo "FAIL: cloud-HTTPS host port ${LB_HOST_PORT_HTTPS} accepted an HTTPS handshake — expected plain HTTP"
   exit 1

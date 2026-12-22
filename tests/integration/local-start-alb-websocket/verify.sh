@@ -1,19 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — cdkl start-alb WebSocket Upgrade proxy integ test (#176, no AWS deploy)
-#
-# Names an Application Load Balancer with two listeners on the same synthetic
-# ALB:
-#   - Listener 80 -> ECS forward TG (DesiredCount=2 Python websockets echo).
-#   - Listener 81 -> Lambda forward TG (plain HTTP handler).
-# Asserts:
-#   - The host-side ALB front-door comes up on both --lb-port host ports.
-#   - Test 1: a WebSocket upgrade against the ECS listener completes the
-#     handshake (HTTP/1.1 101) and a sent frame is echoed back verbatim.
-#   - Test 2: a WebSocket upgrade against the Lambda listener is refused with
-#     HTTP/1.1 502 (mirrors ALB itself — Lambda TGs do not support WebSocket).
-#   - SIGTERM tears every container + network + front-door socket down.
-#
-#     bash tests/integration/local-start-alb-websocket/verify.sh
 
 set -euo pipefail
 
@@ -63,12 +48,7 @@ OUT_FILE=$(mktemp)
 CLIENT_SCRIPT="$(pwd)/.ws-client.mjs"
 trap 'rm -f "${OUT_FILE}" "${CLIENT_SCRIPT}"; cleanup' EXIT
 
-# The WebSocket client lives inside the fixture directory so `import 'ws'`
-# resolves against the fixture's pnpm-installed node_modules. The script has
-# two modes:
-#   echo   -- open a ws:// connection, send a message, assert the echo, exit 0.
-#   refuse -- open a ws:// connection, assert the server returned a non-101
-#             response with the expected status code, exit 0.
+# The client script must live in the fixture directory so `import 'ws'` resolves.
 cat > "${CLIENT_SCRIPT}" <<'NODE'
 import { WebSocket } from 'ws';
 
@@ -158,8 +138,6 @@ if (mode === 'echo') {
 NODE
 
 echo "==> start-alb: naming the ALB (2 listeners; ECS + Lambda), front-door on host ports ${LB_ECS_PORT}/${LB_LAMBDA_PORT}"
-# Remap both privileged listener ports to non-privileged host ports so the
-# front-door binds without root (the macOS Docker Desktop privileged-port path).
 ${CDKL} start-alb CdkLocalStartAlbWebSocketFixture:WsLB \
   --container-host 127.0.0.1 \
   --lb-port "80=${LB_ECS_PORT}" \
@@ -201,11 +179,7 @@ fi
 echo "    OK: both front-door banners present"
 
 echo "==> Waiting for the WebSocket echo server to accept connections (replicas pip-install + start)"
-# Probe via a real WS handshake — the upstream `websockets` server does NOT
-# answer plain HTTP GET cleanly (it drops the TCP connection on a malformed
-# upgrade), so an HTTP probe is unreliable. The probe script exits 0 as soon
-# as the upgrade completes (the server even sends a `ready <host>` greeting
-# frame, which is enough to confirm bridging).
+# Probe with a real WS handshake: the `websockets` server drops plain HTTP GETs.
 PROBE_SCRIPT="$(pwd)/.ws-probe.mjs"
 trap 'rm -f "${OUT_FILE}" "${CLIENT_SCRIPT}" "${PROBE_SCRIPT}"; cleanup' EXIT
 cat > "${PROBE_SCRIPT}" <<'NODE'

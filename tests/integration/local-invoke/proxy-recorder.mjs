@@ -1,10 +1,3 @@
-// Minimal recording forward proxy for the HTTPS_PROXY integ step (issue
-// #634). Listens on an OS-ASSIGNED loopback port (never a hard-coded one —
-// issue #591's disease), prints that port on stdout, and appends the first
-// request line of every connection (the `CONNECT <host>:<port> HTTP/1.1`
-// a proxied TLS client sends) to the log file given as argv[2]. It answers
-// 502 so the tunnel never opens: the assertion is that the CLI TRIED to
-// tunnel through the proxy, not that AWS was reached.
 import net from 'node:net';
 import fs from 'node:fs';
 
@@ -20,7 +13,6 @@ const server = net.createServer((sock) => {
     fs.appendFileSync(logFile, line + '\n');
     sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
   });
-  // The client may abort the socket after the 502; never crash the recorder.
   sock.on('error', () => {});
 });
 

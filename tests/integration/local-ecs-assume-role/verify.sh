@@ -1,41 +1,11 @@
 #!/usr/bin/env bash
-#
-# End-to-end real-AWS validation for task-role credentials on the ECS
-# commands: `cdkl run-task --assume-role <arn>` (issue #853) and
-# `cdkl start-service --assume-role <arn>` (issue #854), plus the host-wide
-# 169.254.170.0/24 rules that follow from them (issues #850 / #854).
-#
-# The fixture deploys ONE CloudFormation stack holding an IAM role the
-# deploying account may assume. A second, never-deployed stack holds a
-# bridge-mode task definition (an AWS CLI container that sleeps) and a
-# one-replica service over it. Each phase `docker exec`s
-# `aws sts get-caller-identity` inside the running container -- a real SDK
-# reading `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` from 169.254.170.2 -- and
-# asserts it runs as `assumed-role/<RoleName>/...`.
-#
-# Phases:
-#   1. run-task --assume-role <arn> --detach: the container runs as the role.
-#   2. While (1) holds 169.254.170.0/24:
-#      a. run-task WITHOUT a role still starts, on another /24, and its
-#         container gets no task-role credentials (issue #850);
-#      b. a second run-task WITH a role fails, naming (1)'s network.
-#   3. start-service --assume-role <arn>: the replica runs as the role, and
-#      the shared network is on 169.254.170.0/24 (issue #854).
-#   4. While (3) runs, run-task --assume-role fails, naming (3)'s network.
-#   5. SIGTERM (3): its network and sidecar are gone.
-#
-# 169.254.170.0/24 is HOST-global: a peer lane holding it (any run-task, or
-# a start-service / start-alb with --assume-role) fails this fixture at the
-# pre-flight below, by design.
-#
-# Run via `/run-integ local-ecs-assume-role`. Requires Docker + AWS
-# credentials with deploy permissions, plus the upstream `cdk` CLI on $PATH.
+# 169.254.170.0/24 is host-global: a peer lane holding it fails this fixture's pre-flight, by
+# design.
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
-# Lane-unique stack names (issue #582).
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdkLocalEcsAssumeRoleFixture)"
 TASKS_STACK="$(integ_stack_name CdkLocalEcsAssumeRoleTasks)"
@@ -53,8 +23,7 @@ cd "${TEST_DIR}"
 
 WE_CREATED_STACK=0
 SVC_PID=""
-# Docker networks THIS run created; cleanup removes only these (and the
-# containers attached to them), never a peer lane's.
+# Cleanup removes only networks this run created, never a peer lane's.
 OWN_NETWORKS=()
 SCRATCH="$(mktemp -d)"
 
@@ -92,7 +61,6 @@ fail() {
   exit 1
 }
 
-# The docker network a cdkl run created, read from its own log line.
 network_from_log() { # network_from_log <log file>
   sed -n 's/^Created docker network \([^ ]*\) (subnet .*/\1/p' "$1" | head -1
 }
@@ -101,19 +69,14 @@ subnet_of() { # subnet_of <network>
   docker network inspect "$1" --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'
 }
 
-# The one user container on a network (the sidecar is `<network>-metadata`).
 user_container_on() { # user_container_on <network>
   docker ps --filter "network=$1" --format '{{.Names}}' | grep -v -- '-metadata$' | head -1
 }
 
-# Run `aws sts get-caller-identity` inside a container; prints the ARN, or
-# the CLI's error text, and never fails the script itself.
 caller_arn_in() { # caller_arn_in <container>
   docker exec "$1" aws sts get-caller-identity --query Arn --output text 2>&1 || true
 }
 
-# Start a detached run-task; records its network on success. Prints the
-# log path. The exit status is the CLI's.
 run_task_detached() { # run_task_detached <log> <extra args...>
   local log="$1"
   shift

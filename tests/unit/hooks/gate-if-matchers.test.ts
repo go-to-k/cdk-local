@@ -4,35 +4,9 @@ import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vite-plus/test';
 
-/**
- * Every PreToolUse gate must actually BE SELECTED for the commands it guards.
- *
- * On 2026-08-20 (go-to-k/cdk-real-drift#1801) none of them were. Each gate's `if`
- * joined its command spellings with ` or `:
- *
- *   "if": "Bash(git commit*) or Bash(git -C * commit*) or Bash(cd * && git commit*)"
- *
- * and that is not a supported expression — an `if` holding `A or B` matches
- * NOTHING, so the hook is never chosen and the gate is inert. It was proved with
- * three throwaway hooks in the sibling repo: an `if`-less hook fired, one with
- * `if: "Bash(git status*)"` fired, and one with `if: "Bash(git commit*) or
- * Bash(git status*)"` never did — while `git commit` on `main` with no markers
- * reached git in two different clients. Every gate in this repo was in that
- * shape.
- *
- * So: an `if` carries exactly ONE pattern, and a gate guarding two verbs gets two
- * ENTRIES. The pattern is deliberately UNANCHORED (`*git commit*`) because the
- * matcher's only job is to hand the script every candidate — each gate script
- * already re-derives its own target directory and re-matches the command
- * precisely, and an anchored matcher cannot see `git add -A && git commit`, the
- * commonest spelling there is. cdkd, whose gates have always fired, wires its
- * hooks with no `if` at all for the same reason.
- */
-
 const here = fileURLToPath(new URL('.', import.meta.url));
 const SETTINGS = join(here, '..', '..', '..', '.claude', 'settings.json');
 
-/** Which command each gate must be selected for. */
 const REQUIRED: Record<string, string[]> = {
   'post-merge-orphan-push-gate.sh': ['Bash(*git*push*)'],
   'integ-gate.sh': ['Bash(*gh*pr*merge*)', 'Bash(*git*merge*)'],
@@ -71,13 +45,10 @@ describe('PreToolUse gate matchers (go-to-k/cdk-real-drift#1801)', () => {
   it('finds the gate hooks', () => {
     const names = new Set(hooks.map((h) => h.name));
     for (const gate of Object.keys(REQUIRED)) expect(names.has(gate)).toBe(true);
-    // The floor is the sum of REQUIRED's own rows, so it cannot go stale
-    // against the table it guards.
     const declared = Object.values(REQUIRED).reduce((n, ps) => n + ps.length, 0);
     expect(hooks.length).toBeGreaterThanOrEqual(declared);
   });
 
-  // THE regression case: this exact join disabled every gate in the repo.
   it('no `if` joins patterns with `or` — that matches nothing and disables the hook', () => {
     const joined = hooks
       .filter((h) => / or /.test(h.condition))
@@ -111,12 +82,6 @@ describe('PreToolUse gate matchers (go-to-k/cdk-real-drift#1801)', () => {
     });
   }
 
-  // `git -C <path> commit` and `gh -R <owner/repo> pr create` put a FLAG between
-  // the command and its verb, so a pattern demanding them adjacent
-  // (`Bash(*git commit*)`) never selects those spellings — while the flow's own
-  // guidance tells an agent to use `git -C` in multi-repo sessions, steering
-  // straight into the gap (found 2026-08-21, the same class as
-  // go-to-k/cdk-real-drift#1801). Simulate the glob to keep it closed.
   it('a flag between the command and its verb still selects the gate', () => {
     const globToRe = (pattern: string) =>
       new RegExp(
@@ -129,10 +94,7 @@ describe('PreToolUse gate matchers (go-to-k/cdk-real-drift#1801)', () => {
       );
     const selects = (gate: string, spelling: string) =>
       hooks.filter((h) => h.name === gate).some((h) => globToRe(h.condition).test(spelling));
-    // `git push` rather than `git commit`: with branch-gate gone, no surviving
-    // gate is selected on a commit, so a commit spelling here would assert
-    // nothing. The SHAPES are the ones that matter either way -- a global flag
-    // between the command and its verb, and a chained second command.
+    // Use `git push`: no gate is selected on a commit, so a commit spelling asserts nothing.
     for (const spelling of [
       'git push origin HEAD',
       'git -C /w/t push origin HEAD',

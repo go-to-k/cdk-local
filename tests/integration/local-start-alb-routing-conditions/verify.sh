@@ -1,26 +1,4 @@
 #!/usr/bin/env bash
-# verify.sh — cdkl start-alb host-header + fixed-response routing integ test
-# (#123 deferred listener-rule slice, no AWS deploy)
-#
-# Names an Application Load Balancer whose single HTTP:80 listener routes by the
-# request Host header across TWO ECS services, with a fixed-response default:
-#   - default action            -> fixed-response 418, body "default-fixed"
-#   - host-header api.cdklocal.test (ListenerRule priority 10) -> api service
-#   - host-header web.cdklocal.test (ListenerRule priority 20) -> web service
-# Asserts:
-#   - The host-side ALB front-door endpoint comes up on the --lb-port host port.
-#   - The host-header rules were logged in the front-door routing table.
-#   - GET / with Host: api.cdklocal.test -> reaches the api service.
-#   - GET / with Host: web.cdklocal.test -> reaches the web service (different svc).
-#   - GET / with an unmatched Host        -> the fixed-response default (418
-#     "default-fixed"), synthesized by the front-door with no backing replica.
-#   - SIGTERM tears every container + network + front-door socket down.
-#   - Re-booted with --assume-host 80=api.cdklocal.test (go-to-k/cdk-local#862):
-#     the banner names the assumed host, a request with NO matching Host (and
-#     one with Host: web.cdklocal.test) reaches the api service, and the api
-#     replica receives Host: api.cdklocal.test; teardown is clean again.
-#
-#     bash tests/integration/local-start-alb-routing-conditions/verify.sh
 
 set -euo pipefail
 
@@ -67,8 +45,6 @@ OUT_FILE=$(mktemp)
 trap 'rm -f "${OUT_FILE}"; cleanup' EXIT
 
 echo "==> start-alb: naming the ALB (web + api, DesiredCount=1 each), front-door on host port ${LB_HOST_PORT}"
-# Remap the privileged listener port 80 to a non-privileged host port so the
-# front-door binds without root (the macOS Docker Desktop privileged-port path).
 ${CDKL} start-alb CdkLocalStartAlbRoutingConditionsFixture:WebLB \
   --container-host 127.0.0.1 --lb-port "80=${LB_HOST_PORT}" \
   > "${OUT_FILE}" 2>&1 &
@@ -113,8 +89,6 @@ fi
 echo "    OK: front-door banner + host-header rules + fixed-response default present"
 
 echo "==> Asserting the fixed-response default serves immediately (no backing replica needed)"
-# The front-door binds before any replica is up; a fixed-response default needs
-# no pool, so an unmatched-Host request should return 418 "default-fixed" at once.
 FIXED_READY=0
 for _ in $(seq 1 30); do
   FIXED_CODE=$(curl -s -o /tmp/cdkl-cond-fixed.$$ -w '%{http_code}' \
@@ -240,10 +214,7 @@ if curl -fsS --max-time 2 "http://127.0.0.1:${LB_HOST_PORT}/" >/dev/null 2>&1; t
   exit 1
 fi
 
-# ---------------------------------------------------------------------------
-# Phase 2: --assume-host (go-to-k/cdk-local#862). The per-listener form names
-# the ALB LISTENER port (80), not the remapped host port.
-# ---------------------------------------------------------------------------
+# `--assume-host` takes the ALB listener port (80), not the remapped host port.
 : > "${OUT_FILE}"
 echo "==> start-alb --assume-host 80=api.cdklocal.test"
 ${CDKL} start-alb CdkLocalStartAlbRoutingConditionsFixture:WebLB \
@@ -277,7 +248,7 @@ echo "    OK: banner names the assumed host"
 echo "==> Asserting a request with no matching Host reaches the api service as api.cdklocal.test"
 ASSUMED_RESP=""
 for _ in $(seq 1 90); do
-  # No -H: curl sends Host: 127.0.0.1:<port>, which matches no rule unless assumed.
+  # No -H on purpose: curl's default Host matches no rule unless a host is assumed.
   ASSUMED_RESP=$(curl -fsS "http://127.0.0.1:${LB_HOST_PORT}/" 2>/dev/null || true)
   if [[ "${ASSUMED_RESP}" == api\ * ]]; then break; fi
   if ! kill -0 "${CDKL_PID}" 2>/dev/null; then

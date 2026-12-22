@@ -8,11 +8,7 @@ import * as sqs from 'aws-cdk-lib/aws-sqs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-/**
- * Run every Lambda here at the HOST's CPU architecture (issue #560): an
- * undeclared architecture defaults to X86_64 and runs under emulation on an
- * arm64 host. See `tests/unit/integ-fixture-host-architecture.test.ts`.
- */
+/** Host arch on purpose: an emulated X86_64 container on an arm64 host is flaky. */
 const HOST_ARCHITECTURE =
   process.arch === 'arm64' ? lambda.Architecture.ARM_64 : lambda.Architecture.X86_64;
 
@@ -26,7 +22,6 @@ function fn(scope: Construct, id: string, env: Record<string, string>): lambda.F
   });
 }
 
-/** `Stack/Inner/Deeper/DeepFn`: both values are two hops away (Inner's bucket, the root's queue). */
 class DeeperStack extends cdk.NestedStack {
   constructor(scope: Construct, id: string, b: s3.Bucket, q: sqs.Queue) {
     super(scope, id);
@@ -34,7 +29,6 @@ class DeeperStack extends cdk.NestedStack {
   }
 }
 
-/** `Stack/Inner/*`: a bucket of its own plus the root stack's queue passed in as a template parameter. */
 class InnerStack extends cdk.NestedStack {
   constructor(scope: Construct, id: string, q: sqs.Queue) {
     super(scope, id);
@@ -44,11 +38,6 @@ class InnerStack extends cdk.NestedStack {
   }
 }
 
-/**
- * Fixture for `cdkl invoke --from-cfn-stack` against a deployed stack with
- * NESTED stacks (go-to-k/cdk-local#986): a nested stack's template parameters
- * (parent values CDK passes in) must resolve from the PARENT's deployed state.
- */
 export class LocalInvokeNestedStackFromCfnStackStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);

@@ -1,35 +1,4 @@
 #!/usr/bin/env bash
-#
-# Real-Docker validation for `cdkl start-agentcore` — the long-running serve
-# that boots a Bedrock AgentCore Runtime container ONCE, keeps it warm, and
-# serves its native contract until SIGTERM (issue #454). All four protocols are
-# served; this fixture covers the three distinct wire shapes:
-#
-#   - HTTP  (EchoAgent) — POST /invocations + GET /ping on 8080, plus the /ws
-#     WebSocket bridge so a header-less client (the browser path) can hold an
-#     interactive multi-frame session.
-#   - MCP   (McpAgent)  — POST /mcp on 8000 (JSON-RPC, no /ws).
-#   - A2A   (A2aAgent)  — POST / on 9000 (JSON-RPC, no /ws).
-#
-# Plus the slice-4a inbound-auth surface (issue #454):
-#   - JwtAgent (HTTP + customJwtAuthorizer) — the warm serve verifies the
-#     caller's token PER REQUEST against a LOCAL JWKS sidecar: 401 (missing) /
-#     403 (wrong audience) / 200 (valid), and GET /ping stays unauthenticated.
-#   - EchoAgent --sigv4 — each forwarded request is AWS4-HMAC-SHA256 signed
-#     (service bedrock-agentcore) so the container sees the cloud's header set.
-#
-# Fully local — no AWS resources are deployed. Each Runtime is built from a
-# local Dockerfile. For each protocol the serve is booted, hit TWICE against
-# the SAME warm container, then torn down. The HTTP /ws probe connects with the
-# Node global WebSocket (no custom headers, exactly like a browser) and asserts
-# the bridge injects a session-id and a frame round-trips. After every serve we
-# assert no `cdkl-agentcore-*` container leaks.
-#
-# Run via `/run-integ local-start-agentcore` (recommended) or directly:
-#
-#     bash tests/integration/local-start-agentcore/verify.sh
-#
-# Requires Docker.
 
 set -euo pipefail
 
@@ -53,8 +22,6 @@ JWT_AUD="cdkl-agentcore-aud"
 CDKL_PID=""
 SIDECAR_PID=""
 OUT_FILE="$(mktemp)"
-# Set by the --watch step (step 11): the agent source + Dockerfile it edits +
-# their backups, so cleanup always restores the committed fixture even on abort.
 AGENT_SRC=""
 AGENT_SRC_BACKUP=""
 AGENT_DOCKERFILE=""
@@ -108,8 +75,6 @@ fail() {
   exit 1
 }
 
-# Boot `cdkl start-agentcore <target>` into the background, replacing any prior
-# server. Truncates OUT_FILE so each serve's ready lines are read fresh.
 boot_serve() {
   stop_server
   : > "${OUT_FILE}"
@@ -118,8 +83,6 @@ boot_serve() {
   CDKL_PID=$!
 }
 
-# Poll OUT_FILE for a `grep -Eo` pattern (the ready line), echoing the match.
-# Fails if the server exits or the line never appears within the window.
 wait_for_ready() {
   local pattern="$1" found=""
   for _ in $(seq 1 480); do
@@ -155,7 +118,6 @@ CDKL_PID=$!
 
 WS_URL=""
 for _ in $(seq 1 480); do
-  # Ready line: "Server listening on ws://127.0.0.1:<port>/ws  (EchoAgent (AgentCore WebSocket))"
   line="$(grep -Eo 'Server listening on ws://[^ ]+/ws' "${OUT_FILE}" | head -1 || true)"
   if [ -n "${line}" ]; then WS_URL="${line#Server listening on }"; break; fi
   kill -0 "${CDKL_PID}" 2>/dev/null || fail "start-agentcore exited before it was ready"
@@ -170,23 +132,17 @@ if ! node ws-probe.mjs "${WS_URL}"; then
 fi
 
 echo "[verify] step 5: HTTP contract serve (POST /invocations + GET /ping) on the same warm container (#454)"
-# Ready line: "HTTP contract served on http://127.0.0.1:<port> - POST .../invocations, GET .../ping"
 HTTP_URL="$(grep -Eo 'HTTP contract served on http://[^ ]+' "${OUT_FILE}" | head -1 | sed 's/HTTP contract served on //')"
 [ -n "${HTTP_URL}" ] || fail "start-agentcore did not print its HTTP serve URL"
 echo "[verify]   http: ${HTTP_URL}"
-# Two sequential POSTs hit the SAME warm container booted at step 3 — no
-# re-boot per request (the warm-serve guarantee). The serve injects a
-# per-request session-id (the header-less curl never sent one).
 R1="$(curl -s -X POST "${HTTP_URL}/invocations" -d '{"hello":"http-1"}')"
 echo "${R1}" | grep -q 'http-1' || fail "first /invocations did not echo the body: ${R1}"
 echo "${R1}" | grep -q '"sessionId":null' && fail "serve did not inject a session-id: ${R1}"
 echo "${R1}" | grep -q '"sessionId":"' || fail "serve did not inject a session-id: ${R1}"
 R2="$(curl -s -X POST "${HTTP_URL}/invocations" -d '{"hello":"http-2"}')"
 echo "${R2}" | grep -q 'http-2' || fail "second /invocations (warm reuse) did not echo the body: ${R2}"
-# An SSE response streams through the proxy pipe untouched.
 SSE="$(curl -s -X POST "${HTTP_URL}/invocations" -d '{"stream":true}')"
 echo "${SSE}" | grep -q '\[DONE\]' || fail "SSE /invocations did not stream through the serve: ${SSE}"
-# GET /ping proxies to the container.
 PING="$(curl -s "${HTTP_URL}/ping")"
 echo "${PING}" | grep -q 'Healthy' || fail "/ping did not proxy through the serve: ${PING}"
 echo "[verify]   HTTP serve OK: 2x /invocations + SSE + /ping handled by the one warm container"
@@ -197,17 +153,11 @@ assert_no_orphans "HTTP serve shutdown"
 
 echo "[verify] step 7: boot \`cdkl start-agentcore ${MCP_TARGET}\` (MCP warm serve, POST /mcp, no /ws)"
 boot_serve "${MCP_TARGET}"
-# Ready line: "MCP contract served on http://127.0.0.1:<port>/mcp — POST ..."
 MCP_URL="$(wait_for_ready 'MCP contract served on http://[^ ]+' || true)"
 MCP_URL="${MCP_URL#MCP contract served on }"
 [ -n "${MCP_URL}" ] || fail "start-agentcore did not print its MCP contract URL"
 echo "[verify]   mcp: ${MCP_URL}"
-# An MCP runtime has no /ws — the ws:// line must NOT be printed.
 grep -q 'Server listening on ws://' "${OUT_FILE}" && fail "MCP serve unexpectedly advertised a /ws endpoint"
-# Two JSON-RPC tools/list POSTs hit the SAME warm container booted once above.
-# The fixture embeds a per-process `_warmCount`; it goes 1 -> 2 ONLY if the
-# same warm process served both (a boot-per-request would reset it to 1 each
-# time), so this proves the warm-reuse guarantee, not just "served twice".
 MCP_JSONRPC='{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 M1="$(curl -s -X POST "${MCP_URL}" -H 'content-type: application/json' -d "${MCP_JSONRPC}")"
 echo "${M1}" | grep -q 'add_numbers' || fail "first POST /mcp tools/list did not return the tool list: ${M1}"
@@ -221,14 +171,11 @@ assert_no_orphans "MCP serve shutdown"
 
 echo "[verify] step 8: boot \`cdkl start-agentcore ${A2A_TARGET}\` (A2A warm serve, POST /, no /ws)"
 boot_serve "${A2A_TARGET}"
-# Ready line: "A2A contract served on http://127.0.0.1:<port>/ — POST ..."
 A2A_URL="$(wait_for_ready 'A2A contract served on http://[^ ]+' || true)"
 A2A_URL="${A2A_URL#A2A contract served on }"
 [ -n "${A2A_URL}" ] || fail "start-agentcore did not print its A2A contract URL"
 echo "[verify]   a2a: ${A2A_URL}"
 grep -q 'Server listening on ws://' "${OUT_FILE}" && fail "A2A serve unexpectedly advertised a /ws endpoint"
-# Two JSON-RPC POSTs (getCard then tasks/send) against the SAME warm container.
-# The embedded `_warmCount` goes 1 -> 2 only if one warm process served both.
 A1="$(curl -s -X POST "${A2A_URL}" -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"agent/getCard"}')"
 echo "${A1}" | grep -q 'fixture-a2a-agent' || fail "first POST / agent/getCard did not return the agent card: ${A1}"
 echo "${A1}" | grep -q '"_warmCount":1' || fail "first POST / did not report warm count 1: ${A1}"
@@ -240,9 +187,6 @@ stop_server
 assert_no_orphans "A2A serve shutdown"
 
 echo "[verify] step 9: JWT-protected warm serve — per-request inbound JWT gate (401/403/200) (#454)"
-# Boot the local JWKS sidecar the JwtAgent's customJwtAuthorizer discovery URL
-# points at. The HOST-side verifier (in cdkl) fetches the discovery + JWKS from
-# it to verify each caller's token per request.
 SIDECAR_LOG="$(mktemp)"
 node jwks-sidecar.mjs "${SIDECAR_PORT}" > "${SIDECAR_LOG}" 2>&1 &
 SIDECAR_PID=$!
@@ -256,23 +200,18 @@ curl -fsS --max-time 2 "${SIDECAR_ISSUER}/.well-known/jwks.json" >/dev/null 2>&1
 rm -f "${SIDECAR_LOG}"
 echo "[verify]   JWKS sidecar reachable at ${SIDECAR_ISSUER}"
 
-# Boot the JWT serve with NO --bearer-token: the per-request inbound gate is the
-# surface (the cloud verifies the CALLER's token, not a boot default).
 boot_serve "${JWT_TARGET}"
 JWT_HTTP_URL="$(wait_for_ready 'HTTP contract served on http://[^ ]+' || true)"
 JWT_HTTP_URL="${JWT_HTTP_URL#HTTP contract served on }"
 [ -n "${JWT_HTTP_URL}" ] || fail "JWT serve did not print its HTTP contract URL"
 echo "[verify]   jwt http: ${JWT_HTTP_URL}"
 
-# 401 — no Authorization on a customJwtAuthorizer runtime.
 S401="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${JWT_HTTP_URL}/invocations" -d '{"q":"no-token"}')"
 [ "${S401}" = "401" ] || fail "expected 401 for a missing token, got ${S401}"
-# 403 — valid signature + issuer + expiry, but the wrong audience.
 BAD_JWT="$(node sign-jwt.mjs --iss "${SIDECAR_ISSUER}" --aud wrong-aud --exp-offset 300)"
 S403="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${JWT_HTTP_URL}/invocations" \
   -H "authorization: Bearer ${BAD_JWT}" -d '{"q":"bad-aud"}')"
 [ "${S403}" = "403" ] || fail "expected 403 for a wrong-audience token, got ${S403}"
-# 200 — a token signed by the sidecar key with the right iss + aud.
 GOOD_JWT="$(node sign-jwt.mjs --iss "${SIDECAR_ISSUER}" --aud "${JWT_AUD}" --exp-offset 300)"
 GOOD_RESP="$(curl -s -w $'\n%{http_code}' -X POST "${JWT_HTTP_URL}/invocations" \
   -H "authorization: Bearer ${GOOD_JWT}" -d '{"q":"valid"}')"
@@ -280,7 +219,6 @@ GOOD_CODE="$(printf '%s' "${GOOD_RESP}" | tail -1)"
 GOOD_BODY="$(printf '%s' "${GOOD_RESP}" | sed '$d')"
 [ "${GOOD_CODE}" = "200" ] || fail "expected 200 for a valid token, got ${GOOD_CODE}: ${GOOD_BODY}"
 printf '%s' "${GOOD_BODY}" | grep -q 'valid' || fail "valid-token /invocations did not echo the body: ${GOOD_BODY}"
-# GET /ping is an unauthenticated health check even on a JWT-protected serve.
 PING_CODE="$(curl -s -o /dev/null -w '%{http_code}' "${JWT_HTTP_URL}/ping")"
 [ "${PING_CODE}" = "200" ] || fail "GET /ping should be unauthenticated, got ${PING_CODE}"
 echo "[verify]   JWT gate OK: 401 (missing) / 403 (wrong aud) / 200 (valid) + unauthenticated /ping"
@@ -289,8 +227,6 @@ assert_no_orphans "JWT serve shutdown"
 stop_sidecar
 
 echo "[verify] step 10: --sigv4 signs each forwarded request (EchoAgent, no authorizer) (#454)"
-# cdkl signs host-side with shell credentials; the warm container receives the
-# AWS4-HMAC-SHA256 Authorization + X-Amz-* headers and echoes the Authorization.
 : > "${OUT_FILE}"
 # shellcheck disable=SC2086
 AWS_ACCESS_KEY_ID=AKIDINTEGTESTSIGV4 \
@@ -316,7 +252,6 @@ AGENT_SRC="${TEST_DIR}/agent/server.js"
 AGENT_SRC_BACKUP="$(mktemp)"
 cp "${AGENT_SRC}" "${AGENT_SRC_BACKUP}"
 
-# Boot the HTTP serve with --watch (watches the fixture cwd for source edits).
 : > "${OUT_FILE}"
 ${CLI} start-agentcore "${TARGET}" --host 127.0.0.1 --port 0 --watch > "${OUT_FILE}" 2>&1 &
 CDKL_PID=$!
@@ -324,24 +259,17 @@ WATCH_HTTP_URL="$(wait_for_ready 'HTTP contract served on http://[^ ]+' || true)
 WATCH_HTTP_URL="${WATCH_HTTP_URL#HTTP contract served on }"
 [ -n "${WATCH_HTTP_URL}" ] || fail "--watch serve did not print its HTTP contract URL"
 echo "[verify]   watch http: ${WATCH_HTTP_URL}"
-# Confirm the watcher started.
 grep -q 'Watching .* for source changes' "${OUT_FILE}" || fail "--watch did not start the file watcher"
 
-# Pre-edit: the response does NOT carry the watch marker.
 R_PRE="$(curl -s -X POST "${WATCH_HTTP_URL}/invocations" -d '{"q":"pre-reload"}')"
 echo "${R_PRE}" | grep -q 'WATCH-V2' && fail "watchVersion present before the edit: ${R_PRE}"
 
-# Edit the agent source (interpreted-language handler, no Dockerfile change) so
-# the classifier picks soft-reload: inject a watchVersion field into the
-# /invocations response.
 node -e "const f='${AGENT_SRC}';const fs=require('fs');let s=fs.readFileSync(f,'utf8');s=s.replace(/greeting: process.env.GREETING \?\? 'unset',/g, \"greeting: process.env.GREETING ?? 'unset', watchVersion: 'WATCH-V2',\");fs.writeFileSync(f,s);"
 
-# Wait until the Nth "Reload complete." line appears (re-synth + classify +
-# reload + ready). Fails if the serve exits or the count never reaches N.
 wait_reload_count() {
   local want="$1"
   for _ in $(seq 1 300); do
-    # grep -c prints 0 AND exits 1 on no match, so `|| echo 0` would yield "0\n0".
+    # `grep -c` prints 0 AND exits 1 on no match, so `|| echo 0` would yield "0\n0".
     local n
     n="$(grep -c 'Reload complete.' "${OUT_FILE}" 2>/dev/null)" || n="${n:-0}"
     [ "${n}" -ge "${want}" ] && return 0
@@ -351,7 +279,6 @@ wait_reload_count() {
   return 1
 }
 
-# Reload 1 (soft-reload): the source-only edit flips the asset hash.
 wait_reload_count 1 || fail "--watch did not complete the first reload within 150s"
 [ "$(grep -c 'verdict=soft-reload' "${OUT_FILE}")" -ge 1 ] \
   || fail "expected verdict=soft-reload for a source-only edit"
@@ -359,9 +286,6 @@ R_POST="$(curl -s -X POST "${WATCH_HTTP_URL}/invocations" -d '{"q":"post-reload-
 echo "${R_POST}" | grep -q 'WATCH-V2' || fail "reloaded serve did not serve the new code: ${R_POST}"
 echo "[verify]   reload 1 OK: verdict=soft-reload -> WATCH-V2 served on the SAME serve port"
 
-# Reload 2 (soft-reload again) — proves the asset hash ADVANCES per reload: the
-# old hash is now WATCH-V2's, so a WATCH-V2 -> WATCH-V3 edit still flips it. If
-# the old hash had not advanced (stuck at boot), this would misclassify.
 node -e "const f='${AGENT_SRC}';const fs=require('fs');let s=fs.readFileSync(f,'utf8');s=s.replace(/WATCH-V2/g,'WATCH-V3');fs.writeFileSync(f,s);"
 wait_reload_count 2 || fail "--watch did not complete the second reload within 150s"
 [ "$(grep -c 'verdict=soft-reload' "${OUT_FILE}")" -ge 2 ] \
@@ -370,9 +294,6 @@ R_POST2="$(curl -s -X POST "${WATCH_HTTP_URL}/invocations" -d '{"q":"post-reload
 echo "${R_POST2}" | grep -q 'WATCH-V3' || fail "second reload did not serve WATCH-V3: ${R_POST2}"
 echo "[verify]   reload 2 OK: hash advanced -> second soft-reload -> WATCH-V3 served"
 
-# Reload 3 (REBUILD): a Dockerfile edit forces the rebuild path (the classifier
-# routes a Dockerfile change to rebuild). The rebuild boots a fresh container on
-# a NEW port with the CURRENT source (WATCH-V3) and re-points the live serve.
 AGENT_DOCKERFILE="${TEST_DIR}/agent/Dockerfile"
 AGENT_DOCKERFILE_BACKUP="$(mktemp)"
 cp "${AGENT_DOCKERFILE}" "${AGENT_DOCKERFILE_BACKUP}"
