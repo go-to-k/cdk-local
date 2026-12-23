@@ -10,7 +10,7 @@ CONSUMER_STACK="$(integ_stack_name CdkLocalRunTaskProducerSecretConsumer)"
 API_KEY_EXPORT="$(integ_scoped_name cdkl-producer-secret-api-key)"
 PLAIN_VALUE="plain-export-value-v1"
 DB_SECRET_VALUE="integ-db-secret-value-v1"
-SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
+SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-$(docker version --format '{{.Server.Arch}}')"
 BUSYBOX_IMAGE="public.ecr.aws/docker/library/busybox:1.36"
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"

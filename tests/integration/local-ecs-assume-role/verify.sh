@@ -9,7 +9,7 @@ export AWS_REGION="${REGION}"
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdkLocalEcsAssumeRoleFixture)"
 TASKS_STACK="$(integ_stack_name CdkLocalEcsAssumeRoleTasks)"
-SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
+SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-$(docker version --format '{{.Server.Arch}}')"
 CLI_IMAGE="public.ecr.aws/aws-cli/aws-cli:2.31.0"
 TASK_ROLE_CIDR="169.254.170.0/24"
 

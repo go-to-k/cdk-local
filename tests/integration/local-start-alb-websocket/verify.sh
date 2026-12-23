@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 CDKL="node ../../../dist/cli.js"
 PYTHON_IMAGE="public.ecr.aws/docker/library/python:3.12-alpine"
 LAMBDA_IMAGE="public.ecr.aws/lambda/nodejs:20"
-SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
+SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-$(docker version --format '{{.Server.Arch}}')"
 LB_ECS_PORT=18176   # non-privileged host port for ALB listener 80 (ECS)
 LB_LAMBDA_PORT=18177 # non-privileged host port for ALB listener 81 (Lambda)
 

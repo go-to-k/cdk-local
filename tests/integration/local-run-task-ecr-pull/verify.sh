@@ -12,7 +12,7 @@ STACK="$(integ_stack_name CdkLocalRunTaskEcrPullFixture)"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 TEST_DIR="${REPO_ROOT}/tests/integration/local-run-task-ecr-pull"
 CLI="node ${REPO_ROOT}/dist/cli.js"
-SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
+SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-$(docker version --format '{{.Server.Arch}}')"
 NGINX_IMAGE="public.ecr.aws/nginx/nginx:alpine"
 
 # Resolve DOCKER_HOST before switching DOCKER_CONFIG: docker contexts live in the config

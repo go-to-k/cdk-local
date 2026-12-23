@@ -2032,8 +2032,11 @@ cross-service discovery is provided via the `start-service` Cloud Map
 DNS overlay; ALB-emulated path/host-based routing remains deferred.
 
 **Requires Docker.** The first run pulls the AWS-published
-`amazon/amazon-ecs-local-container-endpoints:latest-amd64` sidecar (a
-small Go binary maintained by awslabs) plus each container's image.
+`amazon/amazon-ecs-local-container-endpoints` sidecar (a small
+Go binary maintained by awslabs) plus each container's image. The sidecar tag
+is `latest-arm64` when the Docker engine is arm64 (such as on Apple silicon)
+and `latest-amd64` otherwise; `--platform` does not change it. Docker pulls
+the tag even with `--no-pull` if it is not cached.
 
 ### `run-task` target resolution
 
@@ -2074,7 +2077,7 @@ For every task invocation cdk-local:
    `--cluster <name>-task-<random>`) with subnet `169.254.170.0/24` with a task role,
    else `169.254.171.0/24` or the next free `169.254.<N>.0/24` (see below).
 2. Starts the AWS-published
-   `amazon/amazon-ecs-local-container-endpoints:latest-amd64` sidecar
+   `amazon/amazon-ecs-local-container-endpoints` sidecar
    on the network at `.2` of that subnet (the well-known `169.254.170.2`
    with a task role).
 3. Starts every user container on the same network with
