@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 CDKL="node ../../../dist/cli.js"
-SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
+SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-$(docker version --format '{{.Server.Arch}}')"
 NGINX_IMAGE="public.ecr.aws/nginx/nginx:alpine"
 AWSCLI_IMAGE="public.ecr.aws/aws-cli/aws-cli:2.31.0"
 

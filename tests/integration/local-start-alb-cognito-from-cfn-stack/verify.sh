@@ -6,7 +6,7 @@ REGION="${AWS_REGION:-us-east-1}"
 export AWS_REGION="${REGION}"
 source "$(dirname "${BASH_SOURCE[0]}")/../_lib/stack-name.sh"
 STACK="$(integ_stack_name CdkLocalStartAlbCognitoFromCfnStackFixture)"
-SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
+SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-$(docker version --format '{{.Server.Arch}}')"
 LB_HOST_PORT=18296
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"

@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 CDKL="node ../../../dist/cli.js"
-SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
+SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-$(docker version --format '{{.Server.Arch}}')"
 WEB_IMAGE="public.ecr.aws/docker/library/python:3.12-alpine"
 LB_HOST_PORT=18086 # non-privileged host port the front-door binds (listener port 80 remapped)
 LB_HOST_PORT_HTTPS=18443 # non-privileged host port for the cloud-HTTPS:443 listener (#198)

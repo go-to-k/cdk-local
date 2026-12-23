@@ -9,7 +9,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/../_lib/image-cleanup.sh"
 cd "$(dirname "$0")"
 
 CDKL="node ../../../dist/cli.js"
-SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-amd64"
+SIDECAR_IMAGE="amazon/amazon-ecs-local-container-endpoints:latest-$(docker version --format '{{.Server.Arch}}')"
 LB_HOST_PORT=18087 # non-privileged host port the front-door binds (listener port 80 remapped)
 
 SERVER_SH="webapp/server.sh"

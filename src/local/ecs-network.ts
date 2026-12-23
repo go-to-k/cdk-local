@@ -19,7 +19,7 @@ import { displayToolOutput } from '../utils/ident-display.js';
 
 const execFileAsync = promisify(execFile);
 
-export const METADATA_ENDPOINT_IMAGE = 'amazon/amazon-ecs-local-container-endpoints:latest-amd64';
+const METADATA_ENDPOINT_REPOSITORY = 'amazon/amazon-ecs-local-container-endpoints';
 
 export const METADATA_ENDPOINT_IP = '169.254.170.2';
 
@@ -28,6 +28,47 @@ export const TASK_ROLE_SUBNET_OCTET = 170;
 
 /** Use `/creds`: `/role*` routes re-assume the role (denied) or 404. */
 export const TASK_ROLE_CREDENTIALS_PATH = '/creds';
+
+interface MetadataEndpointImage {
+  image: string;
+  /** Pass to every pull and run: the image is single-platform, and `DOCKER_DEFAULT_PLATFORM` may name another. */
+  platform: string;
+}
+
+let metadataEndpointImage: Promise<MetadataEndpointImage> | undefined;
+
+/** The sidecar image matching the container engine's architecture, probed once per process. */
+function resolveMetadataEndpointImage(): Promise<MetadataEndpointImage> {
+  // The published `latest` tag is amd64-only, so the architecture must be in the tag.
+  metadataEndpointImage ??= detectEngineArch().then((arch) => ({
+    image: `${METADATA_ENDPOINT_REPOSITORY}:latest-${arch}`,
+    platform: `linux/${arch}`,
+  }));
+  return metadataEndpointImage;
+}
+
+async function detectEngineArch(): Promise<'amd64' | 'arm64'> {
+  let engineArch = '';
+  try {
+    const { stdout } = await execFileAsync(getDockerCmd(), [
+      'version',
+      '--format',
+      '{{.Server.Arch}}',
+    ]);
+    engineArch = stdout.trim();
+  } catch (err) {
+    // Docker-compatible CLIs may not have this template field.
+    const e = err as { stderr?: string };
+    getLogger()
+      .child('ecs-network')
+      .debug(
+        `container engine architecture probe failed: ${displayToolOutput(e.stderr?.trim() || describeExitWithoutArgv(err))}`
+      );
+  }
+  if (engineArch === 'arm64' || engineArch === 'aarch64') return 'arm64';
+  if (engineArch === 'amd64' || engineArch === 'x86_64') return 'amd64';
+  return process.arch === 'arm64' ? 'arm64' : 'amd64';
+}
 
 export function buildEndpointSubnet(subnetOctet: number): {
   cidr: string;
@@ -232,7 +273,8 @@ async function createNetworkAndSidecar(args: {
   const logger = getLogger().child('ecs-network');
   const { networkName, subnetOctets, labels, credentials, cluster, skipPull } = args;
 
-  await pullImage(METADATA_ENDPOINT_IMAGE, skipPull);
+  const { image, platform } = await resolveMetadataEndpointImage();
+  await pullImage(image, skipPull, platform);
 
   const labelArgs = Object.entries(labels ?? {}).flatMap(([k, v]) => ['--label', `${k}=${v}`]);
   let sidecarIp: string | undefined;
@@ -306,10 +348,13 @@ async function startSidecar(args: {
 }): Promise<string> {
   const logger = getLogger().child('ecs-network');
   const { networkName, sidecarIp, credentials, cluster } = args;
+  const { image, platform } = await resolveMetadataEndpointImage();
   const sidecarArgs: string[] = [
     'run',
     '-d',
     '--rm',
+    '--platform',
+    platform,
     '--name',
     `${networkName}-metadata`,
     '--network',
@@ -334,7 +379,7 @@ async function startSidecar(args: {
   if (sidecarCollisions.length > 0) {
     logger.warn(describeRefusedSensitiveEnvKeys('Metadata sidecar', sidecarCollisions));
   }
-  sidecarArgs.push(METADATA_ENDPOINT_IMAGE);
+  sidecarArgs.push(image);
   warnFinchArgvExposure(Object.keys(sidecarPassthroughEnv));
 
   logger.info(`Starting ECS local-container-endpoints sidecar at ${sidecarIp}...`);
