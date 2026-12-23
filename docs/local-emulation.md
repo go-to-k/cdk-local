@@ -2807,8 +2807,8 @@ docker hangs.
 | --- | --- |
 | Local load-balancer emulator (listener + round-robin + ALB listener-rule routing) | Use `cdkl start-alb` instead — it boots the ECS service(s) behind an ALB plus a host-side front-door on each listener port, honoring all six listener-rule conditions, weighted forwards, redirect / fixed-response actions, and authenticate-cognito / authenticate-oidc. `cdkl start-service` on its own stays pure-compute: a single-replica service is reached via its published container ports; any replica is reached via its docker network IP / alias (multi-replica services skip the host-port publish — see the host-port note above). NLB and target-group health checks remain out of scope. |
 | Envoy sidecar (L7 routing / retries / circuit breaking / mTLS) | Deferred follow-up — Cloud Map DNS overlay covers ~80% of debugging use cases; the missing 20% requires the AWS-published Envoy image (~120MB / task). DNS-only mode is the default. |
-| Rolling deployment strategy (`DeploymentConfiguration.MaximumPercent` etc.) | Follow-up — meaningful only with the LB emulator. |
-| `HealthCheckGracePeriodSeconds` runtime semantics | Field is parsed and surfaced on `ResolvedEcsService` but not yet acted on. Becomes load-bearing when the LB emulator ships (today's restart policy fires on essential-container exit code, not health-check failure). |
+| Rolling deployment strategy (`DeploymentConfiguration.MaximumPercent` etc.) | Follow-up — meaningful only behind `cdkl start-alb`. |
+| `HealthCheckGracePeriodSeconds` runtime semantics | Field is parsed and surfaced on `ResolvedEcsService` but not yet acted on. It has no effect behind `cdkl start-alb` either, which does not emulate target-group health checks (the restart policy fires on essential-container exit code, not health-check failure). |
 
 ### `awsvpc` network mode
 
