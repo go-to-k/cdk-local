@@ -2029,7 +2029,8 @@ with a `[<name>]` prefix, propagate the essential container's exit
 code. For long-running ECS Services with replicas + restart policy, use
 `cdkl start-service` (covered below). Service Connect / Cloud Map
 cross-service discovery is provided via the `start-service` Cloud Map
-DNS overlay; ALB-emulated path/host-based routing remains deferred.
+DNS overlay; ALB listener-rule routing (path, host, and the other rule
+conditions) is provided by `cdkl start-alb`.
 
 **Requires Docker.** The first run pulls the AWS-published
 `amazon/amazon-ecs-local-container-endpoints` sidecar (a small
