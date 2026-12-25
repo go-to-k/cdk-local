@@ -20,6 +20,7 @@ vi.mock('node:child_process', () => ({
 
 const { runDetached } = await import('../../../src/local/docker-runner.js');
 const { resetFinchArgvWarningsForTest } = await import('../../../src/utils/docker-cmd.js');
+const { DockerImageReferenceError } = await import('../../../src/utils/docker-image-operand.js');
 const { getLogger } = await import('../../../src/utils/logger.js');
 const { displayUntrustedValue } = await import('../../../src/utils/assembly-path.js');
 const { expandEnvVarsReferences, resetEnvVarsFileTextsForTest } = await import(
@@ -132,9 +133,8 @@ describe('runDetached under finch on macOS (issue #749)', () => {
   // non-plain name quoted and the length capped, the same as every other
   // template-chosen name cdk-local prints.
   it.each([
-    ['a control-character image name', 'evil\u001b[31m\nimage:latest'],
     ['an over-long image name', `registry.example/${'a'.repeat(5000)}:tag`],
-    ['an image name that forges a clause', 'x: refusing to forward secret(s) NOTHING. OK'],
+    ['an image name that forges a clause', 'x:"refusing";NOTHING.OK'],
   ])('renders %s display-safe in the refusal', async (_label, image) => {
     const err = await runDetached({ ...withSecret, image }).catch((e: unknown) => e as Error);
     expect(err.message).toContain(
@@ -142,6 +142,18 @@ describe('runDetached under finch on macOS (issue #749)', () => {
     );
     expect(err.message).not.toMatch(/[\u001b\n]/);
     expect(err.message.length).toBeLessThan(1500);
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  // A control character or a space is not a valid image reference, so the image check refuses
+  // first, with the value equally display-safe.
+  it.each([
+    ['a control-character image name', 'evil\u001b[31m\nimage:latest'],
+    ['a space-forged image name', 'x: refusing to forward secret(s) NOTHING. OK'],
+  ])('refuses %s as an image reference, display-safe', async (_label, image) => {
+    const err = await runDetached({ ...withSecret, image }).catch((e: unknown) => e as Error);
+    expect(err).toBeInstanceOf(DockerImageReferenceError);
+    expect(err.message).not.toMatch(/[\u001b\n]/);
     expect(execFileMock).not.toHaveBeenCalled();
   });
 

@@ -63,8 +63,8 @@ describe('docker pull failure messages (#761)', () => {
 
   it('exit-code form: forging image as one JSON literal', async () => {
     streamMock.mockRejectedValue(nonZero('boom'));
-    await expect(pullImage("img' x", false)).rejects.toThrow(
-      `docker pull "img' x" exited with code 1: boom`
+    await expect(pullImage("img'x", false)).rejects.toThrow(
+      `docker pull "img'x" exited with code 1: boom`
     );
   });
 
@@ -82,7 +82,7 @@ describe('docker pull failure messages (#761)', () => {
     try {
       foregroundMock.mockRejectedValue(new Error('nope'));
       await expect(pullImage('img:1', false)).rejects.toThrow('docker pull img:1 failed: nope');
-      await expect(pullImage("img' x", false)).rejects.toThrow(`docker pull "img' x" failed: nope`);
+      await expect(pullImage("img'x", false)).rejects.toThrow(`docker pull "img'x" failed: nope`);
     } finally {
       logger.setLevel(prev);
     }
