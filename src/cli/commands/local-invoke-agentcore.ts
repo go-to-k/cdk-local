@@ -861,7 +861,6 @@ export async function resolveAgentCoreImage(
       'LOCAL_INVOKE_AGENTCORE_NO_ARTIFACT'
     );
   }
-  dockerImageOperand(containerUri, `AgentCore Runtime ${displayIdent(resolved.logicalId)}`);
 
   const manifestPath = resolved.stack.assetManifestPath;
   if (manifestPath) {
@@ -884,6 +883,8 @@ export async function resolveAgentCoreImage(
     }
   }
 
+  // After the manifest match: an unsubstituted fromAsset URI (`${AWS::AccountId}...`) builds locally.
+  dockerImageOperand(containerUri, `AgentCore Runtime ${displayIdent(resolved.logicalId)}`);
   if (parseEcrUri(containerUri)) {
     logger.info(`Pulling agent image from ECR: ${containerUri}`);
     return pullEcrImage(containerUri, {
