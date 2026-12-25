@@ -75,6 +75,8 @@ export async function verifySigV4(
      * a foreign access key id here. A bad signature under the local key is still denied.
      */
     oacFronted?: boolean;
+    /** Deny every unverifiable request, for a caller with no warn-and-pass flag to name. */
+    alwaysStrict?: boolean;
   } = {}
 ): Promise<SigV4VerifyResult> {
   const logger = getLogger();
@@ -162,6 +164,14 @@ export async function verifySigV4(
     );
     const reason = describeCredentialLoadFailure(err);
     const { sigV4StrictByDefault, sigV4OptFlag: optFlag } = getEmbedConfig();
+    if (opts.alwaysStrict) {
+      logger.warn(
+        `AWS_IAM authorizer: could not resolve local AWS credentials (${reason}), so the ` +
+          `request's SigV4 signature cannot be verified; denying it. Configure AWS credentials ` +
+          `cdk-local can read, and sign the request with them.`
+      );
+      return { allow: false, identityHash: undefined };
+    }
     if (opts.strict && !opts.oacFronted) {
       logger.warn(
         sigV4StrictByDefault
@@ -199,6 +209,18 @@ export async function verifySigV4(
       .update(parsed.credentialAccessKeyId.toLowerCase())
       .digest('hex');
     const { sigV4StrictByDefault, sigV4OptFlag: optFlag } = getEmbedConfig();
+    if (opts.alwaysStrict) {
+      if (!warned || !warned.has(dedupKey)) {
+        logger.warn(
+          `AWS_IAM authorizer: request signed with access-key-id '${redactAuthorizationSegment(parsed.credentialAccessKeyId)}', ` +
+            `which differs from the AWS credentials cdk-local resolved locally; SigV4 can only be ` +
+            `verified with the signer's own credentials, so the request is denied. Sign it with ` +
+            `the credentials cdk-local resolves locally.`
+        );
+        rememberWarnedForeignId(warned, dedupKey);
+      }
+      return { allow: false, identityHash: undefined };
+    }
     if (opts.strict && !opts.oacFronted) {
       if (!warned || !warned.has(dedupKey)) {
         logger.warn(

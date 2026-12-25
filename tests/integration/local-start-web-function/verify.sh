@@ -182,4 +182,19 @@ grep -q 'which does not set extract to a literal false' "${OUT_FILE}" \
 grep -q 'Server listening on' "${OUT_FILE}" && fail "an extracting BucketDeployment key was served"
 assert_no_orphans "the extracting BucketDeployment refusal"
 
+echo "[verify] step 12: an IamAuth endpoint answers an unsigned request 403 and never reaches the server"
+boot_serve "${STACK}/IamEndpoint" --port "$((PORT + 6))" --no-pull
+grep -q 'so Lambda authenticates every request with IAM' "${OUT_FILE}" \
+  || fail "the IamAuth gate warning was not printed"
+IAM_STATUS="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$((PORT + 6))/")"
+[ "${IAM_STATUS}" = "403" ] || fail "an unsigned request to the IamAuth endpoint got ${IAM_STATUS}, not 403"
+IAM_BODY="$(curl -s "http://127.0.0.1:$((PORT + 6))/")"
+[ "${IAM_BODY}" = '{"Message":"Forbidden"}' ] || fail "unexpected 403 body: ${IAM_BODY}"
+FORGED_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -H 'x-amz-content-sha256: UNSIGNED-PAYLOAD' \
+  -H 'Authorization: AWS4-HMAC-SHA256 Credential=AKIAFORGED/20260101/us-east-1/lambda/aws4_request, SignedHeaders=host, Signature=00' \
+  "http://127.0.0.1:$((PORT + 6))/")"
+[ "${FORGED_STATUS}" = "403" ] || fail "a forged signature to the IamAuth endpoint got ${FORGED_STATUS}, not 403"
+stop_server
+assert_no_orphans "the IamAuth endpoint serve"
+
 echo "[verify] PASS"

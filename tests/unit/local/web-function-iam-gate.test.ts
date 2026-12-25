@@ -1,0 +1,148 @@
+import { createServer, request, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Sha256 } from '@aws-crypto/sha256-js';
+import { SignatureV4 } from '@smithy/signature-v4';
+import { afterEach, describe, expect, it } from 'vite-plus/test';
+import {
+  startWebFunctionIamGate,
+  webFunctionEndpointRequiresIam,
+  type StartedWebFunctionIamGate,
+} from '../../../src/local/web-function-iam-gate.js';
+import type { ResolvedCredentials } from '../../../src/local/sigv4-verify.js';
+
+const CREDS: ResolvedCredentials = { accessKeyId: 'AKIALOCALEXAMPLE', secretAccessKey: 'local-secret' };
+
+let upstream: Server | undefined;
+let gate: StartedWebFunctionIamGate | undefined;
+const seen: string[] = [];
+
+afterEach(async () => {
+  await gate?.close();
+  await new Promise<void>((r) => (upstream ? upstream.close(() => r()) : r()));
+  upstream = undefined;
+  gate = undefined;
+  seen.length = 0;
+});
+
+async function boot(creds: ResolvedCredentials = CREDS): Promise<number> {
+  upstream = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      seen.push(`${req.method} ${req.url} ${body}`);
+      res.writeHead(201, { 'x-up': '1' });
+      res.end('from-upstream');
+    });
+  });
+  await new Promise<void>((r) => upstream!.listen(0, '127.0.0.1', () => r()));
+  gate = await startWebFunctionIamGate({
+    host: '127.0.0.1',
+    port: 0,
+    upstreamHost: '127.0.0.1',
+    upstreamPort: (upstream.address() as AddressInfo).port,
+    loadCredentials: async () => creds,
+  });
+  return gate.port;
+}
+
+async function signedHeaders(
+  port: number,
+  body: string,
+  opts: { checksum: boolean; creds?: ResolvedCredentials }
+): Promise<Record<string, string>> {
+  const signer = new SignatureV4({
+    applyChecksum: opts.checksum,
+    credentials: opts.creds ?? CREDS,
+    region: 'us-east-1',
+    service: 'lambda',
+    sha256: Sha256,
+  });
+  const signed = await signer.sign({
+    method: 'POST',
+    protocol: 'http:',
+    hostname: '127.0.0.1',
+    port,
+    path: '/items',
+    headers: { host: `127.0.0.1:${port}` },
+    body,
+  } as never);
+  return signed.headers as Record<string, string>;
+}
+
+function post(port: number, headers: Record<string, string>, body: string): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, method: 'POST', path: '/items', headers }, (res) => {
+      let text = '';
+      res.on('data', (c) => (text += c));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+describe('webFunctionEndpointRequiresIam', () => {
+  it('treats only a literal ApplicationManaged as public', () => {
+    expect(webFunctionEndpointRequiresIam('ApplicationManaged')).toBe(false);
+    expect(webFunctionEndpointRequiresIam('IamAuth')).toBe(true);
+    expect(webFunctionEndpointRequiresIam({ Ref: 'X' })).toBe(true);
+    expect(webFunctionEndpointRequiresIam(undefined)).toBe(true);
+  });
+});
+
+describe('startWebFunctionIamGate', () => {
+  it('forwards a request signed with the local credentials and carrying X-Amz-Content-SHA256', async () => {
+    const port = await boot();
+    const res = await post(port, await signedHeaders(port, 'hello', { checksum: true }), 'hello');
+    expect(res).toEqual({ status: 201, text: 'from-upstream' });
+    expect(seen).toEqual(['POST /items hello']);
+  });
+
+  it('answers an unsigned request 403 without reaching the server', async () => {
+    const port = await boot();
+    const res = await post(port, {}, 'hello');
+    expect(res).toEqual({ status: 403, text: '{"Message":"Forbidden"}' });
+    expect(seen).toEqual([]);
+  });
+
+  it('answers a signed request without X-Amz-Content-SHA256 403', async () => {
+    const port = await boot();
+    const headers = await signedHeaders(port, 'hello', { checksum: false });
+    expect(Object.keys(headers).map((k) => k.toLowerCase())).not.toContain('x-amz-content-sha256');
+    expect((await post(port, headers, 'hello')).status).toBe(403);
+    expect(seen).toEqual([]);
+  });
+
+  it('answers a request whose body changed after signing 403', async () => {
+    const port = await boot();
+    const res = await post(port, await signedHeaders(port, 'hello', { checksum: true }), 'tampered');
+    expect(res.status).toBe(403);
+    expect(seen).toEqual([]);
+  });
+
+  it('answers a request signed with other credentials 403 (no warn-and-pass)', async () => {
+    const port = await boot();
+    const other = { accessKeyId: 'AKIAOTHEREXAMPLE', secretAccessKey: 'x' };
+    const res = await post(port, await signedHeaders(port, 'hello', { checksum: true, creds: other }), 'hello');
+    expect(res.status).toBe(403);
+    expect(seen).toEqual([]);
+  });
+
+  it('refuses an upgrade request with 403', async () => {
+    const port = await boot();
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = request({
+        host: '127.0.0.1',
+        port,
+        path: '/ws',
+        headers: { connection: 'upgrade', upgrade: 'websocket' },
+      });
+      req.on('response', (res) => resolve(res.statusCode ?? 0));
+      req.on('upgrade', () => resolve(101));
+      req.on('error', reject);
+      req.end();
+    });
+    expect(status).toBe(403);
+    expect(seen).toEqual([]);
+  });
+});

@@ -524,6 +524,13 @@ async function serveFromOrigin(
   }
 
   if (origin.kind === 'web-function') {
+    if (origin.iamAuth === 'deny') {
+      return {
+        statusCode: 403,
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from('{"Message":"Forbidden"}'),
+      };
+    }
     const target = args.webFunctionOrigins.get(origin.endpointLogicalId);
     if (!target) return undefined;
     const result = await serveWebFunctionOrigin({

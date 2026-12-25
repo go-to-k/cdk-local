@@ -38,8 +38,20 @@ import { ensureDockerAvailable } from '../../local/docker-runner.js';
 import { parseTimeoutMs } from './local-invoke-agentcore.js';
 import type { LambdaContainerEnvOptions } from './local-invoke.js';
 import { resolveWebFunctionTarget } from '../../local/web-function-resolver.js';
-import { webFunctionFidelityWarnings } from '../../local/web-function-service-config.js';
-import { WebFunctionServe, prepareWebFunctionServe } from './web-function-serve.js';
+import {
+  webFunctionFidelityWarnings,
+  webFunctionIamGateWarning,
+} from '../../local/web-function-service-config.js';
+import {
+  WebFunctionServe,
+  prepareWebFunctionServe,
+  webFunctionConnectHost,
+} from './web-function-serve.js';
+import {
+  startWebFunctionIamGate,
+  webFunctionEndpointRequiresIam,
+  type StartedWebFunctionIamGate,
+} from '../../local/web-function-iam-gate.js';
 
 export interface LocalStartWebFunctionOptions extends LambdaContainerEnvOptions {
   app?: string;
@@ -137,17 +149,21 @@ async function localStartWebFunctionCommand(
     logger.warn(line);
   }
 
+  const iamGated =
+    resolved.endpoint !== undefined && webFunctionEndpointRequiresIam(resolved.endpoint.authType);
+  if (iamGated) logger.warn(webFunctionIamGateWarning(resolved.endpoint!));
   const serve = new WebFunctionServe(prepared, {
     envOptions: options,
     ...(profileCredentials !== undefined && { profileCredentials }),
     ...(extraStateProviders !== undefined && { extraStateProviders }),
-    host: options.host,
-    port: options.port,
+    host: iamGated ? '127.0.0.1' : options.host,
+    port: iamGated ? 0 : options.port,
     ...(options.platform !== undefined && { platform: options.platform }),
     skipPull: options.pull === false,
     timeoutMs: options.timeout,
   });
   let shuttingDown = false;
+  let gate: StartedWebFunctionIamGate | undefined;
 
   // Arm before the bundle is extracted, so ^C during extraction or a long pull still removes it.
   const shutdown = async (signal: StopSignal): Promise<void> => {
@@ -170,6 +186,7 @@ async function localStartWebFunctionCommand(
     }
     shuttingDown = true;
     logger.info(`Received ${signal}, shutting down...`);
+    await gate?.close();
     await serve.teardown();
     process.exit(signalExitCode(signal));
   };
@@ -177,8 +194,18 @@ async function localStartWebFunctionCommand(
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
   try {
-    const address = await serve.start();
-    if (!address) return await forever();
+    const started = await serve.start();
+    if (!started) return await forever();
+    let address = started;
+    if (iamGated) {
+      gate = await startWebFunctionIamGate({
+        host: options.host,
+        port: options.port,
+        upstreamHost: started.host,
+        upstreamPort: started.port,
+      });
+      address = { host: webFunctionConnectHost(gate.host), port: gate.port };
+    }
     logger.info(
       `Server listening on http://${formatAuthority(address.host, address.port)}  ` +
         `(${displayIdent(resolved.functionName)} (Lambda web function))`
@@ -186,6 +213,7 @@ async function localStartWebFunctionCommand(
     logger.info('Press ^C to shut down.');
   } catch (err) {
     if (shuttingDown) return await forever();
+    await gate?.close();
     await serve.teardown();
     throw err;
   }
@@ -197,6 +225,7 @@ async function localStartWebFunctionCommand(
   const failure = await serve.exitFailure(
     `The web function container exited (exit code ${exitCode ?? 'unknown'}) while serving.`
   );
+  await gate?.close();
   await serve.teardown();
   throw failure;
 }

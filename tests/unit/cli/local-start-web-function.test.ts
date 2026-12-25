@@ -358,10 +358,29 @@ describe('cdkl start-web-function', () => {
     ).toBe(true);
   });
 
-  it('warns once that a non-ApplicationManaged auth type is not enforced, and still serves', async () => {
-    await boot(['App:Ep'], assembly({ endpoint: { AuthType: 'AwsIam' } }));
-    expect(lines.filter((l) => l.includes('AuthType AwsIam; it is not enforced locally'))).toHaveLength(1);
-    expect(lines).toContain('Press ^C to shut down.');
+  it.each([['IamAuth', { AuthType: 'IamAuth' }], ['a non-literal AuthType', { AuthType: { Ref: 'Auth' } }]])(
+    '%s: fronts the container with a SigV4 gate that answers an unsigned request 403',
+    async (_name, endpoint) => {
+      await boot(['App:Ep', '--port', '0'], assembly({ endpoint }));
+      expect(lines.filter((l) => l.includes('so Lambda authenticates every request with IAM'))).toHaveLength(1);
+      const opts = h.runDetached.mock.calls[0]![0] as { host: string; hostPort: number };
+      expect(opts.host).toBe('127.0.0.1');
+      expect(opts.hostPort).toBe(40123);
+      const listening = lines.find((l) => l.startsWith('Server listening on http://127.0.0.1:'))!;
+      const port = Number(/127\.0\.0\.1:(\d+)/.exec(listening)![1]);
+      expect(port).not.toBe(40123);
+      const res = await fetch(`http://127.0.0.1:${port}/`);
+      expect(res.status).toBe(403);
+      expect(await res.text()).toBe('{"Message":"Forbidden"}');
+    }
+  );
+
+  it('ApplicationManaged: publishes the container on the requested port with no gate', async () => {
+    await boot(['App:Ep', '--port', '18461'], assembly());
+    const opts = h.runDetached.mock.calls[0]![0] as { hostPort: number };
+    expect(opts.hostPort).toBe(18461);
+    expect(lines).toContain('Server listening on http://127.0.0.1:18461  (my-web (Lambda web function))');
+    expect(lines.some((l) => l.includes('authenticates every request with IAM'))).toBe(false);
   });
 
   it('removes the container and the extracted bundle when readiness fails', async () => {

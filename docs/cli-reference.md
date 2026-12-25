@@ -2439,11 +2439,17 @@ its `DistributionConfig`:
 - **Lambda Web Function endpoint origin → local server** — the origin's
   `DomainName` (`{Fn::GetAtt: [<endpoint>, DomainName]}`) → the
   `AWS::Lambda::WebFunctionEndpoint` → the revision its `RevisionWeights`
-  pick (the highest weight; weighted routing is not emulated, and the
-  endpoint's `AuthType` is not enforced — both warned at boot) → its code
+  pick (the highest weight; weighted routing is not emulated, warned at
+  boot) → its code
   (a cdk.out file asset, or the `BucketDeployment` `extract: false` object
   key) and `ServiceConfig` environment, resolved as `start-web-function`
-  resolves them. One server container per endpoint is booted at start-up
+  resolves them. An endpoint whose `AuthType` is not `ApplicationManaged`
+  (a non-literal one included) is reachable through CloudFront only via an
+  Origin Access Control signing `always-amz-auth`, the one behavior Lambda
+  supports for Web Function origins
+  ([CloudFront guide](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-lambda-web.html)):
+  with one (or an imported OAC, assumed to sign) the origin is served; without
+  it every request answers `403` `{"Message":"Forbidden"}`, warned at boot. One server container per endpoint is booted at start-up
   on an OS-assigned port, at the runtime's cloud architecture
   (`linux/arm64`; there is no `--platform` here), and removed on
   shutdown; a server that fails to come up stops start-up. A request
@@ -2613,9 +2619,21 @@ ARN explicitly. A refused assume is emulated ([role permission emulation](#a-ref
 
 **Not reproduced (warned once at boot, never a failure).**
 `EgressNetworkConnectorArn` (the container uses Docker's default network);
-endpoint types other than `HomeRegion`; weighted traffic splitting (every
-request goes to the one served revision, which the warning names); and an
-`AuthType` other than `ApplicationManaged`, which is not enforced locally.
+endpoint types other than `HomeRegion`; and weighted traffic splitting (every
+request goes to the one served revision, which the warning names).
+
+**IAM-authenticated endpoints.** An endpoint whose `AuthType` is not
+`ApplicationManaged` (a non-literal one included) makes Lambda authenticate
+every request with IAM: it must be SigV4-signed and carry
+`X-Amz-Content-SHA256`, else `403 Forbidden`
+([Lambda guide](https://docs.aws.amazon.com/lambda/latest/dg/web-functions-endpoint-access-control.html)).
+`start-web-function` puts a gate on the requested port in front of the
+container: a request reaches the server only when its signature verifies under
+the AWS credentials cdk-local resolves and it carries that header; anything
+else, including a request signed with other credentials (which cannot be
+verified locally) and a WebSocket upgrade, answers `403`
+`{"Message":"Forbidden"}`. IAM policies are not evaluated, and the warning at
+boot says so.
 
 ## `cdkl start-microvm` (run Lambda MicroVMs locally)
 

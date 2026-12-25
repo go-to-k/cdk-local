@@ -162,9 +162,9 @@ One distribution per invocation.
   built-ins a bare vm lacks (`Buffer`, `atob`/`btoa`, text codecs, `require`
   of `crypto`/`querystring`/`buffer`); `fs`/`process`/timers/network/`eval`
   are absent. The vm is a fidelity sandbox, not a security boundary.
-- **S3 origin content** is the BucketDeployment source asset from the cloud
+- **S3 origin content** is the BucketDeployment source asset from the
   assembly (origin bucket -> `Custom::CDKBucketDeployment` -> `SourceObjectKeys`),
-  served with `DefaultRootObject` (ROOT ONLY — sub-paths are not auto-indexed)
+  served with `DefaultRootObject` (ROOT ONLY, no sub-path index)
   and `CustomErrorResponses`.
 - With NO local BucketDeployment source, `--from-cfn-stack` reads the deployed
   bucket from **real S3** (`GetObject` per key). Bucket name, in
@@ -188,8 +188,8 @@ One distribution per invocation.
   streaming buffered.**
 - **Web Function endpoint origins** (`GetAtt[<endpoint>, DomainName]`) run the
   endpoint's pick via the shared `WebFunctionServe` and get the origin request
-  (502 unreachable, 504 past `OriginReadTimeout`). OAC signing and `AuthType`
-  are NOT reproduced.
+  (502 unreachable, 504 past `OriginReadTimeout`); an IAM-auth endpoint
+  403s sans an `always-amz-auth` OAC.
 - `--env-vars` overlays both kinds, never Lambda@Edge (no env in AWS) (#863).
 - **KeyValueStore reads** (`cf.kvs().get` / `exists`) are backed by the deployed
   store (by NAME: `ListKeyValueStores`, then SigV4A `GetKey`) or a local
@@ -209,8 +209,8 @@ only revision, the only endpoint's pick. Code: the `S3Object`'s cdk.out asset
 (no download; a `Fn.select(i, objectKeys)` key of an `extract: false`
 BucketDeployment = its i-th source asset), RIE entrypoint replaced, no `--rm`; ready = an HTTP answer,
 not TCP accept. Env: `resolveLambdaContainerEnv` sans Lambda-API fallbacks.
-WARNED only: egress connector, non-`HomeRegion`, weighted split,
-non-`ApplicationManaged` auth.
+WARNED only: egress connector, non-`HomeRegion`, weighted split. IAM-auth
+endpoint: SigV4 gate, else 403.
 
 ## Lambda MicroVMs: `start-microvm`
 

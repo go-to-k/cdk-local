@@ -4,6 +4,7 @@ import type { StackInfo } from '../synthesis/assembly-reader.js';
 import type { AssetManifest } from '../types/assets.js';
 import type { CloudFormationTemplate, TemplateResource } from '../types/resource.js';
 import { getLogger } from '../utils/logger.js';
+import { webFunctionEndpointRequiresIam } from './web-function-iam-gate.js';
 import { resolveAssetSourcePath } from '../assets/asset-source-path.js';
 import { assetPathDirs } from './lambda-resolver.js';
 import {
@@ -92,6 +93,8 @@ export type ResolvedOrigin =
       kind: 'web-function';
       originId: string;
       endpointLogicalId: string;
+      /** The endpoint requires IAM auth and no OAC signs for CloudFront, so Lambda answers 403. */
+      iamAuth?: 'deny';
       readTimeoutSeconds?: number;
     }
   | { kind: 'custom'; originId: string; domainName: string };
@@ -461,12 +464,14 @@ function resolveOrigins(
           customConfig && typeof customConfig === 'object'
             ? (customConfig as Record<string, unknown>)['OriginReadTimeout']
             : undefined;
+        const deny = webFunctionOriginDenied(origin, template, originId, endpointLogicalId);
         out.set(originId, {
           kind: 'web-function',
           originId,
           endpointLogicalId,
           ...(typeof readTimeout === 'number' &&
             readTimeout > 0 && { readTimeoutSeconds: readTimeout }),
+          ...(deny && { iamAuth: 'deny' as const }),
         });
         continue;
       }
@@ -651,11 +656,37 @@ function resolveLambdaUrlOrigin(
   return resolved;
 }
 
+/**
+ * An IAM-authenticated endpoint is reachable through CloudFront only via an OAC signing
+ * `always-amz-auth`, the one behavior Lambda Web Function origins support.
+ */
+function webFunctionOriginDenied(
+  origin: Record<string, unknown>,
+  template: CloudFormationTemplate,
+  originId: string,
+  endpointLogicalId: string
+): boolean {
+  const authType = (template.Resources?.[endpointLogicalId]?.Properties ?? {})['AuthType'];
+  if (!webFunctionEndpointRequiresIam(authType)) return false;
+  const signing = originOacSigning(origin, template);
+  if (signing === 'always-amz-auth') return false;
+  if (signing === 'unknown') {
+    getLogger().warn(
+      `Origin ${displayIdent(originId)}: Web Function endpoint ${displayIdent(endpointLogicalId)} requires IAM auth behind an Origin Access Control that is not in the template; cdk-local assumes it signs (always-amz-auth) and serves the origin.`
+    );
+    return false;
+  }
+  getLogger().warn(
+    `Origin ${displayIdent(originId)}: Web Function endpoint ${displayIdent(endpointLogicalId)} requires IAM auth (AuthType is not ApplicationManaged) and no Origin Access Control signs CloudFront's request with always-amz-auth, so cdk-local answers every request to this origin 403, as Lambda does.`
+  );
+  return true;
+}
+
 /** What CloudFront does to the origin request: `unknown` is an OAC whose config is not in the template. */
 function originOacSigning(
   origin: Record<string, unknown>,
   template: CloudFormationTemplate
-): 'always' | 'no-override' | 'never' | 'unknown' {
+): 'always' | 'always-amz-auth' | 'no-override' | 'never' | 'unknown' {
   const ref = origin['OriginAccessControlId'];
   if (ref === undefined || ref === '') return 'never';
   const id = refOrGetAttLogicalId(ref);
@@ -666,7 +697,14 @@ function originOacSigning(
     cfg && typeof cfg === 'object'
       ? (cfg as Record<string, unknown>)['SigningBehavior']
       : undefined;
-  if (behavior === 'always' || behavior === 'no-override' || behavior === 'never') return behavior;
+  if (
+    behavior === 'always' ||
+    behavior === 'always-amz-auth' ||
+    behavior === 'no-override' ||
+    behavior === 'never'
+  ) {
+    return behavior;
+  }
   return 'unknown';
 }
 

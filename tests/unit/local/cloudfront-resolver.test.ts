@@ -443,14 +443,16 @@ describe('resolveCloudFrontDistribution — Lambda Function URL origin', () => {
 /** A distribution whose default origin is an HttpOrigin on a Web Function endpoint's DomainName. */
 function webFunctionDistributionTemplate(
   customOriginConfig: Record<string, unknown> = { OriginProtocolPolicy: 'https-only' },
-  endpointType = 'AWS::Lambda::WebFunctionEndpoint'
+  endpointType = 'AWS::Lambda::WebFunctionEndpoint',
+  authType: unknown = 'ApplicationManaged',
+  signingBehavior: string | null = 'always-amz-auth'
 ): CloudFormationTemplate {
   return {
     Resources: {
       WebFn: { Type: 'AWS::Lambda::WebFunction', Properties: { FunctionName: 'web' } },
       Endpoint: {
         Type: endpointType,
-        Properties: { FunctionName: { Ref: 'WebFn' }, RevisionWeights: [] },
+        Properties: { FunctionName: { Ref: 'WebFn' }, RevisionWeights: [], AuthType: authType },
       },
       Oac: {
         Type: 'AWS::CloudFront::OriginAccessControl',
@@ -458,7 +460,7 @@ function webFunctionDistributionTemplate(
           OriginAccessControlConfig: {
             Name: 'oac',
             OriginAccessControlOriginType: 'lambda',
-            SigningBehavior: 'always',
+            SigningBehavior: signingBehavior,
             SigningProtocol: 'sigv4',
           },
         },
@@ -471,7 +473,9 @@ function webFunctionDistributionTemplate(
               {
                 Id: 'web',
                 DomainName: { 'Fn::GetAtt': ['Endpoint', 'DomainName'] },
-                OriginAccessControlId: { 'Fn::GetAtt': ['Oac', 'Id'] },
+                ...(signingBehavior !== null && {
+                  OriginAccessControlId: { 'Fn::GetAtt': ['Oac', 'Id'] },
+                }),
                 CustomOriginConfig: customOriginConfig,
               },
             ],
@@ -515,6 +519,36 @@ describe('resolveCloudFrontDistribution — Lambda Web Function endpoint origin'
       const origin = resolveCloudFrontDistribution({ stack, logicalId: 'Dist' }).origins.get('web');
       expect(origin).toEqual({ kind: 'web-function', originId: 'web', endpointLogicalId: 'Endpoint' });
     }
+  });
+
+  it.each([
+    ['IamAuth behind an always-amz-auth OAC', 'IamAuth', 'always-amz-auth', undefined],
+    ['IamAuth with no OAC', 'IamAuth', null, 'deny'],
+    ['IamAuth behind an OAC that signs always (unsupported for web origins)', 'IamAuth', 'always', 'deny'],
+    ['IamAuth behind a never OAC', 'IamAuth', 'never', 'deny'],
+    ['a non-literal AuthType with no OAC', { Ref: 'Auth' }, null, 'deny'],
+    ['ApplicationManaged with no OAC', 'ApplicationManaged', null, undefined],
+  ] as const)('%s', (_name, authType, signing, expected) => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    const stack = buildStack(
+      webFunctionDistributionTemplate(undefined, undefined, authType, signing)
+    );
+    const origin = resolveCloudFrontDistribution({ stack, logicalId: 'Dist' }).origins.get('web');
+    expect(origin?.kind === 'web-function' ? origin.iamAuth : 'not-web').toBe(expected);
+    const lines = warn.mock.calls.map((c) => String(c[0])).join('\n');
+    if (expected === 'deny') expect(lines).toContain('Origin web: Web Function endpoint Endpoint requires IAM auth');
+    warn.mockRestore();
+  });
+
+  it('serves an IamAuth origin behind an imported OAC, warning that it assumes always-amz-auth', () => {
+    const t = webFunctionDistributionTemplate(undefined, undefined, 'IamAuth');
+    const dc = t.Resources!['Dist']!.Properties!['DistributionConfig'] as Record<string, unknown>;
+    (dc['Origins'] as Record<string, unknown>[])[0]!['OriginAccessControlId'] = 'E2IMPORTED';
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    const origin = resolveCloudFrontDistribution({ stack: buildStack(t), logicalId: 'Dist' }).origins.get('web');
+    expect(origin?.kind === 'web-function' && origin.iamAuth).toBeFalsy();
+    expect(warn.mock.calls.map((c) => String(c[0])).join('\n')).toContain('assumes it signs (always-amz-auth)');
+    warn.mockRestore();
   });
 
   it('stays custom when the DomainName GetAtt names a resource of another type', () => {

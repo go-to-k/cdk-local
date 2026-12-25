@@ -362,6 +362,34 @@ describe('startCloudFrontServer — Lambda Web Function endpoint origin', () => 
     expect(last.host).toBe(`127.0.0.1:${upstreamPort}`);
   });
 
+  it.each([
+    ['deny', 403],
+    [undefined, 202],
+  ] as const)('an IAM endpoint origin with iamAuth %s answers %i', async (iamAuth, status) => {
+    const next = webDistribution();
+    next.origins = new Map([
+      [
+        'web',
+        { kind: 'web-function', originId: 'web', endpointLogicalId: 'Endpoint', ...(iamAuth && { iamAuth }) },
+      ],
+    ]);
+    webServer.update(next);
+    const before = seen.length;
+    try {
+      const res = await fetch(`${webServer.url}/iam`);
+      expect(res.status).toBe(status);
+      const body = await res.text();
+      if (status === 403) {
+        expect(body).toBe('{"Message":"Forbidden"}');
+        expect(seen.length).toBe(before);
+      } else {
+        expect(seen.length).toBe(before + 1);
+      }
+    } finally {
+      webServer.update(webDistribution());
+    }
+  });
+
   it("applies the origin's OriginReadTimeout (504 past it)", async () => {
     const next = webDistribution();
     next.origins = new Map([

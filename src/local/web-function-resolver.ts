@@ -9,6 +9,8 @@ import { displayIdent, displayStackName } from '../utils/ident-display.js';
 export const WEB_FUNCTION_TYPE = 'AWS::Lambda::WebFunction';
 export const WEB_FUNCTION_REVISION_TYPE = 'AWS::Lambda::WebFunctionRevision';
 export const WEB_FUNCTION_ENDPOINT_TYPE = 'AWS::Lambda::WebFunctionEndpoint';
+/** Stands in for an `AuthType` that is not a literal, which is treated as IAM auth. */
+export const NON_LITERAL_AUTH_TYPE = '(non-literal)';
 
 const WEB_TYPES = [WEB_FUNCTION_ENDPOINT_TYPE, WEB_FUNCTION_TYPE, WEB_FUNCTION_REVISION_TYPE];
 
@@ -298,7 +300,10 @@ function readEndpoint(
   return {
     logicalId,
     endpointType: str(props['EndpointType']),
-    authType: str(props['AuthType']),
+    authType:
+      props['AuthType'] === undefined || typeof props['AuthType'] === 'string'
+        ? (props['AuthType'] as string | undefined)
+        : NON_LITERAL_AUTH_TYPE,
     weights,
   };
 }
