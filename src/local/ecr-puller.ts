@@ -6,6 +6,7 @@ import {
   runDockerStreaming,
 } from '../utils/docker-cmd.js';
 import { dockerImageOperand } from '../utils/docker-image-operand.js';
+import { displayIdent } from '../utils/ident-display.js';
 import { LocalInvokeBuildError } from '../utils/error-handler.js';
 import { getLogger } from '../utils/logger.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
@@ -90,6 +91,12 @@ function isCredentialFresh(creds: TempCredentials): boolean {
   return creds.expiration.getTime() - Date.now() > STS_CREDENTIAL_SAFETY_MARGIN_MS;
 }
 
+function workloadSubject(workload: AwsEmulatorWorkload | undefined): string | undefined {
+  if (workload?.containerName) return `Container ${displayIdent(workload.containerName)}`;
+  if (workload?.logicalId) return `Resource ${displayIdent(workload.logicalId)}`;
+  return undefined;
+}
+
 export async function pullEcrImage(imageUri: string, options: EcrPullOptions): Promise<string> {
   const logger = getLogger().child('ecr-puller');
 
@@ -101,7 +108,8 @@ export async function pullEcrImage(imageUri: string, options: EcrPullOptions): P
     );
   }
 
-  const canonicalUri = dockerImageOperand(parsed.canonicalUri);
+  const subject = workloadSubject(options.workload);
+  const canonicalUri = dockerImageOperand(parsed.canonicalUri, subject);
 
   const callerRegion =
     options.region ?? process.env['AWS_REGION'] ?? process.env['AWS_DEFAULT_REGION'];
@@ -214,7 +222,7 @@ export async function pullEcrImage(imageUri: string, options: EcrPullOptions): P
   const pullArgs = [
     'pull',
     ...(options.platform ? ['--platform', options.platform] : []),
-    dockerImageOperand(canonicalUri),
+    dockerImageOperand(canonicalUri, subject),
   ];
   try {
     await runDockerForeground(pullArgs, { env: dockerEnv });

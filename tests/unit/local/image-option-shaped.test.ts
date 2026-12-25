@@ -25,6 +25,7 @@ vi.mock('node:child_process', async (importOriginal) => ({
 
 const { pullImage, runDetached } = await import('../../../src/local/docker-runner.js');
 const { resolveRieWrap } = await import('../../../src/local/rie-mount.js');
+const { pullEcrImage } = await import('../../../src/local/ecr-puller.js');
 const { buildDockerRunArgs } = await import('../../../src/local/ecs-task-runner.js');
 const { assertEcsTaskImagesResolvable, resolveEcsTaskTarget } = await import(
   '../../../src/local/ecs-task-resolver.js'
@@ -81,6 +82,23 @@ describe('docker-runner refuses an option-shaped image before docker runs', () =
     const err = await rejection(pullImage(OPTION_SHAPED, false));
     expect(err).toBeInstanceOf(DockerImageReferenceError);
     expect(spawnMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('pullEcrImage names the workload before any AWS call', () => {
+  const uri = '123456789012.dkr.ecr.us-east-1.amazonaws.com/repo:t ag';
+  it.each([
+    [{ logicalId: 'MyFn' }, /^Resource MyFn has the image reference "/],
+    [{ containerName: 'web' }, /^Container web has the image reference "/],
+    [undefined, /^A container has the image reference "/],
+  ])('workload %j', async (workload, expected) => {
+    const err = await rejection(
+      pullEcrImage(uri, { skipPull: false, ...(workload !== undefined && { workload }) })
+    );
+    expect(err).toBeInstanceOf(DockerImageReferenceError);
+    expect(err.message).toMatch(expected);
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(execFileMock).not.toHaveBeenCalled();
   });
 });
 
