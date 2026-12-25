@@ -619,7 +619,9 @@ export function buildLambdaBootOptions(
   extraStateProviders?: ExtraStateProviders;
 } {
   return {
-    containerHost: options.host,
+    // Only the in-process CloudFront server reaches these containers; on --host they would bypass
+    // its origin checks.
+    containerHost: '127.0.0.1',
     skipPull: options.pull === false,
     envOptions: buildLambdaEnvOptions(options, extraStateProviders),
     ...(profileCredentials !== undefined && { profileCredentials }),

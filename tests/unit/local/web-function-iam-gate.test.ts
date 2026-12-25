@@ -113,6 +113,22 @@ describe('startWebFunctionIamGate', () => {
     expect(seen).toEqual([]);
   });
 
+  it('answers a request signed with UNSIGNED-PAYLOAD 403', async () => {
+    const port = await boot();
+    const signer = new SignatureV4({ credentials: CREDS, region: 'us-east-1', service: 'lambda', sha256: Sha256 });
+    const signed = await signer.sign({
+      method: 'POST',
+      protocol: 'http:',
+      hostname: '127.0.0.1',
+      port,
+      path: '/items',
+      headers: { host: `127.0.0.1:${port}`, 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD' },
+      body: 'hello',
+    } as never);
+    expect((await post(port, signed.headers as Record<string, string>, 'hello')).status).toBe(403);
+    expect(seen).toEqual([]);
+  });
+
   it('answers a request whose body changed after signing 403', async () => {
     const port = await boot();
     const res = await post(port, await signedHeaders(port, 'hello', { checksum: true }), 'tampered');
@@ -126,6 +142,41 @@ describe('startWebFunctionIamGate', () => {
     const res = await post(port, await signedHeaders(port, 'hello', { checksum: true, creds: other }), 'hello');
     expect(res.status).toBe(403);
     expect(seen).toEqual([]);
+  });
+
+  it('denies a signed request when local credentials cannot be resolved (no warn-and-pass)', async () => {
+    const port = await boot();
+    await gate!.close();
+    gate = await startWebFunctionIamGate({
+      host: '127.0.0.1',
+      port: 0,
+      upstreamHost: '127.0.0.1',
+      upstreamPort: (upstream!.address() as AddressInfo).port,
+      loadCredentials: async () => {
+        throw new Error('no credentials');
+      },
+    });
+    const res = await post(gate.port, await signedHeaders(gate.port, 'hello', { checksum: true }), 'hello');
+    expect(port).toBeGreaterThan(0);
+    expect(res.status).toBe(403);
+    expect(seen).toEqual([]);
+  });
+
+  it('answers 502 when the upstream server is unreachable after a verified request', async () => {
+    await boot();
+    const deadPort = (upstream!.address() as AddressInfo).port;
+    await new Promise<void>((r) => upstream!.close(() => r()));
+    upstream = undefined;
+    await gate!.close();
+    gate = await startWebFunctionIamGate({
+      host: '127.0.0.1',
+      port: 0,
+      upstreamHost: '127.0.0.1',
+      upstreamPort: deadPort,
+      loadCredentials: async () => CREDS,
+    });
+    const res = await post(gate.port, await signedHeaders(gate.port, 'hello', { checksum: true }), 'hello');
+    expect(res.status).toBe(502);
   });
 
   it('refuses an upgrade request with 403', async () => {

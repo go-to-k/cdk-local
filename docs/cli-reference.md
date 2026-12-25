@@ -2629,7 +2629,8 @@ every request with IAM: it must be SigV4-signed and carry
 ([Lambda guide](https://docs.aws.amazon.com/lambda/latest/dg/web-functions-endpoint-access-control.html)).
 `start-web-function` puts a gate on the requested port in front of the
 container: a request reaches the server only when its signature verifies under
-the AWS credentials cdk-local resolves and it carries that header; anything
+the AWS credentials cdk-local resolves and that header carries the body's
+hex digest (`UNSIGNED-PAYLOAD` is refused); anything
 else, including a request signed with other credentials (which cannot be
 verified locally) and a WebSocket upgrade, answers `403`
 `{"Message":"Forbidden"}`. IAM policies are not evaluated, and the warning at

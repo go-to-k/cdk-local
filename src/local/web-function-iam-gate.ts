@@ -27,8 +27,8 @@ export interface StartedWebFunctionIamGate {
 
 /**
  * Fronts an `IamAuth` endpoint: a request reaches the server only with a SigV4 signature verified
- * under the local credentials and an `X-Amz-Content-SHA256` header, as Lambda requires; anything
- * else answers 403.
+ * under the local credentials and an `X-Amz-Content-SHA256` body digest, as Lambda requires (the
+ * `UNSIGNED-PAYLOAD` form is refused, as AWS is not documented to accept it); anything else 403s.
  */
 export async function startWebFunctionIamGate(
   opts: WebFunctionIamGateOptions
@@ -40,7 +40,7 @@ export async function startWebFunctionIamGate(
       const body = await readBody(req);
       const headers = singularHeaders(req);
       const allowed =
-        headers['x-amz-content-sha256'] !== undefined &&
+        /^[0-9a-f]{64}$/i.test(headers['x-amz-content-sha256'] ?? '') &&
         (
           await verifySigV4(
             { method: req.method ?? 'GET', rawUrl: req.url ?? '/', headers, body },
@@ -63,9 +63,12 @@ export async function startWebFunctionIamGate(
         },
         (up) => {
           res.writeHead(up.statusCode ?? 502, up.rawHeaders);
+          up.on('aborted', () => res.destroy());
+          up.on('error', () => res.destroy());
           up.pipe(res);
         }
       );
+      res.on('close', () => upstream.destroy());
       upstream.on('error', (err) => {
         getLogger().debug(`web function IAM gate: upstream request failed: ${err.message}`);
         if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
