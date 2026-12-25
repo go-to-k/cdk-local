@@ -491,7 +491,8 @@ async function serveFromOrigin(
   if (origin.kind === 'lambda-url') {
     if (
       origin.iamAuth === 'deny' ||
-      (origin.iamAuth === 'oac-no-override' && args.headers['authorization'] !== undefined)
+      (origin.iamAuth === 'oac-no-override' &&
+        Object.keys(args.headers).some((k) => k.toLowerCase() === 'authorization'))
     ) {
       return {
         statusCode: 403,

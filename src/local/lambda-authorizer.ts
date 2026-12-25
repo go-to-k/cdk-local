@@ -329,8 +329,8 @@ export function evaluatePolicyStatements(stmts: readonly unknown[], methodArn: s
     const action = matchElement(s, 'Action', 'NotAction', isDeny, (p) =>
       actionPatternMatch(p, INVOKE_ACTION)
     );
-    const resource = matchElement(s, 'Resource', 'NotResource', isDeny, (p) =>
-      resourcePatternMatch(p, methodArn)
+    const resource = matchElement(s, 'Resource', 'NotResource', isDeny, (p, denyLeaning) =>
+      resourcePatternMatch(p, methodArn, denyLeaning)
     );
     if (action === undefined || resource === undefined) return false;
     if (!action || !resource) continue;
@@ -372,7 +372,7 @@ function matchElement(
   key: string,
   notKey: string,
   isDeny: boolean,
-  test: (pattern: string) => boolean | undefined
+  test: (pattern: string, denyLeaning: boolean) => boolean | undefined
 ): boolean | undefined {
   const hasKey = s[key] !== undefined;
   if (hasKey === (s[notKey] !== undefined)) return undefined;
@@ -381,8 +381,9 @@ function matchElement(
   if (!Array.isArray(list) || list.length === 0 || !list.every((e) => typeof e === 'string')) {
     return undefined;
   }
-  const unreadable = hasKey ? isDeny : !isDeny;
-  const hit = (list as string[]).some((p) => test(p) ?? unreadable);
+  // True when a hit makes the request denied: a Deny's Resource, or an Allow's NotResource.
+  const denyLeaning = hasKey === isDeny;
+  const hit = (list as string[]).some((p) => test(p, denyLeaning) ?? denyLeaning);
   return hasKey ? hit : !hit;
 }
 
@@ -405,10 +406,21 @@ export function resourceMatches(pattern: string, methodArn: string): boolean {
  * IAM ARN match: `*` alone, or a full six-segment ARN whose first five `:` split it into segments a
  * wildcard never crosses; in the resource part `*` spans `/`. `undefined` for any other pattern.
  */
-function resourcePatternMatch(pattern: string, methodArn: string): boolean | undefined {
+function resourcePatternMatch(
+  pattern: string,
+  methodArn: string,
+  ignoreDeployedIds = false
+): boolean | undefined {
   if (pattern === '*') return true;
   const p = splitArnSegments(pattern);
   if (p.length !== 6 || p[0] !== 'arn') return undefined;
+  if (ignoreDeployedIds) {
+    // The local methodArn's region, account and api id are synthetic, so a Deny naming the deployed
+    // ones must still apply.
+    p[3] = '*';
+    p[4] = '*';
+    p[5] = p[5]!.replace(/^[^/]*/, '*');
+  }
   const a = splitArnSegments(methodArn);
   return p.every((seg, i) => globToRegExp(seg, '').test(a[i] ?? ''));
 }

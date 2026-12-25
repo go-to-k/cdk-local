@@ -1125,6 +1125,17 @@ describe('resolveCloudFrontDistribution — AWS_IAM Function URL origin', () => 
     warn.mockRestore();
   });
 
+  it('treats a non-literal AuthType as AWS_IAM', () => {
+    const t = functionUrlDistributionTemplate();
+    (t.Resources!['HandlerUrl']!.Properties as Record<string, unknown>)['AuthType'] = {
+      'Fn::If': ['IsProd', 'AWS_IAM', 'NONE'],
+    };
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    const origin = resolveCloudFrontDistribution({ stack: buildStack(t), logicalId: 'Dist' }).origins.get('lambda');
+    expect(origin?.kind === 'lambda-url' && origin.iamAuth).toBe('deny');
+    warn.mockRestore();
+  });
+
   it('leaves an AuthType NONE origin unrestricted', () => {
     const origin = resolveCloudFrontDistribution({
       stack: buildStack(functionUrlDistributionTemplate()),

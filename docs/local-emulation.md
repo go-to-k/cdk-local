@@ -1645,7 +1645,10 @@ route:
   grants and a `Deny` carrying one always applies (warned once per
   authorizer, the first time such a policy comes back); a shorter ARN pattern
   or an action without a `service:` prefix never matches in an `Allow` and
-  always matches in a `Deny`. A malformed statement (no `Effect` of exactly `Allow` / `Deny`, no
+  always matches in a `Deny`. The local method ARN's region, account and API
+  id are synthetic (`local` / `123456789012` / `local`), so a `Deny` naming
+  the deployed ones still applies to its stage / method / path, while an
+  `Allow` naming them does not grant (build it from `event.methodArn`). A malformed statement (no `Effect` of exactly `Allow` / `Deny`, no
   `Action` / `NotAction` or both, likewise for `Resource`, or a non-string
   entry) makes the whole policy deny, as the deployed API rejects such a
   policy. Cached results keep the

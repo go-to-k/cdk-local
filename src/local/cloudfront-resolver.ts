@@ -633,17 +633,18 @@ function resolveLambdaUrlOrigin(
     functionLogicalId,
     functionUrlLogicalId: urlLogicalId,
   };
-  if ((urlResource.Properties ?? {})['AuthType'] === 'AWS_IAM') {
+  // A non-literal AuthType may be AWS_IAM, so only a literal NONE is served unauthenticated.
+  if ((urlResource.Properties ?? {})['AuthType'] !== 'NONE') {
     const signing = originOacSigning(origin, template);
     if (signing === 'never') {
       resolved.iamAuth = 'deny';
       getLogger().warn(
-        `Origin ${displayIdent(originId)}: Function URL ${displayIdent(urlLogicalId)} has AuthType AWS_IAM and no Origin Access Control signs CloudFront's request to it, so cdk-local answers every request to this origin 403, as Lambda does.`
+        `Origin ${displayIdent(originId)}: Function URL ${displayIdent(urlLogicalId)} has AuthType AWS_IAM (or a non-literal AuthType) and no Origin Access Control signs CloudFront's request to it, so cdk-local answers every request to this origin 403, as Lambda does.`
       );
     } else if (signing !== 'always') {
       resolved.iamAuth = 'oac-no-override';
       getLogger().warn(
-        `Origin ${displayIdent(originId)}: Function URL ${displayIdent(urlLogicalId)} has AuthType AWS_IAM behind an Origin Access Control that may forward a viewer's own Authorization header unsigned; cdk-local cannot verify that signature, so it answers 403 to any request to this origin that carries Authorization.`
+        `Origin ${displayIdent(originId)}: Function URL ${displayIdent(urlLogicalId)} has AuthType AWS_IAM (or a non-literal AuthType) behind an Origin Access Control (an imported one is assumed to sign) that may forward a viewer's own Authorization header unsigned; cdk-local cannot verify that signature, so it answers 403 to any request to this origin that carries Authorization (stricter than AWS when the behavior does not forward Authorization).`
       );
     }
   }
