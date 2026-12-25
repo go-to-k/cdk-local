@@ -78,6 +78,7 @@ const CASES: ReadonlyArray<[string, Stmt[], string, boolean]> = [
   ['a Deny on every API of a deployed account denies', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:*')], GET_ITEMS, false],
   ['a Deny whose NotResource is every API of an account never applies', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:*' }], GET_ITEMS, true],
   ['a Deny on a deployed api-id prefix wildcard denies', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:a1b2*')], GET_ITEMS, false],
+  ['a Deny on a slash-free pattern with an inner wildcard denies', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:a1*b')], GET_ITEMS, false],
   ['a Deny on a deployed api id with no path is not a route match', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:a1b2c3')], GET_ITEMS, true],
   ['an Allow whose NotResource is a whole-API wildcard does not grant', [{ Effect: 'Allow', Action: INVOKE, NotResource: 'arn:aws:execute-api:*:*:*' }], GET_ITEMS, false],
   ['an Allow on a whole-API wildcard ARN grants', [allow('arn:aws:execute-api:*:*:*')], GET_ITEMS, true],

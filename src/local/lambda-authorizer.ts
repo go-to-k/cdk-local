@@ -427,8 +427,8 @@ function resourcePatternMatch(
     const slash = p[5]!.indexOf('/');
     const localSlash = (a[5] ?? '').indexOf('/');
     if (slash === -1 || localSlash === -1) {
-      // No path in the pattern: only a trailing `*` (spanning the whole API) reaches a route.
-      if (!p[5]!.endsWith('*')) return false;
+      // No path in the pattern: only a `*` (which spans `/`) can reach a route on the deployed API.
+      if (!p[5]!.includes('*')) return false;
       p[5] = '*';
     } else {
       p[5] = p[5]!.slice(slash);
