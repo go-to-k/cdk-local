@@ -186,6 +186,8 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
     );
 
     upstreamReq.on('error', (err) => {
+      // A refused or failed signing already answered the client.
+      if (clientRes.writableEnded) return;
       if (!clientRes.headersSent) clientRes.writeHead(502, { 'content-type': 'text/plain' });
       clientRes.end(`studio proxy: upstream error: ${err.message}`);
       emitEnd(502, `upstream error: ${err.message}`);
@@ -198,6 +200,13 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
     });
     if (!signer) {
       clientReq.pipe(upstreamReq);
+      return;
+    }
+    if (!hostHeaderIsLoopback(clientReq.headers.host)) {
+      upstreamReq.destroy();
+      clientRes.writeHead(403, { 'content-type': 'text/plain' });
+      clientRes.end('studio proxy: refusing to sign a request whose Host is not loopback.\n');
+      emitEnd(403, 'non-loopback Host refused');
       return;
     }
     const chunks: Buffer[] = [];
@@ -231,6 +240,10 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
     sock.on('close', () => upgradeSockets.delete(sock));
     if (!signer) {
       bridgeUpgrade(req, sock, head, upstreamHost, upstreamPort);
+      return;
+    }
+    if (!hostHeaderIsLoopback(req.headers.host)) {
+      sock.end('HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n');
       return;
     }
     void signer({
@@ -344,4 +357,14 @@ function bridgeUpgrade(
   upstream.on('close', teardown);
   clientSocket.on('error', teardown);
   clientSocket.on('close', teardown);
+}
+
+/** A signing proxy answers only a loopback Host, so a DNS-rebound page cannot use it. */
+function hostHeaderIsLoopback(host: string | undefined): boolean {
+  if (host === undefined) return false;
+  try {
+    return isLoopbackHostname(new URL(`http://${host}`).hostname);
+  } catch {
+    return false;
+  }
 }

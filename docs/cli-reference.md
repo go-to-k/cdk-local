@@ -1277,7 +1277,10 @@ so pass `--no-verify-auth` to serve such a runtime to unsigned clients.
 (`Inbound SigV4 gate: service bedrock-agentcore, region <region>`), and studio's
 own loopback proxy signs the console's HTTP requests and `/ws` upgrade with the
 local credentials, server-side only; the browser never holds them. Studio
-refuses to sign (and warns) when it or that proxy binds a non-loopback host. `--sigv4` (a runtime with **no**
+refuses to sign (and warns) when it or that proxy binds a non-loopback host,
+and the proxy signs only a request whose `Host` is loopback (a DNS-rebound page
+is refused). Any local process that reaches the proxy port is still served as
+your local identity, as `--no-verify-auth` would serve it. `--sigv4` (a runtime with **no**
 `customJwtAuthorizer`) signs each forwarded request with AWS SigV4 (service
 `bedrock-agentcore`) so the container sees the same `Authorization` / `X-Amz-*`
 header set the cloud receives — mutually exclusive with `--bearer-token`.

@@ -100,6 +100,47 @@ describe('studio proxy signing for a SigV4-gated child', () => {
     expect(await ws(authority)).toBe('echo:hi');
   });
 
+  it('answers 502 and never forwards unsigned when the signer fails', async () => {
+    await boot({});
+    await proxy!.close();
+    const bus = new StudioEventBus();
+    const ends: unknown[] = [];
+    bus.on('invocation', (e: { status?: number }) => {
+      if (e.status !== undefined) ends.push(e.status);
+    });
+    proxy = await startStudioProxy({
+      bus,
+      target: 'IamAgent',
+      kind: 'agentcore-ws',
+      upstream: `http://127.0.0.1:${gate!.port}`,
+      signer: async () => {
+        throw new Error('no credentials');
+      },
+    });
+    expect(await post(`127.0.0.1:${proxy.port}`, '/invocations', '{}')).toBe(502);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hits).toEqual([]);
+    expect(ends).toEqual([502]);
+  });
+
+  it('refuses to sign for a non-loopback Host header (DNS rebinding)', async () => {
+    const authority = await boot({ sign: CREDS });
+    const [host, port] = authority.split(':');
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = request(
+        { host, port: Number(port), method: 'POST', path: '/invocations', headers: { host: 'attacker.example:80' } },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        }
+      );
+      req.on('error', reject);
+      req.end('{}');
+    });
+    expect(status).toBe(403);
+    expect(hits).toEqual([]);
+  });
+
   it('without a signer the gate answers 403 for HTTP and the upgrade', async () => {
     const authority = await boot({});
     expect(await post(authority, '/invocations', '{}')).toBe(403);
