@@ -152,6 +152,7 @@ async function localStartWebFunctionCommand(
   const iamGated =
     resolved.endpoint !== undefined && webFunctionEndpointRequiresIam(resolved.endpoint.authType);
   if (iamGated) logger.warn(webFunctionIamGateWarning(resolved.endpoint!));
+  const signingRegion = resolved.stack.region ?? options.region;
   const serve = new WebFunctionServe(prepared, {
     envOptions: options,
     ...(profileCredentials !== undefined && { profileCredentials }),
@@ -203,6 +204,7 @@ async function localStartWebFunctionCommand(
         port: options.port,
         upstreamHost: started.host,
         upstreamPort: started.port,
+        ...(signingRegion !== undefined && { signingRegion }),
       });
       address = { host: webFunctionConnectHost(gate.host), port: gate.port };
     }

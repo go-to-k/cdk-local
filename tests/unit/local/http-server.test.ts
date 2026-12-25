@@ -1173,6 +1173,7 @@ describe('buildAuthorizerContextForServiceIntegration (closes #502)', () => {
       kind: 'iam',
       logicalId: 'AWS_IAM',
       declaredAt: 'S/Auth',
+      signingService: 'execute-api',
     };
   }
 
@@ -1284,15 +1285,7 @@ function signFunctionUrlRequest(opts: {
   secretAccessKey: string;
   region: string;
   amzDate: string;
-  /**
-   * Service name embedded in the SigV4 credential scope. AWS SDK clients
-   * use `service=lambda` when signing Function URL requests, but the
-   * verifier does NOT pin the service name — it only checks the
-   * access-key-id matches the dev's local creds and the canonical-request
-   * hash matches. Tests pass `service: 'execute-api'` (or other non-
-   * `'lambda'` values) to lock down that "service name is informational"
-   * contract. Defaults to `'lambda'` for backward compatibility.
-   */
+  /** Service name in the SigV4 credential scope; defaults to `'lambda'`. */
   service?: string;
 }): { authorization: string; headers: Record<string, string> } {
   const headers = { ...opts.headers };
@@ -1363,7 +1356,7 @@ function stubCredentialsLoader(creds: ResolvedCredentials): CredentialsLoader {
   return async () => creds;
 }
 
-function functionUrlIamRoute(): RouteWithAuth {
+function functionUrlIamRoute(region?: string): RouteWithAuth {
   return {
     route: {
       method: 'ANY',
@@ -1380,6 +1373,8 @@ function functionUrlIamRoute(): RouteWithAuth {
       kind: 'iam',
       logicalId: 'AWS_IAM',
       declaredAt: 'S/Url',
+      signingService: 'lambda',
+      ...(region !== undefined && { region }),
     },
   };
 }
@@ -1505,23 +1500,63 @@ describe('startApiServer — Function URL AWS_IAM (#621)', () => {
     }
   });
 
-  // Locks down the verifier's documented "service name in the credential
-  // scope is informational, not load-bearing" contract (#626). The signer
-  // that AWS SDK clients use for Function URLs sets `service=lambda`, but
-  // curl `--aws-sigv4` and other dev tooling routinely sign with off-
-  // service values (e.g. `service=execute-api`). The verifier reconstructs
-  // the canonical request from the same `(date, region, service)` scope
-  // the request itself carries — it does NOT pin `service` to any
-  // particular value — so a request signed with `service=execute-api`
-  // must reach the Lambda handler the same way `service=lambda` does. A
-  // future verifier change that silently starts pinning service would
-  // flip this test from green to red.
-  it('valid SigV4 with off-service credential scope (execute-api) → 200', async () => {
-    invokeRieMock.mockImplementation(async () => ({
-      raw: '',
-      payload: { statusCode: 200, body: 'ok' },
-    }));
+  it.each([
+    ['lambda', 'us-east-1', undefined, undefined, 200],
+    ['execute-api', 'us-east-1', undefined, undefined, 403],
+    ['s3', 'us-east-1', undefined, undefined, 403],
+    ['lambda', 'eu-west-1', 'us-east-1', undefined, 403],
+    ['lambda', 'us-east-1', 'us-east-1', undefined, 200],
+    ['lambda', 'eu-west-1', undefined, 'us-east-1', 403],
+    ['lambda', 'eu-west-1', undefined, undefined, 200],
+  ] as const)(
+    'signed for %s / %s (stack region %s, --region %s) → %i',
+    async (service, region, stackRegion, sigV4Region, status) => {
+      invokeRieMock.mockImplementation(async () => ({
+        raw: '',
+        payload: { statusCode: 200, body: 'ok' },
+      }));
+      const server = await startApiServer({
+        state: {
+          routes: [functionUrlIamRoute(stackRegion)],
+          pool: makePool(),
+          corsConfigByApiId: new Map(),
+        },
+        rieTimeoutMs: 1000,
+        host: '127.0.0.1',
+        port: 0,
+        sigV4CredentialsLoader: stubCredentialsLoader({ accessKeyId, secretAccessKey }),
+        ...(sigV4Region !== undefined && { sigV4Region }),
+      });
+      try {
+        const path = '/items/42';
+        const { authorization, headers } = signFunctionUrlRequest({
+          method: 'GET',
+          path,
+          headers: { host: `${server.host}:${server.port}` },
+          accessKeyId,
+          secretAccessKey,
+          region,
+          amzDate: nowAmzDate(),
+          service,
+        });
+        const r = await http(`http://${server.host}:${server.port}${path}`, {
+          headers: { authorization, ...headers },
+        });
+        expect(r.status).toBe(status);
+        expect(invokeRieMock).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+      } finally {
+        await server.close();
+      }
+    }
+  );
+
+  it.each([
+    ['execute-api', 200],
+    ['lambda', 403],
+  ] as const)('a route whose authorizer expects execute-api: signed for %s → %i', async (service, status) => {
+    invokeRieMock.mockImplementation(async () => ({ raw: '', payload: { statusCode: 200, body: 'ok' } }));
     const route = functionUrlIamRoute();
+    route.authorizer = { kind: 'iam', logicalId: 'AWS_IAM', declaredAt: 'S/M', signingService: 'execute-api' };
     const server = await startApiServer({
       state: { routes: [route], pool: makePool(), corsConfigByApiId: new Map() },
       rieTimeoutMs: 1000,
@@ -1530,25 +1565,54 @@ describe('startApiServer — Function URL AWS_IAM (#621)', () => {
       sigV4CredentialsLoader: stubCredentialsLoader({ accessKeyId, secretAccessKey }),
     });
     try {
-      const path = '/items/42';
-      const amzDate = nowAmzDate();
       const { authorization, headers } = signFunctionUrlRequest({
         method: 'GET',
-        path,
+        path: '/x',
         headers: { host: `${server.host}:${server.port}` },
         accessKeyId,
         secretAccessKey,
         region: 'us-east-1',
-        amzDate,
-        // Deliberately NOT 'lambda' — locks down the "service is
-        // informational" contract documented in #626.
-        service: 'execute-api',
+        amzDate: nowAmzDate(),
+        service,
       });
-      const r = await http(`http://${server.host}:${server.port}${path}`, {
-        headers: { authorization, ...headers },
+      const r = await http(`http://${server.host}:${server.port}/x`, { headers: { authorization, ...headers } });
+      expect(r.status).toBe(status);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('a foreign signer for another service is denied even in warn-and-pass mode', async () => {
+    const server = await startApiServer({
+      state: { routes: [functionUrlIamRoute()], pool: makePool(), corsConfigByApiId: new Map() },
+      rieTimeoutMs: 1000,
+      host: '127.0.0.1',
+      port: 0,
+      sigV4CredentialsLoader: stubCredentialsLoader({ accessKeyId, secretAccessKey }),
+    });
+    try {
+      const sign = (service: string): ReturnType<typeof signFunctionUrlRequest> =>
+        signFunctionUrlRequest({
+          method: 'GET',
+          path: '/x',
+          headers: { host: `${server.host}:${server.port}` },
+          accessKeyId: 'AKIAFOREIGNEXAMPLE',
+          secretAccessKey: 'other',
+          region: 'us-east-1',
+          amzDate: nowAmzDate(),
+          service,
+        });
+      invokeRieMock.mockImplementation(async () => ({ raw: '', payload: { statusCode: 200, body: 'ok' } }));
+      const wrong = sign('sts');
+      const r1 = await http(`http://${server.host}:${server.port}/x`, {
+        headers: { authorization: wrong.authorization, ...wrong.headers },
       });
-      expect(r.status).toBe(200);
-      expect(invokeRieMock).toHaveBeenCalledTimes(1);
+      expect(r1.status).toBe(403);
+      const right = sign('lambda');
+      const r2 = await http(`http://${server.host}:${server.port}/x`, {
+        headers: { authorization: right.authorization, ...right.headers },
+      });
+      expect(r2.status).toBe(200);
     } finally {
       await server.close();
     }

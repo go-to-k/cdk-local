@@ -77,6 +77,10 @@ export async function verifySigV4(
     oacFronted?: boolean;
     /** Deny every unverifiable request, for a caller with no warn-and-pass flag to name. */
     alwaysStrict?: boolean;
+    /** The credential-scope service the target accepts; any other is denied in every mode. */
+    expectedService?: string;
+    /** The credential-scope region, when the served region is known; any other is denied. */
+    expectedRegion?: string;
   } = {}
 ): Promise<SigV4VerifyResult> {
   const logger = getLogger();
@@ -110,6 +114,23 @@ export async function verifySigV4(
       `AWS_IAM authorizer: rejecting request — invalid credential-scope terminator ` +
         `'${redactAuthorizationSegment(parsed.credentialTerminator)}'. Expected 'aws4_request' ` +
         `(the last '/' segment of the Credential= value).`
+    );
+    return { allow: false, identityHash: undefined };
+  }
+
+  if (opts.expectedService !== undefined && parsed.credentialService !== opts.expectedService) {
+    logger.info(
+      `AWS_IAM authorizer: rejecting request — signed for service ` +
+        `'${redactAuthorizationSegment(parsed.credentialService)}', not '${opts.expectedService}'. ` +
+        `Sign the request for '${opts.expectedService}'.`
+    );
+    return { allow: false, identityHash: undefined };
+  }
+  if (opts.expectedRegion !== undefined && parsed.credentialRegion !== opts.expectedRegion) {
+    logger.info(
+      `AWS_IAM authorizer: rejecting request — signed for region ` +
+        `'${redactAuthorizationSegment(parsed.credentialRegion)}', not '${opts.expectedRegion}' ` +
+        `(the region this target is served for). Sign the request for '${opts.expectedRegion}'.`
     );
     return { allow: false, identityHash: undefined };
   }

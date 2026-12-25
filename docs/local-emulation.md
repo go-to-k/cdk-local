@@ -1788,6 +1788,14 @@ credential chain every other cdk-local command uses):
    request's date / region / service scope.
 4. Constant-time compare the recomputed signature with the header's.
 
+Before step 2, the credential scope must name the service the target signs
+for (`execute-api` for a REST method, `lambda` for a Function URL, as the
+endpoints `execute-api.<region>.amazonaws.com` and `lambda-url.<region>.on.aws`
+are signed) and, when the region is known (the stack's literal `env` region,
+else `--region` as given; never an environment default), that region. A request
+signed for any other service or region is denied in every mode, warn-and-pass
+included: its signature provably targets something else.
+
 The payload hash in step 2 is the SHA-256 of the body unless
 `x-amz-content-sha256` is one of the `SignedHeaders`: then a signed
 `UNSIGNED-PAYLOAD` is used as written, and a signed hex digest must equal the

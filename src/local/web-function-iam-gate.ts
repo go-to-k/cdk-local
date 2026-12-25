@@ -16,6 +16,8 @@ export interface WebFunctionIamGateOptions {
   port: number;
   upstreamHost: string;
   upstreamPort: number;
+  /** The endpoint's region when known; Lambda requires the scope region to match it. */
+  signingRegion?: string;
   loadCredentials?: CredentialsLoader;
 }
 
@@ -45,7 +47,12 @@ export async function startWebFunctionIamGate(
           await verifySigV4(
             { method: req.method ?? 'GET', rawUrl: req.url ?? '/', headers, body },
             loadCredentials,
-            { alwaysStrict: true, warnedForeignIds }
+            {
+              alwaysStrict: true,
+              warnedForeignIds,
+              expectedService: 'lambda',
+              ...(opts.signingRegion !== undefined && { expectedRegion: opts.signingRegion }),
+            }
           )
         ).allow;
       if (!allowed) {

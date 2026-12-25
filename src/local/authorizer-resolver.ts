@@ -91,6 +91,10 @@ export interface IamAuthorizer {
    * access key id; a bad signature under the local key is still denied.
    */
   oacFronted?: boolean;
+  /** SigV4 credential-scope service: `execute-api` (REST) or `lambda` (Function URL). */
+  signingService: 'execute-api' | 'lambda';
+  /** The stack's literal region, when it has one; the scope region must then match it. */
+  region?: string;
 }
 
 export type AuthorizerInfo =
@@ -991,6 +995,8 @@ function detectFunctionUrlAuthorizer(
     logicalId: 'AWS_IAM',
     declaredAt: `${stack.stackName}/${urlLogicalId}`,
     ...(isFunctionUrlOacFronted(stack.template, urlLogicalId) && { oacFronted: true }),
+    signingService: 'lambda',
+    ...(stack.region !== undefined && { region: stack.region }),
   };
 }
 
@@ -1008,6 +1014,8 @@ function detectRestV1Authorizer(
       kind: 'iam',
       logicalId: 'AWS_IAM',
       declaredAt: `${stack.stackName}/${methodLogicalId}`,
+      signingService: 'execute-api',
+      ...(stack.region !== undefined && { region: stack.region }),
     };
   }
 

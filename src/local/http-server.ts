@@ -87,6 +87,8 @@ export interface StartApiServerOptions {
   /** Default off (warn-and-pass): local execution is not a full auth boundary. */
   sigV4Strict?: boolean;
   defaultRegion?: string;
+  /** `--region` as given (never an env default): the SigV4 scope region for an env-agnostic stack. */
+  sigV4Region?: string;
   preDispatch?: (req: IncomingMessage, res: ServerResponse) => Promise<boolean>;
 }
 
@@ -738,6 +740,7 @@ async function runAuthorizerPass(
       return { result: { allow: false }, denyKind: 'policy-deny' };
     }
     const oacFronted = authorizer.oacFronted === true;
+    const signingRegion = authorizer.region ?? opts.sigV4Region;
     const sigResult = await verifySigV4(
       {
         method: snapshot.method,
@@ -750,6 +753,8 @@ async function runAuthorizerPass(
         ...(opts.sigV4WarnedForeignIds && { warnedForeignIds: opts.sigV4WarnedForeignIds }),
         strict: opts.sigV4Strict === true,
         ...(oacFronted && { oacFronted: true }),
+        expectedService: authorizer.signingService,
+        ...(signingRegion !== undefined && { expectedRegion: signingRegion }),
       }
     );
     if (!sigResult.allow) {

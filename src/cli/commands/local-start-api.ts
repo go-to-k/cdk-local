@@ -813,6 +813,7 @@ async function serveStartApi(
       sigV4WarnedForeignIds,
       sigV4Strict: options.strictSigv4 === true,
       ...(defaultRegion && { defaultRegion }),
+      ...(options.region !== undefined && { sigV4Region: options.region }),
     });
     servers.push({ group, server: started });
     if (basePort !== 0) nextPort += 1;

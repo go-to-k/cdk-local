@@ -24,7 +24,7 @@ afterEach(async () => {
   seen.length = 0;
 });
 
-async function boot(creds: ResolvedCredentials = CREDS): Promise<number> {
+async function boot(creds: ResolvedCredentials = CREDS, signingRegion?: string): Promise<number> {
   upstream = createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -41,6 +41,7 @@ async function boot(creds: ResolvedCredentials = CREDS): Promise<number> {
     upstreamHost: '127.0.0.1',
     upstreamPort: (upstream.address() as AddressInfo).port,
     loadCredentials: async () => creds,
+    ...(signingRegion !== undefined && { signingRegion }),
   });
   return gate.port;
 }
@@ -48,13 +49,13 @@ async function boot(creds: ResolvedCredentials = CREDS): Promise<number> {
 async function signedHeaders(
   port: number,
   body: string,
-  opts: { checksum: boolean; creds?: ResolvedCredentials }
+  opts: { checksum: boolean; creds?: ResolvedCredentials; service?: string; region?: string }
 ): Promise<Record<string, string>> {
   const signer = new SignatureV4({
     applyChecksum: opts.checksum,
     credentials: opts.creds ?? CREDS,
-    region: 'us-east-1',
-    service: 'lambda',
+    region: opts.region ?? 'us-east-1',
+    service: opts.service ?? 'lambda',
     sha256: Sha256,
   });
   const signed = await signer.sign({
@@ -177,6 +178,19 @@ describe('startWebFunctionIamGate', () => {
     });
     const res = await post(gate.port, await signedHeaders(gate.port, 'hello', { checksum: true }), 'hello');
     expect(res.status).toBe(502);
+  });
+
+  it.each([
+    ['another service', { service: 's3' }, undefined, 403],
+    ['execute-api', { service: 'execute-api' }, undefined, 403],
+    ['another region than the endpoint', { region: 'eu-west-1' }, 'us-east-1', 403],
+    ['the endpoint region', { region: 'us-east-1' }, 'us-east-1', 201],
+    ['any region when the endpoint region is unknown', { region: 'eu-west-1' }, undefined, 201],
+  ] as const)('a request signed for %s answers %i', async (_name, scope, signingRegion, status) => {
+    const port = await boot(CREDS, signingRegion);
+    const res = await post(port, await signedHeaders(port, 'hi', { checksum: true, ...scope }), 'hi');
+    expect(res.status).toBe(status);
+    expect(seen.length).toBe(status === 201 ? 1 : 0);
   });
 
   it('refuses an upgrade request with 403', async () => {
