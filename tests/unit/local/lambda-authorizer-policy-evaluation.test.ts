@@ -44,7 +44,7 @@ const CASES: ReadonlyArray<[string, Stmt[], string, boolean]> = [
   ['an action list containing Invoke authorizes', [allow('*', ['s3:GetObject', INVOKE])], GET_ITEMS, true],
   ['an action wildcard matching Invoke authorizes', [allow('*', 'execute-api:Inv*')], GET_ITEMS, true],
   ['a statement without Action never applies', [{ Effect: 'Allow', Resource: '*' }], GET_ITEMS, false],
-  ['a Deny without Action never applies', [allow('*'), { Effect: 'Deny', Resource: '*' }], GET_ITEMS, true],
+  ['a Deny without Action makes the policy malformed, so it denies', [allow('*'), { Effect: 'Deny', Resource: '*' }], GET_ITEMS, false],
   ['NotAction excluding Invoke does not authorize', [{ Effect: 'Allow', NotAction: INVOKE, Resource: '*' }], GET_ITEMS, false],
   ['NotAction excluding another action authorizes', [{ Effect: 'Allow', NotAction: 's3:*', Resource: '*' }], GET_ITEMS, true],
   ['NotResource Deny excluding the route does not apply', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: GET_ITEMS }], GET_ITEMS, true],
@@ -52,7 +52,10 @@ const CASES: ReadonlyArray<[string, Stmt[], string, boolean]> = [
   ['a statement with both Action and NotAction never applies', [{ Effect: 'Allow', Action: INVOKE, NotAction: 's3:*', Resource: '*' }], GET_ITEMS, false],
   ['a statement without Resource never applies', [{ Effect: 'Allow', Action: INVOKE }], GET_ITEMS, false],
   ['a lowercase effect is not an Allow', [{ Effect: 'allow', Action: INVOKE, Resource: '*' }], GET_ITEMS, false],
-  ['a lowercase deny effect is ignored', [allow('*'), { Effect: 'deny', Action: INVOKE, Resource: '*' }], GET_ITEMS, true],
+  ['a lowercase deny effect makes the policy malformed, so it denies', [allow('*'), { Effect: 'deny', Action: INVOKE, Resource: '*' }], GET_ITEMS, false],
+  ['a malformed Deny listed after an Allow still denies', [allow('*'), deny(['*', 7])], GET_ITEMS, false],
+  ['a non-object statement next to an Allow denies', [allow('*'), 'junk' as unknown as Stmt], GET_ITEMS, false],
+  ['an empty Action list never authorizes', [allow('*', [])], GET_ITEMS, false],
   ['a non-string Resource entry never matches', [allow([42])], GET_ITEMS, false],
   ['no statements is an implicit deny', [], GET_ITEMS, false],
 ];
@@ -105,7 +108,7 @@ describe('REQUEST authorizer identity sources', () => {
     logicalId: 'A',
     lambdaLogicalId: 'F',
     identitySources,
-    resultTtlSeconds: 0,
+    resultTtlSeconds: apiVersion === 'v1' ? 300 : 0,
     apiVersion,
     declaredAt: 'S/M',
   });
@@ -182,6 +185,25 @@ describe('REQUEST authorizer identity sources', () => {
     });
   }
 
+  it('v1 with result caching off: a missing source does not short-circuit', () => {
+    const a = { ...auth('v1', [{ kind: 'header', name: 'x-absent' }]), resultTtlSeconds: 0 };
+    expect(computeRequestIdentityHash(a, request).missing).toBe(false);
+  });
+
+  it('v2 with result caching off: a missing source still answers 401', () => {
+    const a = auth('v2', [{ kind: 'header', name: 'x-absent' }]);
+    expect(a.resultTtlSeconds).toBe(0);
+    expect(computeRequestIdentityHash(a, request).missing).toBe(true);
+  });
+
+  it('v2 $context sources resolve the HTTP API names', () => {
+    const a = auth('v2', [
+      { kind: 'context', name: 'http.sourceIp' },
+      { kind: 'context', name: 'routeKey' },
+    ]);
+    expect(computeRequestIdentityHash(a, request).identityHash).toBe('10.0.0.1\u0000GET /items');
+  });
+
   it('v2: the event carries the identity source values', async () => {
     invokeRieMock.mockReset();
     invokeRieMock.mockResolvedValueOnce({ raw: '', payload: { isAuthorized: true } });
@@ -203,5 +225,41 @@ describe('REQUEST authorizer identity sources', () => {
       }
     );
     expect(invokeRieMock.mock.calls[0]![2]).toMatchObject({ identitySource: ['tok', 'v'] });
+  });
+});
+
+describe('REQUEST authorizer cache key with an unresolvable context source', () => {
+  const req = {
+    method: 'GET',
+    headers: { authorization: 'tok' } as Record<string, string>,
+    queryStringParameters: {} as Record<string, string>,
+    pathParameters: {},
+    sourceIp: '10.0.0.1',
+    matchedPath: '/items',
+    stage: 'prod',
+  };
+  const auth = (
+    identitySources: LambdaRequestAuthorizer['identitySources']
+  ): LambdaRequestAuthorizer => ({
+    kind: 'lambda-request',
+    logicalId: 'A',
+    lambdaLogicalId: 'F',
+    identitySources,
+    resultTtlSeconds: 300,
+    apiVersion: 'v1',
+    declaredAt: 'S/M',
+  });
+
+  it('is uncacheable, so one caller never reuses a decision made for another caller', () => {
+    const out = computeRequestIdentityHash(auth([{ kind: 'context', name: 'requestId' }]), req);
+    expect(out).toEqual({ identityHash: undefined, missing: false });
+  });
+
+  it('stays cacheable when every context source resolves', () => {
+    const out = computeRequestIdentityHash(
+      auth([{ kind: 'context', name: 'identity.sourceIp' }]),
+      req
+    );
+    expect(out.identityHash).toBe('10.0.0.1');
   });
 });

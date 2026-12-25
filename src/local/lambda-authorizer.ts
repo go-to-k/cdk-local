@@ -77,10 +77,11 @@ export async function invokeRequestAuthorizer(
       : buildRequestEventV2(authorizer, request, ctx);
 
   const result = await invokeAuthorizerLambda(authorizer.lambdaLogicalId, event, ctx);
-  if (authorizer.apiVersion === 'v2') {
-    return parseHttpV2RequestResponse(result, ctx.methodArn, identityHash);
-  }
-  return parseLambdaAuthorizerResponse(result, ctx.methodArn, identityHash);
+  const parsed =
+    authorizer.apiVersion === 'v2'
+      ? parseHttpV2RequestResponse(result, ctx.methodArn, identityHash ?? '')
+      : parseLambdaAuthorizerResponse(result, ctx.methodArn, identityHash ?? '');
+  return { ...parsed, identityHash };
 }
 
 export function extractIdentityValue(
@@ -105,35 +106,51 @@ function contextIdentityValue(
 ): string | undefined {
   switch (name) {
     case 'identity.sourceIp':
+    case 'http.sourceIp':
       return request.sourceIp;
     case 'httpMethod':
+    case 'http.method':
       return request.method;
     case 'stage':
       return request.stage;
     case 'identity.userAgent':
+    case 'http.userAgent':
       return request.headers['user-agent'];
+    case 'resourcePath':
+    case 'http.path':
+      return request.matchedPath;
+    case 'routeKey':
+      return `${request.method} ${request.matchedPath}`;
     default:
       return undefined;
   }
 }
 
 /**
- * AWS returns 401 without invoking the authorizer when ANY configured identity source is missing
- * or empty (REST REQUEST and HTTP API alike). A `context.*` source is never absent in AWS, so it
- * is never treated as missing here even when cdk-local cannot produce its value.
+ * AWS returns 401 without invoking the authorizer when ANY identity source is missing or empty: on
+ * an HTTP API whenever sources are configured, on a REST API only while result caching is on. A
+ * `context.*` source is never absent in AWS, so it never counts as missing here.
  */
 export function computeRequestIdentityHash(
   authorizer: LambdaRequestAuthorizer,
   request: RequestSnapshotForAuthorizer
-): { identityHash: string; missing: boolean } {
+): { identityHash: string | undefined; missing: boolean } {
   const identityValues = authorizer.identitySources.map((sel) =>
     extractIdentityValue(sel, request)
   );
-  const missing = authorizer.identitySources.some(
-    (sel, i) =>
-      sel.kind !== 'context' && (identityValues[i] === undefined || identityValues[i] === '')
+  // An unresolvable context value would give every caller one cache key, so such a result is
+  // never cached.
+  const cacheable = authorizer.identitySources.every(
+    (sel, i) => sel.kind !== 'context' || identityValues[i] !== undefined
   );
-  return { identityHash: buildIdentityHash(identityValues), missing };
+  const enforced = authorizer.apiVersion === 'v2' || authorizer.resultTtlSeconds > 0;
+  const missing =
+    enforced &&
+    authorizer.identitySources.some(
+      (sel, i) =>
+        sel.kind !== 'context' && (identityValues[i] === undefined || identityValues[i] === '')
+    );
+  return { identityHash: cacheable ? buildIdentityHash(identityValues) : undefined, missing };
 }
 
 function buildRequestEventV1(
@@ -293,50 +310,45 @@ const INVOKE_ACTION = 'execute-api:Invoke';
 
 /**
  * IAM evaluation over the statements: an explicit Deny wins, then an Allow, else implicit deny. A
- * statement applies only when both its Action (or NotAction) and its Resource (or NotResource)
- * match; one missing both of a pair never applies.
+ * statement applies when both its Action (or NotAction) and its Resource (or NotResource) match.
+ * A malformed statement makes AWS reject the whole policy, so it denies here too.
  */
 export function evaluatePolicyStatements(stmts: readonly unknown[], methodArn: string): boolean {
   let allowed = false;
+  let denied = false;
   for (const stmt of stmts) {
-    if (!stmt || typeof stmt !== 'object' || Array.isArray(stmt)) continue;
+    if (!stmt || typeof stmt !== 'object' || Array.isArray(stmt)) return false;
     const s = stmt as Record<string, unknown>;
     const effect = s['Effect'];
-    if (effect !== 'Allow' && effect !== 'Deny') continue;
-    if (!statementApplies(s, methodArn)) continue;
-    if (effect === 'Deny') return false;
-    allowed = true;
+    if (effect !== 'Allow' && effect !== 'Deny') return false;
+    const action = matchElement(s, 'Action', 'NotAction', (p) => actionMatches(p, INVOKE_ACTION));
+    const resource = matchElement(s, 'Resource', 'NotResource', (p) =>
+      resourceMatches(p, methodArn)
+    );
+    if (action === undefined || resource === undefined) return false;
+    if (!action || !resource) continue;
+    if (effect === 'Deny') denied = true;
+    else allowed = true;
   }
-  return allowed;
+  return allowed && !denied;
 }
 
-function statementApplies(s: Record<string, unknown>, methodArn: string): boolean {
-  const action = matchElement(s, 'Action', 'NotAction', (p) => actionMatches(p, INVOKE_ACTION));
-  if (!action) return false;
-  return matchElement(s, 'Resource', 'NotResource', (p) => resourceMatches(p, methodArn));
-}
-
+/** `undefined` when the pair is malformed: neither or both keys set, or a non-string entry. */
 function matchElement(
   s: Record<string, unknown>,
   key: string,
   notKey: string,
   test: (pattern: string) => boolean
-): boolean {
-  const toList = (v: unknown): string[] | undefined => {
-    if (typeof v === 'string') return [v];
-    if (Array.isArray(v) && v.every((e) => typeof e === 'string')) return v as string[];
+): boolean | undefined {
+  const hasKey = s[key] !== undefined;
+  if (hasKey === (s[notKey] !== undefined)) return undefined;
+  const raw = hasKey ? s[key] : s[notKey];
+  const list = typeof raw === 'string' ? [raw] : raw;
+  if (!Array.isArray(list) || list.length === 0 || !list.every((e) => typeof e === 'string')) {
     return undefined;
-  };
-  if (s[key] !== undefined) {
-    if (s[notKey] !== undefined) return false;
-    const list = toList(s[key]);
-    return list !== undefined && list.some(test);
   }
-  if (s[notKey] !== undefined) {
-    const list = toList(s[notKey]);
-    return list !== undefined && !list.some(test);
-  }
-  return false;
+  const hit = (list as string[]).some(test);
+  return hasKey ? hit : !hit;
 }
 
 /** IAM action names compare case-insensitively; `*` and `?` are wildcards. */

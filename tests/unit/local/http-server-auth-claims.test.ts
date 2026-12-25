@@ -533,7 +533,7 @@ describe('authorizer fields AWS evaluates (policy Deny, identity sources, token 
           { kind: 'header', name: 'authorization' },
           { kind: 'header', name: 'x-tenant' },
         ],
-        resultTtlSeconds: 0,
+        resultTtlSeconds: apiVersion === 'v1' ? 300 : 0,
         apiVersion,
         declaredAt: 'S/Method',
       };
@@ -542,6 +542,35 @@ describe('authorizer fields AWS evaluates (policy Deny, identity sources, token 
       expect(authorizerCalls('REQUEST')).toBe(0);
     });
   }
+
+  it('REST v1 REQUEST: an unresolvable context source is never served from the cache', async () => {
+    invokeRieMock.mockImplementation(async (_h, _p, event) =>
+      (event as { type?: string }).type === 'REQUEST'
+        ? {
+            raw: '',
+            payload: {
+              principalId: 'u',
+              policyDocument: {
+                Statement: [{ Effect: 'Allow', Action: 'execute-api:Invoke', Resource: '*' }],
+              },
+            },
+          }
+        : { raw: '', payload: { statusCode: 200, body: 'ok' } }
+    );
+    const auth: LambdaRequestAuthorizer = {
+      kind: 'lambda-request',
+      logicalId: 'CtxAuth',
+      lambdaLogicalId: 'AuthFn',
+      identitySources: [{ kind: 'context', name: 'requestId' }],
+      resultTtlSeconds: 300,
+      apiVersion: 'v1',
+      declaredAt: 'S/Method',
+    };
+    srv = await serve([route('/ctx', auth)]);
+    expect((await get(srv.url('/ctx'))).status).toBe(200);
+    expect((await get(srv.url('/ctx'))).status).toBe(200);
+    expect(authorizerCalls('REQUEST')).toBe(2);
+  });
 
   it('HTTP API JWT: the token is read from the IdentitySource header, not Authorization', async () => {
     srv = await serve([route('/jwt', { ...JWT, tokenHeader: 'x-token' }, 'v2')]);

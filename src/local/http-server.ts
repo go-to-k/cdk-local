@@ -700,7 +700,7 @@ async function runAuthorizerPass(
     if (missing) {
       return { result: { allow: false }, denyKind: 'missing-identity' };
     }
-    if (cache && authorizer.resultTtlSeconds > 0) {
+    if (cache && authorizer.resultTtlSeconds > 0 && identityHash !== undefined) {
       const cached = cache.get(authorizer.logicalId, identityHash);
       if (cached) {
         if (cached.policy !== undefined) {

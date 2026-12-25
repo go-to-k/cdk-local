@@ -1410,6 +1410,7 @@ describe('verifyJwtAuthorizer — nbf / iat', () => {
   it.each([
     ['nbf and iat in the past', { nbf: nowSec - 60, iat: nowSec - 60 }, true],
     ['neither claim', {}, true],
+    ['nbf and iat within the clock-skew leeway', { nbf: nowSec + 30, iat: nowSec + 30 }, true],
     ['nbf in the future', { nbf: nowSec + 600 }, false],
     ['iat in the future', { iat: nowSec + 600 }, false],
     ['a non-numeric nbf', { nbf: 'soon' }, false],

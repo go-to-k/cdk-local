@@ -1636,7 +1636,10 @@ route:
   over any `Allow`, and no applying `Allow` is a deny. Wildcards follow IAM:
   `*` / `?` never cross the ARN's first five `:` separators, and inside the
   resource part `*` spans `/` (so `.../prod/*` covers every method and
-  path). A statement without `Action` never grants. Cached results keep the
+  path). A malformed statement (no `Effect` of exactly `Allow` / `Deny`, no
+  `Action` / `NotAction` or both, likewise for `Resource`, or a non-string
+  entry) makes the whole policy deny, as the deployed API rejects such a
+  policy. Cached results keep the
   policy and re-evaluate it against each new methodArn, so a narrow Allow or
   Deny never leaks across routes. Allow → context
   flat under `event.requestContext.authorizer`. Policy-deny → HTTP 403,
@@ -1649,10 +1652,14 @@ route:
   query string, path parameters) is passed to the authorizer Lambda.
   HTTP v2 also accepts the simple `{ isAuthorized, context }` response
   shape in addition to the IAM-policy shape, which is evaluated as above.
-  On both, when ANY configured identity source (header, query string, stage
-  variable) is missing or empty → HTTP 401 without invoking the Lambda; a
-  `context.*` / `$context.*` source is never treated as missing. An HTTP v2
-  authorizer with no identity sources is always invoked.
+  When ANY configured identity source (header, query string, stage variable)
+  is missing or empty → HTTP 401 without invoking the Lambda: on HTTP v2
+  whenever sources are configured, on REST v1 only while result caching is on
+  (`AuthorizerResultTtlInSeconds` > 0; with caching off the Lambda is always
+  invoked, as on the deployed API). A `context.*` / `$context.*` source is
+  never treated as missing; one whose value cdk-local cannot produce locally
+  (for example `requestId`) turns result caching off for that authorizer, so
+  callers never share a cached decision.
 - **Cognito User Pool** (REST v1) — `Type: 'COGNITO_USER_POOLS'`. The
   token from the `IdentitySource` header (default `Authorization`; a `Bearer `
   prefix is optional, as on the deployed API) is verified locally against the user pool's published
@@ -1675,8 +1682,8 @@ route:
   verification, with `aud` / `client_id` matched against the
   `JwtConfiguration.Audience` allowlist; the token is read from the
   `IdentitySource` header (default `Authorization`) and the `Bearer ` prefix
-  is optional. Both JWT kinds reject a token whose `nbf` or `iat` is in the
-  future or not a number.
+  is optional. Both JWT kinds reject a token whose `nbf` or `iat` is more than
+  60 seconds in the future (host clock skew) or not a number.
   Allow → claims under `event.requestContext.authorizer.jwt.claims`. Deny →
   HTTP 401. A route's `AuthorizationScopes` require the token's `scope` (or
   `scp`) claim to carry at least one of them, else HTTP 403

@@ -21,6 +21,9 @@ interface JwksCacheEntry {
   passThrough: boolean;
 }
 
+/** Host-clock skew tolerated on `nbf` / `iat`, so a just-issued token is not refused. */
+const JWT_ISSUED_AT_LEEWAY_SECONDS = 60;
+
 export interface JwksCache {
   fetchAndCache(jwksUrl: string): Promise<JwksCacheEntry>;
   peek(jwksUrl: string): JwksCacheEntry | undefined;
@@ -395,12 +398,10 @@ async function verifyAndShape(
   if (claims['exp'] * 1000 <= now()) {
     return { allow: false, identityHash, ttlSeconds: 0, expired: true };
   }
-  if (
-    (claims['nbf'] !== undefined &&
-      !(typeof claims['nbf'] === 'number' && claims['nbf'] * 1000 <= now())) ||
-    (claims['iat'] !== undefined &&
-      !(typeof claims['iat'] === 'number' && claims['iat'] * 1000 <= now()))
-  ) {
+  const notYet = (claim: unknown): boolean =>
+    claim !== undefined &&
+    !(typeof claim === 'number' && (claim - JWT_ISSUED_AT_LEEWAY_SECONDS) * 1000 <= now());
+  if (notYet(claims['nbf']) || notYet(claims['iat'])) {
     return { allow: false, identityHash, ttlSeconds: 0 };
   }
   if (typeof claims['iss'] !== 'string' || claims['iss'].replace(/\/+$/, '') !== expectedIssuer) {
