@@ -6,6 +6,7 @@ import {
 } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { getLogger } from '../utils/logger.js';
+import { pathAuthVariants } from '../utils/path-variants.js';
 import { albPathPatternMatches } from './alb-path-matcher.js';
 import {
   buildViewerRequestEvent,
@@ -149,7 +150,12 @@ async function handleRequest(
     return;
   }
 
-  if (behavior.restrictedViewerAccess) {
+  if (
+    behavior.restrictedViewerAccess ||
+    pathAuthVariants(uri).some(
+      (variant) => matchBehavior(distribution.behaviors, variant)?.restrictedViewerAccess
+    )
+  ) {
     res.statusCode = 403;
     res.setHeader('content-type', 'text/xml');
     res.end(MISSING_KEY_BODY);

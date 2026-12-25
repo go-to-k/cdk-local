@@ -52,7 +52,7 @@ import {
   startWebFunctionIamGate,
   webFunctionEndpointRequiresIam,
   type StartedWebFunctionIamGate,
-} from '../../local/web-function-iam-gate.js';
+} from '../../local/sigv4-gate.js';
 
 export interface LocalStartWebFunctionOptions extends LambdaContainerEnvOptions {
   app?: string;

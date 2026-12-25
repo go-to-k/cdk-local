@@ -80,6 +80,8 @@ export interface JwtAuthorizer {
   scopes?: RouteAuthSetting<readonly string[]>;
   /** Lower-cased header from `IdentitySource`; absent means `authorization`. */
   tokenHeader?: string;
+  /** A `$request.querystring.<name>` `IdentitySource`: the token is read from that parameter. */
+  tokenQuery?: string;
   declaredAt: string;
 }
 
@@ -273,7 +275,9 @@ export function resolveHttpApiAuthorizer(
     const rawAudience: readonly unknown[] = Array.isArray(audienceRaw) ? audienceRaw : [];
     const audienceIsIntrinsic = rawAudience.some(isIntrinsicObject);
     const scopes = parseScopesSetting(routeAuthorizationScopes, stackName);
-    const tokenHeader = nonDefaultTokenHeader(parseHttpV2IdentitySources(props['IdentitySource']));
+    const jwtSources = parseHttpV2IdentitySources(props['IdentitySource']);
+    const tokenQuery = jwtSources[0]?.kind === 'query' ? jwtSources[0].name : undefined;
+    const tokenHeader = tokenQuery === undefined ? nonDefaultTokenHeader(jwtSources) : undefined;
     if (issuerIsIntrinsic || audienceIsIntrinsic) {
       return {
         ...buildJwtAuthorizer(
@@ -285,6 +289,7 @@ export function resolveHttpApiAuthorizer(
         pending: { stackName, issuer: rawIssuer, audience: rawAudience },
         ...(scopes && { scopes }),
         ...(tokenHeader && { tokenHeader }),
+        ...(tokenQuery && { tokenQuery }),
       };
     }
     return {
@@ -296,6 +301,7 @@ export function resolveHttpApiAuthorizer(
       ),
       ...(scopes && { scopes }),
       ...(tokenHeader && { tokenHeader }),
+      ...(tokenQuery && { tokenQuery }),
     };
   }
 

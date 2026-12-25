@@ -1,5 +1,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { firstUsableRegion } from './dynamic-reference-resolver.js';
+import {
+  collapseSlashes,
+  hasEmptyInteriorSegment,
+  pathAuthVariants,
+} from '../utils/path-variants.js';
 import { createServer as createHttpsServer } from 'node:https';
 import type { TLSSocket, PeerCertificate, DetailedPeerCertificate } from 'node:tls';
 import { readFileSync } from 'node:fs';
@@ -233,6 +238,13 @@ async function handleRequest(
   if (match.route.unsupported) {
     applyCors();
     writeNotImplemented(res, match.route.unsupported.reason);
+    return;
+  }
+
+  // An empty path segment matches no REST API resource, so API Gateway answers it 403.
+  if (match.route.apiVersion === 'v1' && hasEmptyInteriorSegment(requestPath)) {
+    applyCors();
+    writeError(res, 403, '{"message":"Missing Authentication Token"}');
     return;
   }
 
@@ -650,13 +662,22 @@ async function runAuthorizerPass(
     stageVariables: matchCtx.route.stageVariables ?? null,
   };
 
-  const methodArn = buildMethodArn({
-    apiId: 'local',
-    accountId: '123456789012',
-    stage: matchCtx.route.stage,
-    method: snapshot.method,
-    path: matchCtx.matchedPath,
-  });
+  const arnFor = (path: string): string =>
+    buildMethodArn({
+      apiId: 'local',
+      accountId: '123456789012',
+      stage: matchCtx.route.stage,
+      method: snapshot.method,
+      path,
+    });
+  const methodArn = arnFor(collapseSlashes(matchCtx.matchedPath));
+  // A policy must hold for every spelling of the path a router may read, or a slash or
+  // percent-encoded variant slips past a narrow Deny.
+  const methodArns = [...new Set(pathAuthVariants(matchCtx.matchedPath).map(arnFor))];
+  const evaluateAll = (r: CachedAuthorizerResult): CachedAuthorizerResult =>
+    r.policy === undefined
+      ? r
+      : { ...r, allow: methodArns.every((arn) => evaluateCachedLambdaPolicy(r, arn).allow) };
 
   const cache = opts.authorizerCache;
 
@@ -676,7 +697,7 @@ async function runAuthorizerPass(
       if (cached) {
         // Re-evaluate Resource on cache hits, else a narrow-Resource Allow leaks across routes.
         if (cached.policy !== undefined) {
-          return shapeOutcome(evaluateCachedLambdaPolicy(cached, methodArn));
+          return shapeOutcome(evaluateAll(cached));
         }
         return shapeOutcome(cached);
       }
@@ -697,7 +718,7 @@ async function runAuthorizerPass(
       );
     }
     warnPolicyConditionOnce(authorizer.logicalId, result.policy);
-    return shapeOutcome(stripHash(result));
+    return shapeOutcome(evaluateAll(stripHash(result)));
   }
 
   if (authorizer.kind === 'lambda-request') {
@@ -709,7 +730,7 @@ async function runAuthorizerPass(
       const cached = cache.get(authorizer.logicalId, identityHash);
       if (cached) {
         if (cached.policy !== undefined) {
-          return shapeOutcome(evaluateCachedLambdaPolicy(cached, methodArn));
+          return shapeOutcome(evaluateAll(cached));
         }
         return shapeOutcome(cached);
       }
@@ -730,7 +751,7 @@ async function runAuthorizerPass(
       );
     }
     warnPolicyConditionOnce(authorizer.logicalId, result.policy);
-    return shapeOutcome(stripHash(result));
+    return shapeOutcome(evaluateAll(stripHash(result)));
   }
 
   if (authorizer.kind === 'iam') {
@@ -775,7 +796,10 @@ async function runAuthorizerPass(
     return { result: { allow: false }, denyKind: 'policy-deny' };
   }
 
-  const authHeader = headers[authorizer.tokenHeader ?? 'authorization'];
+  const authHeader =
+    authorizer.kind === 'jwt' && authorizer.tokenQuery !== undefined
+      ? queryStringParameters[authorizer.tokenQuery] || undefined
+      : headers[authorizer.tokenHeader ?? 'authorization'];
   // The verifiers cache under the extracted token, not the raw header; the lookup key must match.
   const cacheToken = extractToken(authHeader);
   const jwksOpts = { ...(opts.jwksWarnedAt && { warnedAt: opts.jwksWarnedAt }) };

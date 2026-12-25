@@ -1,3 +1,4 @@
+import { request } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import type { ResolvedDistribution } from '../../../src/local/cloudfront-resolver.js';
 import {
@@ -196,6 +197,18 @@ describe('cloudfront-server restricted viewer access', () => {
     const denied = await fetch(`${server.url}/private/a?Key-Pair-Id=K&Signature=s&Expires=1`);
     expect(denied.status).toBe(403);
     expect(await denied.text()).toContain('<Code>MissingKey</Code>');
+    for (const variant of ['//private/a', '/%70rivate/a', '/x/../private/a']) {
+      const r = await new Promise<number>((resolve, reject) => {
+        const u = new URL(server!.url);
+        const req = request({ host: u.hostname, port: u.port, path: variant }, (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      expect([variant, r]).toEqual([variant, 403]);
+    }
     const open = await fetch(`${server.url}/public`);
     expect(open.status).toBe(502);
     await open.text();

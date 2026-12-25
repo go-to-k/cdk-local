@@ -329,8 +329,8 @@ export function evaluatePolicyStatements(stmts: readonly unknown[], methodArn: s
     const action = matchElement(s, 'Action', 'NotAction', isDeny, (p) =>
       actionPatternMatch(p, INVOKE_ACTION)
     );
-    const resource = matchElement(s, 'Resource', 'NotResource', isDeny, (p, denyLeaning) =>
-      resourcePatternMatch(p, methodArn, denyLeaning)
+    const resource = matchElement(s, 'Resource', 'NotResource', isDeny, (p, lenientIds) =>
+      resourcePatternMatch(p, methodArn, lenientIds)
     );
     if (action === undefined || resource === undefined) return false;
     if (!action || !resource) continue;
@@ -372,7 +372,7 @@ function matchElement(
   key: string,
   notKey: string,
   isDeny: boolean,
-  test: (pattern: string, denyLeaning: boolean) => boolean | undefined
+  test: (pattern: string, lenientIds: boolean) => boolean | undefined
 ): boolean | undefined {
   const hasKey = s[key] !== undefined;
   if (hasKey === (s[notKey] !== undefined)) return undefined;
@@ -383,7 +383,9 @@ function matchElement(
   }
   // True when a hit makes the request denied: a Deny's Resource, or an Allow's NotResource.
   const denyLeaning = hasKey === isDeny;
-  const hit = (list as string[]).some((p) => test(p, denyLeaning) ?? denyLeaning);
+  // Only an Allow's Resource grants; every other element may ignore the synthetic local ids.
+  const lenientIds = !(hasKey && !isDeny);
+  const hit = (list as string[]).some((p) => test(p, lenientIds) ?? denyLeaning);
   return hasKey ? hit : !hit;
 }
 

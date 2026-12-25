@@ -79,7 +79,7 @@ boot_serve() {
   stop_server
   : > "${OUT_FILE}"
   # shellcheck disable=SC2086
-  ${CLI} start-agentcore "$1" --host 127.0.0.1 --port 0 > "${OUT_FILE}" 2>&1 &
+  ${CLI} start-agentcore "$@" --host 127.0.0.1 --port 0 > "${OUT_FILE}" 2>&1 &
   CDKL_PID=$!
 }
 
@@ -113,7 +113,7 @@ docker pull --platform linux/arm64 "${BASE_IMAGE}" >/dev/null
 
 echo "[verify] step 3: boot \`cdkl start-agentcore ${TARGET}\`"
 : > "${OUT_FILE}"
-${CLI} start-agentcore "${TARGET}" --host 127.0.0.1 --port 0 > "${OUT_FILE}" 2>&1 &
+${CLI} start-agentcore "${TARGET}" --host 127.0.0.1 --port 0 --no-verify-auth > "${OUT_FILE}" 2>&1 &
 CDKL_PID=$!
 
 WS_URL=""
@@ -152,7 +152,7 @@ stop_server
 assert_no_orphans "HTTP serve shutdown"
 
 echo "[verify] step 7: boot \`cdkl start-agentcore ${MCP_TARGET}\` (MCP warm serve, POST /mcp, no /ws)"
-boot_serve "${MCP_TARGET}"
+boot_serve "${MCP_TARGET}" --no-verify-auth
 MCP_URL="$(wait_for_ready 'MCP contract served on http://[^ ]+' || true)"
 MCP_URL="${MCP_URL#MCP contract served on }"
 [ -n "${MCP_URL}" ] || fail "start-agentcore did not print its MCP contract URL"
@@ -170,7 +170,7 @@ stop_server
 assert_no_orphans "MCP serve shutdown"
 
 echo "[verify] step 8: boot \`cdkl start-agentcore ${A2A_TARGET}\` (A2A warm serve, POST /, no /ws)"
-boot_serve "${A2A_TARGET}"
+boot_serve "${A2A_TARGET}" --no-verify-auth
 A2A_URL="$(wait_for_ready 'A2A contract served on http://[^ ]+' || true)"
 A2A_URL="${A2A_URL#A2A contract served on }"
 [ -n "${A2A_URL}" ] || fail "start-agentcore did not print its A2A contract URL"
@@ -232,7 +232,7 @@ echo "[verify] step 10: --sigv4 signs each forwarded request (EchoAgent, no auth
 AWS_ACCESS_KEY_ID=AKIDINTEGTESTSIGV4 \
 AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYINTEGEXAMPLEKEY \
 AWS_REGION=us-east-1 \
-  ${CLI} start-agentcore "${TARGET}" --host 127.0.0.1 --port 0 --sigv4 > "${OUT_FILE}" 2>&1 &
+  ${CLI} start-agentcore "${TARGET}" --host 127.0.0.1 --port 0 --sigv4 --no-verify-auth > "${OUT_FILE}" 2>&1 &
 CDKL_PID=$!
 SIG_HTTP_URL="$(wait_for_ready 'HTTP contract served on http://[^ ]+' || true)"
 SIG_HTTP_URL="${SIG_HTTP_URL#HTTP contract served on }"
@@ -247,13 +247,40 @@ echo "[verify]   --sigv4 OK: forwarded request carried an AWS4-HMAC-SHA256 Autho
 stop_server
 assert_no_orphans "sigv4 serve shutdown"
 
+echo "[verify] step 10b: a runtime with no authorizer verifies inbound SigV4 (service bedrock-agentcore)"
+: > "${OUT_FILE}"
+# shellcheck disable=SC2086
+AWS_ACCESS_KEY_ID=AKIDINTEGTESTSIGV4 \
+AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYINTEGEXAMPLEKEY \
+AWS_REGION=us-east-1 \
+  ${CLI} start-agentcore "${TARGET}" --host 127.0.0.1 --port 0 > "${OUT_FILE}" 2>&1 &
+CDKL_PID=$!
+IAM_HTTP_URL="$(wait_for_ready 'HTTP contract served on http://[^ ]+' || true)"
+IAM_HTTP_URL="${IAM_HTTP_URL#HTTP contract served on }"
+[ -n "${IAM_HTTP_URL}" ] || fail "the IAM-gated serve did not print its HTTP contract URL"
+grep -q 'authenticates every inbound request with IAM' "${OUT_FILE}" \
+  || fail "the inbound SigV4 warning was not printed"
+UNSIGNED_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${IAM_HTTP_URL}/invocations" -d '{"q":"unsigned"}')"
+[ "${UNSIGNED_STATUS}" = "403" ] || fail "an unsigned invocation got ${UNSIGNED_STATUS}, not 403"
+WRONG_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${IAM_HTTP_URL}/invocations" \
+  --aws-sigv4 'aws:amz:us-east-1:lambda' --user 'AKIDINTEGTESTSIGV4:wJalrXUtnFEMI/K7MDENG/bPxRfiCYINTEGEXAMPLEKEY' \
+  -H 'content-type: application/json' -d '{"q":"wrong-service"}')"
+[ "${WRONG_STATUS}" = "403" ] || fail "an invocation signed for lambda got ${WRONG_STATUS}, not 403"
+SIGNED_BODY="$(curl -s -X POST "${IAM_HTTP_URL}/invocations" \
+  --aws-sigv4 'aws:amz:us-east-1:bedrock-agentcore' --user 'AKIDINTEGTESTSIGV4:wJalrXUtnFEMI/K7MDENG/bPxRfiCYINTEGEXAMPLEKEY' \
+  -H 'content-type: application/json' -d '{"q":"signed"}')"
+echo "${SIGNED_BODY}" | grep -q 'signed' || fail "a correctly signed invocation was not served: ${SIGNED_BODY}"
+echo "[verify]   inbound SigV4 OK: unsigned 403, wrong service 403, signed served"
+stop_server
+assert_no_orphans "IAM-gated serve shutdown"
+
 echo "[verify] step 11: --watch reloads the warm container in place on a source edit (#454 slice 4b)"
 AGENT_SRC="${TEST_DIR}/agent/server.js"
 AGENT_SRC_BACKUP="$(mktemp)"
 cp "${AGENT_SRC}" "${AGENT_SRC_BACKUP}"
 
 : > "${OUT_FILE}"
-${CLI} start-agentcore "${TARGET}" --host 127.0.0.1 --port 0 --watch > "${OUT_FILE}" 2>&1 &
+${CLI} start-agentcore "${TARGET}" --host 127.0.0.1 --port 0 --watch --no-verify-auth > "${OUT_FILE}" 2>&1 &
 CDKL_PID=$!
 WATCH_HTTP_URL="$(wait_for_ready 'HTTP contract served on http://[^ ]+' || true)"
 WATCH_HTTP_URL="${WATCH_HTTP_URL#HTTP contract served on }"
@@ -311,4 +338,4 @@ stop_server
 restore_source
 assert_no_orphans "--watch serve shutdown"
 
-echo "[verify] PASS: start-agentcore served HTTP (POST /invocations + SSE + GET /ping + /ws bridge), MCP (POST /mcp), A2A (POST /), the per-request JWT gate (401/403/200), --sigv4 signing, and --watch reload (soft-reload x2 with hash-advance + rebuild re-point) — each against one warm container — and cleaned up"
+echo "[verify] PASS: start-agentcore served HTTP (POST /invocations + SSE + GET /ping + /ws bridge), MCP (POST /mcp), A2A (POST /), the per-request JWT gate (401/403/200), the inbound SigV4 gate (403/403/200), --sigv4 signing, and --watch reload (soft-reload x2 with hash-advance + rebuild re-point) — each against one warm container — and cleaned up"

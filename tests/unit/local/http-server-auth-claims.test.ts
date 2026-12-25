@@ -519,6 +519,57 @@ describe('authorizer fields AWS evaluates (policy Deny, identity sources, token 
   });
 
   for (const apiVersion of ['v1', 'v2'] as const) {
+    it(`${apiVersion} TOKEN-style policy: a narrow Deny holds for every spelling of the path`, async () => {
+      const stage = apiVersion === 'v1' ? 'prod' : '$default';
+      const base = `arn:aws:execute-api:local:123456789012:local/${stage}`;
+      invokeRieMock.mockImplementation(async (_h, _p, event) => {
+        const type = (event as { type?: string }).type;
+        if (type === 'TOKEN' || type === 'REQUEST') {
+          return {
+            raw: '',
+            payload: {
+              principalId: 'u',
+              policyDocument: {
+                Statement: [
+                  { Effect: 'Allow', Action: 'execute-api:Invoke', Resource: `${base}/*/*` },
+                  { Effect: 'Deny', Action: 'execute-api:Invoke', Resource: `${base}/GET/admin` },
+                ],
+              },
+            },
+          };
+        }
+        return { raw: '', payload: { statusCode: 200, body: 'ok' } };
+      });
+      const auth: LambdaRequestAuthorizer = {
+        kind: 'lambda-request',
+        logicalId: 'PathAuth',
+        lambdaLogicalId: 'AuthFn',
+        identitySources: [{ kind: 'header', name: 'authorization' }],
+        resultTtlSeconds: 300,
+        apiVersion,
+        declaredAt: 'S/Method',
+      };
+      srv = await serve([route('/{proxy+}', auth, apiVersion)]);
+      const denied = apiVersion === 'v1' ? 403 : 401;
+      for (const path of ['/admin', '/admin/', '/admin//', '/%61dmin', '/x/../admin', '/./admin']) {
+        expect([path, (await get(srv.url(path), 't')).status]).toEqual([path, denied]);
+      }
+      expect((await get(srv.url('//admin'), 't')).status).toBe(apiVersion === 'v1' ? 403 : denied);
+      expect((await get(srv.url('/items'), 't')).status).toBe(200);
+    });
+  }
+
+  it('REST v1: an empty path segment answers 403 Missing Authentication Token without invoking', async () => {
+    invokeRieMock.mockImplementation(async () => ({ raw: '', payload: { statusCode: 200, body: 'ok' } }));
+    srv = await serve([route('/{proxy+}', COGNITO)]);
+    expect(await get(srv.url('/a//b'), ID_TOKEN)).toEqual({
+      status: 403,
+      body: '{"message":"Missing Authentication Token"}',
+    });
+    expect(invokeRieMock).not.toHaveBeenCalled();
+  });
+
+  for (const apiVersion of ['v1', 'v2'] as const) {
     it(`${apiVersion} REQUEST: one absent identity source answers 401 without invoking`, async () => {
       invokeRieMock.mockImplementation(async (_h, _p, event) =>
         (event as { type?: string }).type === 'REQUEST'
@@ -578,6 +629,17 @@ describe('authorizer fields AWS evaluates (policy Deny, identity sources, token 
     const r = await http(srv.url('/jwt'), { headers: { 'x-token': `Bearer ${ACCESS_TOKEN}` } });
     expect(r.status).toBe(200);
     await r.text();
+  });
+
+  it('HTTP API JWT: a querystring IdentitySource reads the token there, and 401s without it', async () => {
+    srv = await serve([route('/jwtq', { ...JWT, tokenQuery: 'token' }, 'v2')]);
+    expect((await get(srv.url('/jwtq'), `Bearer ${ACCESS_TOKEN}`)).status).toBe(401);
+    const ok = await http(srv.url(`/jwtq?token=${ACCESS_TOKEN}`));
+    expect(ok.status).toBe(200);
+    await ok.text();
+    const empty = await http(srv.url('/jwtq?token='));
+    expect(empty.status).toBe(401);
+    await empty.text();
   });
 
   it('REST Cognito: the token is read from the IdentitySource header, not Authorization', async () => {

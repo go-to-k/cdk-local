@@ -138,6 +138,7 @@ import {
   type AlbHttpHeaderCondition,
   type AlbPathRule,
   type AlbQueryStringCondition,
+  type AlbRequestMatch,
 } from '../../local/alb-path-matcher.js';
 import {
   resolveFrontDoorTlsMaterials,
@@ -166,6 +167,7 @@ import {
   type FrontDoorAuthGuard,
 } from '../../local/elb-front-door-resolver.js';
 import { buildAuthCheck } from '../../local/front-door-auth.js';
+import { pathAuthVariants } from '../../utils/path-variants.js';
 import { createJwksCache, type WarnedAt } from '../../local/cognito-jwt.js';
 import { isLocalCdkAssetImage, listPinnedTargets } from '../../local/image-pin-detector.js';
 import { formatAuthority } from '../../utils/url-authority.js';
@@ -1710,7 +1712,7 @@ export async function buildFrontDoor(
         headers?: NodeJS.Dict<string | string[]>;
         method?: string;
         sourceIp?: string;
-      }): RouteAction | undefined => matchAlbPathRule(req, ruleRoutes) ?? defaultRoute;
+      }): RouteAction | undefined => routeWithVariantGuards(req, ruleRoutes, defaultRoute);
 
       const tls = listener.protocol === 'HTTPS' && wantTls ? tlsMaterials : undefined;
       const forwardedProto: 'http' | 'https' = listener.protocol === 'HTTPS' ? 'https' : 'http';
@@ -3092,4 +3094,22 @@ export function warnIfTaskRoleIsLogicalId(
   getLogger().warn(
     `--assume-role: TaskRoleArn references the same-stack role ${id}, so a role named ${id} is assumed: ${why}`
   );
+}
+
+/**
+ * A guard on any spelling of the path applies, so a slash or encoded variant cannot reach a
+ * guarded rule's backend through an unguarded rule.
+ */
+export function routeWithVariantGuards(
+  req: AlbRequestMatch,
+  ruleRoutes: AlbPathRule<RouteAction>[],
+  defaultRoute: RouteAction | undefined
+): RouteAction | undefined {
+  const primary = matchAlbPathRule(req, ruleRoutes) ?? defaultRoute;
+  if (!primary || primary.auth) return primary;
+  for (const path of pathAuthVariants(req.path)) {
+    const guarded = (matchAlbPathRule({ ...req, path }, ruleRoutes) ?? defaultRoute)?.auth;
+    if (guarded) return { ...primary, auth: guarded };
+  }
+  return primary;
 }

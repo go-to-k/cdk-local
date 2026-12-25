@@ -134,18 +134,16 @@ Covers the container artifact AND the CodeConfiguration managed-runtime artifact
 
 ### `start-agentcore` (long-running serve)
 
-- **Inbound auth mirrors the cloud PER REQUEST**, unlike single-shot
-  `invoke-agentcore`, which validates a token ONCE at boot: each `POST`'s
-  `Authorization` is verified against the OIDC discovery URL / JWKS — `401` with
-  no token, `403` when invalid, forwarded on pass; `GET /ping` stays
-  unauthenticated. `--sigv4` is mutually exclusive with `--bearer-token`.
+- **Inbound auth is PER REQUEST** (single-shot `invoke-agentcore` checks once at
+  boot): each `POST`'s JWT is verified against the OIDC discovery URL / JWKS —
+  `401` with none, `403` when invalid; `GET /ping` stays unauthenticated. With no JWT authorizer a SigV4 gate (`bedrock-agentcore`)
+  fronts every path. `--sigv4` is mutually exclusive with `--bearer-token`.
 - For HTTP / AGUI the SAME port also serves `/ws` behind a host WebSocket BRIDGE
   that injects the session-id / `Authorization` upgrade headers a browser
   `WebSocket` cannot set — a fresh session-id per connection unless
   `--session-id` pins one.
 - All four protocols are served: HTTP / AGUI on 8080, MCP on 8000, A2A on 9000.
-  MCP / A2A have no `GET /ping`, so readiness is an HTTP response to the protocol
-  path, and they are pure pass-through. HTTP / AGUI print a
+  MCP / A2A have no `GET /ping` (readiness = any HTTP answer); pure pass-through. HTTP / AGUI print a
   `Server listening on ws://...` ready line, kept VERBATIM for studio's
   agentcore-ws serve.
 - `--watch` rotates ONLY the container, keeping the HOST serve up: rebuild boots

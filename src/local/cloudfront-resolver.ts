@@ -4,7 +4,7 @@ import type { StackInfo } from '../synthesis/assembly-reader.js';
 import type { AssetManifest } from '../types/assets.js';
 import type { CloudFormationTemplate, TemplateResource } from '../types/resource.js';
 import { getLogger } from '../utils/logger.js';
-import { webFunctionEndpointRequiresIam } from './web-function-iam-gate.js';
+import { webFunctionEndpointRequiresIam } from './sigv4-gate.js';
 import { resolveAssetSourcePath } from '../assets/asset-source-path.js';
 import { assetPathDirs } from './lambda-resolver.js';
 import {

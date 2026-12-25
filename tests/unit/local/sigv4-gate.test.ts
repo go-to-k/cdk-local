@@ -7,7 +7,7 @@ import {
   startWebFunctionIamGate,
   webFunctionEndpointRequiresIam,
   type StartedWebFunctionIamGate,
-} from '../../../src/local/web-function-iam-gate.js';
+} from '../../../src/local/sigv4-gate.js';
 import type { ResolvedCredentials } from '../../../src/local/sigv4-verify.js';
 
 const CREDS: ResolvedCredentials = { accessKeyId: 'AKIALOCALEXAMPLE', secretAccessKey: 'local-secret' };

@@ -55,6 +55,7 @@ import {
   type RunningAgentCoreHttpServer,
 } from '../../local/agentcore-http-server.js';
 import { selectServeInboundAuth } from '../../local/agentcore-serve-auth.js';
+import { firstUsableRegion } from '../../local/dynamic-reference-resolver.js';
 import { signAgentCoreInvocation } from '../../local/agentcore-sigv4-sign.js';
 import { createFileWatcher, type FileWatcher } from '../../local/file-watcher.js';
 import { createShutdownSignalHandler } from '../../utils/shutdown-signal.js';
@@ -357,6 +358,19 @@ async function serveAgentCore(
     stateProvider
   );
   const authPlan = selectServeInboundAuth(resolved, options, sigv4Context !== undefined);
+  const inboundGate = planInboundSigV4Gate(resolved, options);
+  const inboundSigV4 = inboundGate !== undefined;
+  const inboundRegion = inboundGate?.region;
+  if (inboundSigV4) {
+    logger.warn(
+      `Runtime ${displayIdent(resolved.logicalId)} declares no customJwtAuthorizer, so AgentCore ` +
+        `authenticates every inbound request with IAM (SigV4, service bedrock-agentcore): locally ` +
+        `a request reaches the agent only when it is signed with the AWS credentials cdk-local ` +
+        `resolves${inboundRegion !== undefined ? ` for ${inboundRegion}` : ''}; anything else ` +
+        `answers 403. IAM policies are not evaluated. Pass --no-verify-auth to serve unsigned ` +
+        `requests.`
+    );
+  }
   if (authPlan.authCheck && resolved.jwtAuthorizer) {
     logger.info(
       `Inbound JWT: each request verified per-request against ${resolved.jwtAuthorizer.discoveryUrl}` +
@@ -459,6 +473,9 @@ async function serveAgentCore(
       ...(authPlan.authCheck && { authCheck: authPlan.authCheck }),
       ...(signRequest && { signRequest }),
       ...(options.sessionId && { sessionId: options.sessionId }),
+      ...(inboundSigV4 && {
+        inboundSigV4: { ...(inboundRegion !== undefined && { region: inboundRegion }) },
+      }),
     });
   } catch (err) {
     await teardown();
@@ -742,8 +759,9 @@ export function addStartAgentCoreSpecificOptions(cmd: Command): Command {
     .addOption(
       new Option(
         '--no-verify-auth',
-        'Skip inbound JWT verification even when the runtime declares a customJwtAuthorizer ' +
-          '(local-dev escape hatch). A --bearer-token, if given, is still forwarded.'
+        'Skip inbound auth verification: the JWT check of a runtime declaring a ' +
+          'customJwtAuthorizer, or the SigV4 check of one that declares none (local-dev escape ' +
+          'hatch). A --bearer-token, if given, is still forwarded.'
       )
     )
     .addOption(
@@ -833,4 +851,17 @@ export function addStartAgentCoreSpecificOptions(cmd: Command): Command {
         'Region of the state record to read. Used with --from-cfn-stack as the CFn client region.'
       )
     );
+}
+
+/**
+ * A runtime without a `customJwtAuthorizer` authenticates inbound requests with IAM (SigV4), so
+ * the serve verifies them unless `--no-verify-auth` is given.
+ */
+export function planInboundSigV4Gate(
+  resolved: { jwtAuthorizer?: unknown; stack: { region?: string | undefined } },
+  options: { verifyAuth?: boolean; region?: string }
+): { region?: string } | undefined {
+  if (resolved.jwtAuthorizer || options.verifyAuth === false) return undefined;
+  const region = firstUsableRegion(resolved.stack.region, options.region);
+  return region !== undefined ? { region } : {};
 }

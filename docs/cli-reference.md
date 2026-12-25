@@ -1262,7 +1262,17 @@ does on every `InvokeAgentRuntime`: **401** when no token is present, **403**
 when the token is invalid (bad signature / issuer / expiry / audience / scope),
 forwarded on pass. `GET /ping` is an unauthenticated health check. A
 `--bearer-token` is the default injected when an inbound request carries none;
-`--no-verify-auth` disables the gate. `--sigv4` (a runtime with **no**
+`--no-verify-auth` disables the gate. A runtime with **no**
+`customJwtAuthorizer` authenticates inbound requests with IAM in the cloud
+(SigV4 is the default inbound auth, per the
+[AgentCore inbound-auth guide](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-oauth.html)),
+so the serve puts a SigV4 gate on its port: every request, `GET /ping` and the
+`/ws` upgrade included, reaches the agent only when it is signed for service
+`bedrock-agentcore` (and for the stack's literal region or `--region`, when one
+is known) with the AWS credentials cdk-local resolves; anything else answers
+`403` `{"Message":"Forbidden"}`. IAM policies are not evaluated, and a browser
+`WebSocket` cannot sign, so pass `--no-verify-auth` to serve such a runtime to
+unsigned clients. `--sigv4` (a runtime with **no**
 `customJwtAuthorizer`) signs each forwarded request with AWS SigV4 (service
 `bedrock-agentcore`) so the container sees the same `Authorization` / `X-Amz-*`
 header set the cloud receives — mutually exclusive with `--bearer-token`.
@@ -1329,7 +1339,7 @@ cdkl start-agentcore MyStack/Agent --from-cfn-stack
 | `--host <ip>` | `127.0.0.1` | Serve bind host. |
 | `--session-id <id>` | random UUID per request / connection | Pin one AgentCore session-id header value for every forwarded request + `/ws` connection. |
 | `--bearer-token <jwt>` | — | Default Bearer JWT injected when an inbound `POST` carries no `Authorization` (a `customJwtAuthorizer` runtime); also injected on the container `/ws` upgrade. Each request's effective token is verified per request against the runtime's OIDC discovery URL. Mutually exclusive with `--sigv4`. |
-| `--no-verify-auth` | (verify on) | Skip the per-request inbound JWT verification (local-dev escape hatch); a `--bearer-token`, if given, is still forwarded. |
+| `--no-verify-auth` | (verify on) | Skip inbound verification (local-dev escape hatch): the per-request JWT check of a runtime with a `customJwtAuthorizer`, or the SigV4 gate of one without; a `--bearer-token`, if given, is still forwarded. |
 | `--sigv4` | off | Sign each forwarded `POST` with AWS SigV4 (service `bedrock-agentcore`) when the runtime declares **no** `customJwtAuthorizer`, so the container sees the cloud's `Authorization` / `X-Amz-*` headers. Mutually exclusive with `--bearer-token`; ignored (with a warning) on a JWT-protected runtime. |
 | `--env-vars <file>` | — | SAM-shape JSON env-var overrides for the agent container. |
 | `--platform <platform>` | from `CpuConfigurations` | `docker --platform` for the agent container (build and run). When omitted it follows the runtime's `CpuConfigurations[0].Architecture` exactly as `invoke-agentcore --platform` does (`X86_64` -> `linux/amd64`; `ARM64`, absent or not a literal -> `linux/arm64`, the last with a warning), re-resolved on every `--watch` reload (a soft reload whose platform changed becomes a rebuild). |

@@ -67,6 +67,22 @@ describe('JWT / Cognito authorizer IdentitySource', () => {
     expect(a).toMatchObject({ kind: 'jwt', tokenHeader: 'x-token' });
   });
 
+  it('HTTP API JWT: a querystring IdentitySource reads the token from that parameter', () => {
+    const a = resolveHttpApiAuthorizer(
+      'Auth',
+      undefined,
+      httpApi({
+        AuthorizerType: 'JWT',
+        IdentitySource: ['$request.querystring.token'],
+        JwtConfiguration: { Issuer: 'https://issuer.example.com', Audience: ['a'] },
+      }),
+      'S',
+      'S/R'
+    );
+    expect(a).toMatchObject({ kind: 'jwt', tokenQuery: 'token' });
+    expect('tokenHeader' in a).toBe(false);
+  });
+
   it('HTTP API JWT: $request.header.Authorization keeps the default', () => {
     const a = resolveHttpApiAuthorizer(
       'Auth',
