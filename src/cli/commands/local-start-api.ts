@@ -659,6 +659,7 @@ async function serveStartApi(
           webSocketApis
         )
       : new Map<string, StackStateBundle>();
+    routesWithAuth = withDeployedApiIds(routesWithAuth, stateByStack);
     routesWithAuth = resolveJwtAuthorizerIntrinsics(
       routesWithAuth,
       (stackName) => jwtAuthorizerSubstitutionContext(stateByStack.get(stackName)),
@@ -3111,4 +3112,20 @@ export function addStartApiSpecificOptions(cmd: Command): Command {
           'cannot fully emulate. OAC-fronted Function URLs always warn-and-pass regardless.'
       ).default(false)
     );
+}
+
+/** Carry each Lambda-authorized route's deployed API id from the loaded state, when it has one. */
+export function withDeployedApiIds(
+  routesWithAuth: RouteWithAuth[],
+  stateByStack: ReadonlyMap<string, StackStateBundle>
+): RouteWithAuth[] {
+  return routesWithAuth.map((entry) => {
+    const kind = entry.authorizer?.kind;
+    if (kind !== 'lambda-token' && kind !== 'lambda-request') return entry;
+    const { apiStackName, apiLogicalId } = entry.route;
+    if (apiStackName === undefined || apiLogicalId === undefined) return entry;
+    const physicalId = stateByStack.get(apiStackName)?.state.resources[apiLogicalId]?.physicalId;
+    if (typeof physicalId !== 'string' || physicalId.length === 0) return entry;
+    return { ...entry, route: { ...entry.route, deployedApiId: physicalId } };
+  });
 }

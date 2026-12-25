@@ -14,6 +14,12 @@ import { buildSharedChildArgs, type SharedChildConfig } from './studio-child-arg
 import { buildPerRunArgs, resolveEnvVars, type OptionValues } from './studio-option-specs.js';
 import { buildCatalogArgs, tokenizeRawArgs, type CatalogValues } from './studio-option-catalog.js';
 import { getLogger } from '../utils/logger.js';
+import { isLoopbackHostname } from '../utils/loopback-host.js';
+import {
+  INBOUND_SIGV4_LINE_RE,
+  createUpstreamSigner,
+  type UpstreamSigner,
+} from './studio-upstream-signer.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { displayStackName } from '../utils/ident-display.js';
 
@@ -55,6 +61,10 @@ export interface StudioServeManagerConfig extends SharedChildConfig {
   clearTimeoutFn?: typeof clearTimeout;
   proxyFactory?: (config: StudioProxyConfig) => Promise<RunningStudioProxy>;
   captureRequests?: boolean;
+  /** The host the studio server binds; studio signs for a gated child only while it is loopback. */
+  studioHost?: string;
+  /** Builds the signer for a child that announces an inbound SigV4 gate. */
+  signerFactory?: (opts: { service: string; region: string }) => UpstreamSigner;
 }
 
 export interface StudioServeManager {
@@ -216,6 +226,8 @@ interface ServeEntry extends StudioServeState {
   envDir?: string;
   /** Set by stop() during `starting` so the child's close is not reported as a boot failure. */
   stopping?: boolean;
+  /** The child fronts its runtime with an inbound SigV4 gate. */
+  inboundSigV4?: { service: string; region: string };
 }
 
 export function createStudioServeManager(config: StudioServeManagerConfig): StudioServeManager {
@@ -228,6 +240,18 @@ export function createStudioServeManager(config: StudioServeManagerConfig): Stud
   const clearTimeoutFn = config.clearTimeoutFn ?? clearTimeout;
   const cwd = config.cwd ?? process.cwd();
   const proxyFactory = config.proxyFactory ?? startStudioProxy;
+  const signerFactory = config.signerFactory ?? createUpstreamSigner;
+  const studioHostLoopback = isLoopbackHostname(config.studioHost ?? '127.0.0.1');
+  const signerFor = (entry: ServeEntry): UpstreamSigner | undefined => {
+    if (!entry.inboundSigV4) return undefined;
+    if (!studioHostLoopback) {
+      getLogger().warn(
+        `studio binds a non-loopback host, so it does not sign requests to ${entry.targetId}: a signing studio reachable from another host would sign for anyone. The runtime answers unsigned requests 403.`
+      );
+      return undefined;
+    }
+    return signerFactory(entry.inboundSigV4);
+  };
   const captureRequests = config.captureRequests ?? true;
 
   const entries = new Map<string, ServeEntry>();
@@ -444,23 +468,31 @@ export function createStudioServeManager(config: StudioServeManagerConfig): Stud
           childUrl = local;
         }
         let endpoint = childUrl;
-        if (childUrl && spec.capturesHttp && captureRequests && /^https?:/i.test(childUrl)) {
+        const isHttp = childUrl !== undefined && /^https?:/i.test(childUrl);
+        const isWs = childUrl !== undefined && /^wss?:/i.test(childUrl);
+        // A gated child answers unsigned requests 403, so its http and ws endpoints both go
+        // through a signing proxy, whatever the capture setting.
+        const gated = entry.inboundSigV4 !== undefined && (isHttp || isWs);
+        if (childUrl && ((spec.capturesHttp && captureRequests && isHttp) || gated)) {
+          const upstream = isWs ? wsToHttpOrigin(childUrl) : childUrl;
           try {
             // Store the pending proxy before awaiting so a duplicate ready line reuses it.
-            let pending = entry.proxies.get(childUrl);
+            let pending = entry.proxies.get(upstream);
             if (pending === undefined) {
+              const signer = signerFor(entry);
               pending = proxyFactory({
                 bus: config.bus,
                 target: req.targetId,
                 kind: req.kind,
-                upstream: childUrl,
+                upstream,
+                ...(signer && { signer }),
               });
-              entry.proxies.set(childUrl, pending);
+              entry.proxies.set(upstream, pending);
             }
             const proxy = await pending;
-            endpoint = proxy.url;
+            endpoint = isWs ? httpToWsEndpoint(proxy.url, childUrl) : proxy.url;
           } catch {
-            entry.proxies.delete(childUrl);
+            entry.proxies.delete(upstream);
             // The direct URL is posted to with no proxy, so loopback-check it again
             // (startStudioProxy may have thrown for that reason).
             const direct = normalizeLocalUpstream(childUrl);
@@ -486,6 +518,10 @@ export function createStudioServeManager(config: StudioServeManagerConfig): Stud
         if (!parsed.diagnostic) {
           // Stop matching readyRe once settled (except repeating kinds); extraEndpointRe and the
           // ecs publish banner must stay live.
+          const gate = INBOUND_SIGV4_LINE_RE.exec(parsed.text);
+          if (gate && req.kind === 'agentcore-ws') {
+            entry.inboundSigV4 = { service: gate[1]!, region: gate[2]! };
+          }
           const m = spec.readyRepeats || !settled ? spec.readyRe.exec(parsed.text) : null;
           if (m) void onReady(m[1]);
           if (spec.extraEndpointRe) {
@@ -642,4 +678,17 @@ function stopChild(
     kill.unref?.();
     child.kill('SIGTERM');
   });
+}
+
+/** `ws://h:p/ws` → `http://h:p`. */
+function wsToHttpOrigin(wsUrl: string): string {
+  const u = new URL(wsUrl);
+  return `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`;
+}
+
+/** The proxy's `http://h:p` with the child's ws path: `ws://h:p/ws`. */
+function httpToWsEndpoint(proxyUrl: string, wsUrl: string): string {
+  const p = new URL(proxyUrl);
+  const w = new URL(wsUrl);
+  return `ws://${p.host}${w.pathname}${w.search}`;
 }

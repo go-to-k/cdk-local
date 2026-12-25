@@ -1272,8 +1272,12 @@ so the serve puts a SigV4 gate on its port: every request, `GET /ping` and the
 is known) with the AWS credentials cdk-local resolves; anything else answers
 `403` `{"Message":"Forbidden"}`. IAM policies are not evaluated, a presigned
 (query-string) SigV4 URL is not accepted, and a browser `WebSocket` cannot sign,
-so pass `--no-verify-auth` to serve such a runtime to unsigned clients; in
-`cdkl studio` that is the AgentCore serve's "Disable auth guard" option. `--sigv4` (a runtime with **no**
+so pass `--no-verify-auth` to serve such a runtime to unsigned clients.
+`cdkl studio` needs neither: the serve announces its gate
+(`Inbound SigV4 gate: service bedrock-agentcore, region <region>`), and studio's
+own loopback proxy signs the console's HTTP requests and `/ws` upgrade with the
+local credentials, server-side only; the browser never holds them. Studio
+refuses to sign (and warns) when it or that proxy binds a non-loopback host. `--sigv4` (a runtime with **no**
 `customJwtAuthorizer`) signs each forwarded request with AWS SigV4 (service
 `bedrock-agentcore`) so the container sees the same `Authorization` / `X-Amz-*`
 header set the cloud receives — mutually exclusive with `--bearer-token`.

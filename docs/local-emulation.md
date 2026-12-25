@@ -1645,10 +1645,18 @@ route:
   grants and a `Deny` carrying one always applies (warned once per
   authorizer, the first time such a policy comes back); a shorter ARN pattern
   or an action without a `service:` prefix never matches in an `Allow` and
-  always matches in a `Deny`. The local method ARN's partition, region, account
-  and API id are synthetic (`aws` / `local` / `123456789012` / `local`), so a `Deny` naming
-  the deployed ones still applies to its stage / method / path, while an
-  `Allow` naming them does not grant (build it from `event.methodArn`). A malformed statement (no `Effect` of exactly `Allow` / `Deny`, no
+  always matches in a `Deny`. The local method ARN's partition, region and
+  account are synthetic (`aws` / `local` / `123456789012`); its API id is the
+  deployed one when a state source (`--from-cfn-stack`) supplies it, else
+  `local`. A `Deny` naming the deployed partition / region / account still
+  applies to its stage / method / path; an `Allow` naming them does not grant
+  (build it from `event.methodArn`). With the deployed API id known, every
+  statement compares the API id exactly, so a shared authorizer's
+  `Deny NotResource <apiA>/*` lifts the Deny on apiA only. Without it, a
+  `Deny` still applies whatever API id it names, and a `Deny` whose
+  `NotResource` names a specific other API id is applied to every route it
+  could cover (over-deny, warned once per authorizer) rather than lifted. A
+  malformed statement (no `Effect` of exactly `Allow` / `Deny`, no
   `Action` / `NotAction` or both, likewise for `Resource`, or a non-string
   entry) makes the whole policy deny, as the deployed API rejects such a
   policy. Cached results keep the

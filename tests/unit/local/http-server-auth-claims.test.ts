@@ -12,6 +12,7 @@ import type {
 } from '../../../src/local/authorizer-resolver.js';
 import { createAuthorizerCache } from '../../../src/local/authorizer-cache.js';
 import { createJwksCache } from '../../../src/local/cognito-jwt.js';
+import { getLogger } from '../../../src/utils/logger.js';
 import type { ContainerPool } from '../../../src/local/container-pool.js';
 
 vi.mock('../../../src/local/rie-client.js', () => ({
@@ -558,6 +559,55 @@ describe('authorizer fields AWS evaluates (policy Deny, identity sources, token 
       expect((await get(srv.url('/items'), 't')).status).toBe(200);
     });
   }
+
+  it.each([
+    ['known as apiA', 'apiA', 200],
+    ['known as apiB', 'apiB', 403],
+    ['unknown', undefined, 403],
+  ] as const)('a shared authorizer excluding apiA, deployed api id %s → %i', async (_n, apiId, status) => {
+    const seenArns: string[] = [];
+    invokeRieMock.mockImplementation(async (_h, _p, event) => {
+      const e = event as { type?: string; methodArn?: string };
+      if (e.type === 'TOKEN') {
+        seenArns.push(e.methodArn ?? '');
+        return {
+          raw: '',
+          payload: {
+            principalId: 'u',
+            policyDocument: {
+              Statement: [
+                { Effect: 'Allow', Action: 'execute-api:Invoke', Resource: '*' },
+                {
+                  Effect: 'Deny',
+                  Action: 'execute-api:Invoke',
+                  NotResource: 'arn:aws:execute-api:us-east-1:111122223333:apiA/*',
+                },
+              ],
+            },
+          },
+        };
+      }
+      return { raw: '', payload: { statusCode: 200, body: 'ok' } };
+    });
+    const token: LambdaTokenAuthorizer = {
+      kind: 'lambda-token',
+      logicalId: `Shared${apiId ?? 'Unknown'}`,
+      lambdaLogicalId: 'AuthFn',
+      tokenHeader: 'authorization',
+      resultTtlSeconds: 0,
+      declaredAt: 'S/Method',
+    };
+    const r = route('/items', token);
+    if (apiId !== undefined) r.route = { ...r.route, deployedApiId: apiId };
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    srv = await serve([r]);
+    expect((await get(srv.url('/items'), 't')).status).toBe(status);
+    expect((await get(srv.url('/items'), 't')).status).toBe(status);
+    expect(seenArns[0]).toContain(`:${apiId ?? 'local'}/prod/GET/items`);
+    const lines = warn.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('NotResource names a specific API id'));
+    expect(lines).toHaveLength(apiId === undefined ? 1 : 0);
+    warn.mockRestore();
+  });
 
   it('REST v1: an empty path segment answers 403 Missing Authentication Token without invoking', async () => {
     invokeRieMock.mockImplementation(async () => ({ raw: '', payload: { statusCode: 200, body: 'ok' } }));

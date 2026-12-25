@@ -49,6 +49,7 @@ import { waitForAgentCorePing, waitForAgentCoreHttpReady } from '../../local/age
 import { MCP_CONTAINER_PORT, MCP_PATH } from '../../local/agentcore-mcp-client.js';
 import { A2A_CONTAINER_PORT, A2A_PATH } from '../../local/agentcore-a2a-client.js';
 import {
+  AGENTCORE_SIGNING_SERVICE,
   startAgentCoreHttpServer,
   type AgentCoreServeRoute,
   type AgentCoreServeSignRequest,
@@ -56,6 +57,7 @@ import {
 } from '../../local/agentcore-http-server.js';
 import { selectServeInboundAuth } from '../../local/agentcore-serve-auth.js';
 import { firstUsableRegion } from '../../local/dynamic-reference-resolver.js';
+import { inboundSigV4Line } from '../../local/studio-upstream-signer.js';
 import { isLoopbackHostname } from '../../utils/loopback-host.js';
 import { signAgentCoreInvocation } from '../../local/agentcore-sigv4-sign.js';
 import { createFileWatcher, type FileWatcher } from '../../local/file-watcher.js';
@@ -467,6 +469,7 @@ async function serveAgentCore(
           }
         : undefined;
 
+    if (inboundSigV4) logger.info(inboundSigV4Line(AGENTCORE_SIGNING_SERVICE, inboundRegion));
     server = await startAgentCoreHttpServer({
       containerHost,
       containerPort: containerHostPort,

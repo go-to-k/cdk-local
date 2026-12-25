@@ -662,9 +662,10 @@ async function runAuthorizerPass(
     stageVariables: matchCtx.route.stageVariables ?? null,
   };
 
+  const deployedApiId = matchCtx.route.deployedApiId;
   const arnFor = (path: string): string =>
     buildMethodArn({
-      apiId: 'local',
+      apiId: deployedApiId ?? 'local',
       accountId: '123456789012',
       stage: matchCtx.route.stage,
       method: snapshot.method,
@@ -677,7 +678,16 @@ async function runAuthorizerPass(
   const evaluateAll = (r: CachedAuthorizerResult): CachedAuthorizerResult =>
     r.policy === undefined
       ? r
-      : { ...r, allow: methodArns.every((arn) => evaluateCachedLambdaPolicy(r, arn).allow) };
+      : {
+          ...r,
+          allow: methodArns.every(
+            (arn) =>
+              evaluateCachedLambdaPolicy(r, arn, {
+                apiIdKnown: deployedApiId !== undefined,
+                onUnresolvedApiId: () => warnUnresolvedApiIdOnce(authorizer.logicalId),
+              }).allow
+          ),
+        };
 
   const cache = opts.authorizerCache;
 
@@ -707,7 +717,7 @@ async function runAuthorizerPass(
       rieTimeoutMs: opts.rieTimeoutMs,
       methodArn,
       mockAccountId: '123456789012',
-      mockApiId: 'local',
+      mockApiId: deployedApiId ?? 'local',
     });
     if (cache && result.identityHash !== undefined) {
       cache.set(
@@ -740,7 +750,7 @@ async function runAuthorizerPass(
       rieTimeoutMs: opts.rieTimeoutMs,
       methodArn,
       mockAccountId: '123456789012',
-      mockApiId: 'local',
+      mockApiId: deployedApiId ?? 'local',
     });
     if (cache && result.identityHash !== undefined && authorizer.resultTtlSeconds > 0) {
       cache.set(
@@ -888,6 +898,16 @@ function checkJwtRouteScopes(
     return { result };
   }
   return { result: { allow: false }, denyKind: 'insufficient-scope' };
+}
+
+const unresolvedApiIdWarned = new Set<string>();
+
+function warnUnresolvedApiIdOnce(authorizerLogicalId: string): void {
+  if (unresolvedApiIdWarned.has(authorizerLogicalId)) return;
+  unresolvedApiIdWarned.add(authorizerLogicalId);
+  getLogger().warn(
+    `Lambda authorizer ${displayIdent(authorizerLogicalId)} returned a Deny whose NotResource names a specific API id. The deployed API id is not known locally, so the Deny is applied to every route it could cover (over-deny); pass a state source (--from-cfn-stack, or a host CLI's --from-state) so the deployed API id can be compared.`
+  );
 }
 
 function shapeOutcome(result: CachedAuthorizerResult): AuthorizerOutcome {

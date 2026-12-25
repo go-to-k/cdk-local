@@ -4,10 +4,17 @@ import type { AddressInfo } from 'node:net';
 import { StudioEventBus, type StudioTargetKind } from './studio-events.js';
 import { formatAuthority } from '../utils/url-authority.js';
 import { isLoopbackHostname, isWildcardHostname } from '../utils/loopback-host.js';
+import { getLogger } from '../utils/logger.js';
+import type { UpstreamSigner } from './studio-upstream-signer.js';
 
 export { isLoopbackHostname, isWildcardHostname };
 
 export interface StudioProxyConfig {
+  /**
+   * Sign each forwarded request (and upgrade) for an upstream that verifies SigV4. Applied only
+   * while this proxy binds loopback, so it cannot become a signing oracle for another host.
+   */
+  signer?: UpstreamSigner;
   bus: StudioEventBus;
   target: string;
   kind: StudioTargetKind;
@@ -104,6 +111,13 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
   const upstreamUrl = new URL(resolvedUpstream);
   const upstreamHost = stripHostBrackets(upstreamUrl.hostname);
   const upstreamPort = Number(upstreamUrl.port) || 80;
+  let signer = config.signer;
+  if (signer && !isLoopbackHostname(host)) {
+    getLogger().warn(
+      `studio proxy binds the non-loopback host '${describeEndpointForMessage(host)}', so it does not sign requests for ${config.target}: a signing proxy reachable from another host would sign for anyone.`
+    );
+    signer = undefined;
+  }
 
   const server = createServer((clientReq, clientRes) => {
     const id = idFactory();
@@ -182,7 +196,30 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
       upstreamReq.destroy();
       emitEnd(499, 'client aborted the request');
     });
-    clientReq.pipe(upstreamReq);
+    if (!signer) {
+      clientReq.pipe(upstreamReq);
+      return;
+    }
+    const chunks: Buffer[] = [];
+    clientReq.on('data', (c: Buffer) => chunks.push(c));
+    clientReq.on('end', () => {
+      const body = Buffer.concat(chunks);
+      void signer({ method, host: upstreamHost, port: upstreamPort, path, body })
+        .then((signed) => {
+          for (const [k, v] of Object.entries(signed)) upstreamReq.setHeader(k, v);
+          upstreamReq.setHeader('content-length', String(body.length));
+          upstreamReq.removeHeader('transfer-encoding');
+          upstreamReq.end(body);
+        })
+        .catch((err: unknown) => {
+          upstreamReq.destroy();
+          if (!clientRes.headersSent) clientRes.writeHead(502, { 'content-type': 'text/plain' });
+          clientRes.end(
+            `studio proxy: could not sign the request: ${err instanceof Error ? err.message : String(err)}`
+          );
+          emitEnd(502, 'signing failed');
+        });
+    });
   });
 
   // Upgraded sockets leave the server's request flow: track and destroy them on close() or the
@@ -192,7 +229,19 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
     const sock = clientSocket as Socket;
     upgradeSockets.add(sock);
     sock.on('close', () => upgradeSockets.delete(sock));
-    bridgeUpgrade(req, sock, head, upstreamHost, upstreamPort);
+    if (!signer) {
+      bridgeUpgrade(req, sock, head, upstreamHost, upstreamPort);
+      return;
+    }
+    void signer({
+      method: req.method ?? 'GET',
+      host: upstreamHost,
+      port: upstreamPort,
+      path: req.url ?? '/',
+      body: Buffer.alloc(0),
+    })
+      .then((signed) => bridgeUpgrade(req, sock, head, upstreamHost, upstreamPort, signed))
+      .catch(() => sock.destroy());
   });
 
   return new Promise<RunningStudioProxy>((resolve, reject) => {
@@ -268,13 +317,17 @@ function bridgeUpgrade(
   clientSocket: Socket,
   head: Buffer,
   upstreamHost: string,
-  upstreamPort: number
+  upstreamPort: number,
+  signed?: Record<string, string>
 ): void {
   const upstream = netConnect(upstreamPort, upstreamHost, () => {
     let raw = `${req.method} ${req.url} HTTP/1.1\r\n`;
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      // A signed upgrade replaces the client's own host / auth headers with the signed set.
+      if (signed && req.rawHeaders[i]!.toLowerCase() in signed) continue;
       raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
     }
+    for (const [k, v] of Object.entries(signed ?? {})) raw += `${k}: ${v}\r\n`;
     raw += '\r\n';
     upstream.write(raw);
     if (head && head.length > 0) upstream.write(head);

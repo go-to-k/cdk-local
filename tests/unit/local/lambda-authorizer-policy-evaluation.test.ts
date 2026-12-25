@@ -73,7 +73,9 @@ const CASES: ReadonlyArray<[string, Stmt[], string, boolean]> = [
   ['a Deny naming the deployed ids still needs its stage / method / path to match', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/DELETE/*')], GET_ITEMS, true],
   ['an Allow naming the deployed ids does not grant locally', [allow('arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*')], GET_ITEMS, false],
   ['an Allow whose NotResource names the deployed ids excludes the route', [{ Effect: 'Allow', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*' }], GET_ITEMS, false],
-  ['a Deny whose NotResource names the deployed ids excludes the route it names', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*' }], GET_ITEMS, true],
+  ['a Deny NotResource naming a specific api id fails closed while the deployed id is unknown', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*' }], GET_ITEMS, false],
+  ['a Deny NotResource with a partial-wildcard api id fails closed while the id is unknown', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:apiA*/prod/GET/*' }], GET_ITEMS, false],
+  ['a Deny NotResource with a wildcard api id still excludes the route it names', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:*/prod/GET/*' }], GET_ITEMS, true],
   ['a Deny on a whole-API wildcard ARN denies', [allow('*'), deny('arn:aws:execute-api:*:*:*')], GET_ITEMS, false],
   ['a Deny on every API of a deployed account denies', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:*')], GET_ITEMS, false],
   ['a Deny whose NotResource is every API of an account never applies', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:*' }], GET_ITEMS, true],
@@ -308,5 +310,46 @@ describe('warnPolicyConditionOnce', () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0]![0])).toContain('CondAuthA');
     warn.mockRestore();
+  });
+});
+
+describe('policy evaluation against the deployed API id', () => {
+  const arnFor = (apiId: string, path = 'prod/GET/items/42'): string =>
+    `arn:aws:execute-api:local:123456789012:${apiId}/${path}`;
+  // A shared authorizer: allow everything, deny every API except apiA.
+  const shared = [
+    allow('*'),
+    { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:apiA/*' },
+  ];
+  const run = (stmts: Stmt[], arn: string, apiIdKnown: boolean): { allow: boolean; unresolved: number } => {
+    let unresolved = 0;
+    const result = parseLambdaAuthorizerResponse({ principalId: 'u', policyDocument: { Statement: stmts } }, arn, 'h');
+    const allowed = evaluateCachedLambdaPolicy(result, arn, {
+      apiIdKnown,
+      onUnresolvedApiId: () => (unresolved += 1),
+    }).allow;
+    return { allow: allowed, unresolved };
+  };
+
+  it('shared authorizer, known ids: apiA is excluded from the Deny, apiB is denied', () => {
+    expect(run(shared, arnFor('apiA'), true)).toEqual({ allow: true, unresolved: 0 });
+    expect(run(shared, arnFor('apiB'), true)).toEqual({ allow: false, unresolved: 0 });
+  });
+
+  it('shared authorizer, unknown id: the Deny applies (fail closed) and is reported', () => {
+    const r = run(shared, arnFor('local'), false);
+    expect(r.allow).toBe(false);
+    expect(r.unresolved).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['a Deny naming the known api id applies', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:apiA/prod/GET/*')], 'apiA', false],
+    ['a Deny naming another api id does not apply', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:apiB/prod/GET/*')], 'apiA', true],
+    ['a whole-API wildcard Deny applies', [allow('*'), deny('arn:aws:execute-api:*:*:*')], 'apiA', false],
+    ['an account-wide wildcard Deny applies', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:*')], 'apiA', false],
+    ['an Allow is never widened: a deployed ARN does not grant against synthetic region / account', [allow('arn:aws:execute-api:us-east-1:111122223333:apiA/prod/GET/*')], 'apiA', false],
+    ['an Allow built from the method ARN grants', [allow('arn:aws:execute-api:local:123456789012:apiA/prod/*')], 'apiA', true],
+  ] as const)('known id: %s', (_n, stmts, apiId, expected) => {
+    expect(run(stmts as unknown as Stmt[], arnFor(apiId), true).allow).toBe(expected);
   });
 });

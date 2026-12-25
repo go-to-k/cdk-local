@@ -317,7 +317,18 @@ const INVOKE_ACTION = 'execute-api:Invoke';
  * cannot evaluate (a `Condition`, a malformed pattern) is read the way that denies: an Allow does
  * not apply, a Deny does.
  */
-export function evaluatePolicyStatements(stmts: readonly unknown[], methodArn: string): boolean {
+export interface PolicyEvaluationOptions {
+  /** The method ARN carries the deployed api id, so policies are matched against it exactly. */
+  apiIdKnown?: boolean;
+  /** Called when a Deny's NotResource names a specific api id cdk-local cannot compare. */
+  onUnresolvedApiId?: () => void;
+}
+
+export function evaluatePolicyStatements(
+  stmts: readonly unknown[],
+  methodArn: string,
+  opts: PolicyEvaluationOptions = {}
+): boolean {
   let allowed = false;
   let denied = false;
   for (const stmt of stmts) {
@@ -329,8 +340,8 @@ export function evaluatePolicyStatements(stmts: readonly unknown[], methodArn: s
     const action = matchElement(s, 'Action', 'NotAction', isDeny, (p) =>
       actionPatternMatch(p, INVOKE_ACTION)
     );
-    const resource = matchElement(s, 'Resource', 'NotResource', isDeny, (p, lenientIds) =>
-      resourcePatternMatch(p, methodArn, lenientIds)
+    const resource = matchElement(s, 'Resource', 'NotResource', isDeny, (p, role) =>
+      resourcePatternMatch(p, methodArn, role, opts)
     );
     if (action === undefined || resource === undefined) return false;
     if (!action || !resource) continue;
@@ -372,7 +383,7 @@ function matchElement(
   key: string,
   notKey: string,
   isDeny: boolean,
-  test: (pattern: string, lenientIds: boolean) => boolean | undefined
+  test: (pattern: string, role: ResourceRole) => boolean | undefined
 ): boolean | undefined {
   const hasKey = s[key] !== undefined;
   if (hasKey === (s[notKey] !== undefined)) return undefined;
@@ -383,9 +394,8 @@ function matchElement(
   }
   // True when a hit makes the request denied: a Deny's Resource, or an Allow's NotResource.
   const denyLeaning = hasKey === isDeny;
-  // Only an Allow's Resource grants; every other element may ignore the synthetic local ids.
-  const lenientIds = !(hasKey && !isDeny);
-  const hit = (list as string[]).some((p) => test(p, lenientIds) ?? denyLeaning);
+  const role: ResourceRole = hasKey && !isDeny ? 'grant' : denyLeaning ? 'deny' : 'exclude';
+  const hit = (list as string[]).some((p) => test(p, role) ?? denyLeaning);
   return hasKey ? hit : !hit;
 }
 
@@ -401,38 +411,57 @@ function actionPatternMatch(pattern: string, action: string): boolean | undefine
 }
 
 export function resourceMatches(pattern: string, methodArn: string): boolean {
-  return resourcePatternMatch(pattern, methodArn) === true;
+  return resourcePatternMatch(pattern, methodArn, 'grant', {}) === true;
 }
+
+/**
+ * What a hit on a Resource element does: `grant` (an Allow's Resource), `deny` (a Deny's Resource,
+ * an Allow's NotResource) or `exclude` (a Deny's NotResource, which a hit lifts).
+ */
+type ResourceRole = 'grant' | 'deny' | 'exclude';
 
 /**
  * IAM ARN match: `*` alone, or a full six-segment ARN whose first five `:` split it into segments a
  * wildcard never crosses; in the resource part `*` spans `/`. `undefined` for any other pattern.
+ * The local method ARN's partition, region and account are synthetic, and so is its api id unless
+ * the deployed one is known: only a `grant` is compared exactly; a `deny` skips the synthetic ids;
+ * an `exclude` never lifts a Deny on an api id it cannot compare (fail closed).
  */
 function resourcePatternMatch(
   pattern: string,
   methodArn: string,
-  ignoreDeployedIds = false
+  role: ResourceRole,
+  opts: PolicyEvaluationOptions
 ): boolean | undefined {
   if (pattern === '*') return true;
   const p = splitArnSegments(pattern);
   if (p.length !== 6 || p[0] !== 'arn') return undefined;
   const a = splitArnSegments(methodArn);
-  if (ignoreDeployedIds) {
-    // The local methodArn's partition, region, account and api id are synthetic, so a Deny naming
-    // the deployed ones must still apply. Only the api-id component is skipped: the wildcard must
-    // not cross `/` into the stage / method / path.
+  if (role !== 'grant') {
     p[1] = '*';
     p[3] = '*';
     p[4] = '*';
     const slash = p[5]!.indexOf('/');
-    const localSlash = (a[5] ?? '').indexOf('/');
-    if (slash === -1 || localSlash === -1) {
-      // No path in the pattern: only a `*` (which spans `/`) can reach a route on the deployed API.
-      if (!p[5]!.includes('*')) return false;
-      p[5] = '*';
-    } else {
-      p[5] = p[5]!.slice(slash);
-      a[5] = a[5]!.slice(localSlash);
+    const apiPart = slash === -1 ? p[5]! : p[5]!.slice(0, slash);
+    const localApiPart = (a[5] ?? '').split('/')[0];
+    // A pattern naming the local method ARN's own api id (one built from `event.methodArn`) is
+    // compared as written.
+    if (!opts.apiIdKnown && apiPart !== localApiPart) {
+      // Only an all-`*` api id is known to cover this API; anything narrower may name another one.
+      if (role === 'exclude' && !/^\*+$/.test(apiPart)) {
+        opts.onUnresolvedApiId?.();
+        return false;
+      }
+      const localSlash = (a[5] ?? '').indexOf('/');
+      if (slash === -1 || localSlash === -1) {
+        // No path in the pattern: only a `*` (which spans `/`) can reach a route.
+        if (!p[5]!.includes('*')) return false;
+        p[5] = '*';
+      } else {
+        // Skip only the api-id component: the wildcard must not cross into stage / method / path.
+        p[5] = p[5]!.slice(slash);
+        a[5] = a[5]!.slice(localSlash);
+      }
     }
   }
   return p.every((seg, i) => globToRegExp(seg, '').test(a[i] ?? ''));
@@ -467,7 +496,8 @@ function globToRegExp(pattern: string, flags: string): RegExp {
  */
 export function evaluateCachedLambdaPolicy(
   cached: CachedAuthorizerResult,
-  methodArn: string
+  methodArn: string,
+  opts: PolicyEvaluationOptions = {}
 ): CachedAuthorizerResult {
   const policy = cached.policy;
   if (!policy || typeof policy !== 'object') {
@@ -477,5 +507,5 @@ export function evaluateCachedLambdaPolicy(
   if (!Array.isArray(stmts)) {
     return { ...cached, allow: false };
   }
-  return { ...cached, allow: evaluatePolicyStatements(stmts, methodArn) };
+  return { ...cached, allow: evaluatePolicyStatements(stmts, methodArn, opts) };
 }
