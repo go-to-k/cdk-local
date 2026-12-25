@@ -5,6 +5,7 @@ import {
   runDockerForeground,
   runDockerStreaming,
 } from '../utils/docker-cmd.js';
+import { dockerImageOperand } from '../utils/docker-image-operand.js';
 import { LocalInvokeBuildError } from '../utils/error-handler.js';
 import { getLogger } from '../utils/logger.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
@@ -210,9 +211,13 @@ export async function pullEcrImage(imageUri: string, options: EcrPullOptions): P
   }
 
   logger.info(`Pulling ${canonicalUri}...`);
+  const pullArgs = [
+    'pull',
+    ...(options.platform ? ['--platform', options.platform] : []),
+    dockerImageOperand(canonicalUri),
+  ];
   try {
-    const platformArgs = options.platform ? ['--platform', options.platform] : [];
-    await runDockerForeground(['pull', ...platformArgs, canonicalUri], { env: dockerEnv });
+    await runDockerForeground(pullArgs, { env: dockerEnv });
   } catch (err) {
     const e = err as Error;
     throw new LocalInvokeBuildError(`docker pull ${canonicalUri} failed: ${e.message}`);
@@ -317,8 +322,9 @@ async function ecrLogin(
 }
 
 async function verifyImageInLocalCache(imageUri: string): Promise<void> {
+  const args = ['image', 'inspect', dockerImageOperand(imageUri)];
   try {
-    await runDockerStreaming(['image', 'inspect', imageUri]);
+    await runDockerStreaming(args);
   } catch {
     throw new LocalInvokeBuildError(
       `Image ${displayUntrustedValue(imageUri)} is not in the local docker cache and --no-pull was set. ` +
@@ -328,8 +334,9 @@ async function verifyImageInLocalCache(imageUri: string): Promise<void> {
 }
 
 export async function isImageInLocalCache(imageRef: string): Promise<boolean> {
+  const args = ['image', 'inspect', dockerImageOperand(imageRef)];
   try {
-    await runDockerStreaming(['image', 'inspect', imageRef]);
+    await runDockerStreaming(args);
     return true;
   } catch {
     return false;

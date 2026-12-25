@@ -14,6 +14,7 @@ import {
   runDockerStreaming,
   warnFinchArgvExposure,
 } from '../utils/docker-cmd.js';
+import { dockerImageOperand } from '../utils/docker-image-operand.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { signalExitCode } from '../utils/shutdown-signal.js';
 import { displayIdent, displayToolOutput } from '../utils/ident-display.js';
@@ -90,13 +91,17 @@ export async function pullImage(
     logger.debug(`Skipping docker pull for ${displayIdent(image)} (--no-pull)`);
     return;
   }
-  const platformArgs = platform ? ['--platform', platform] : [];
+  const pullArgs = [
+    'pull',
+    ...(platform ? ['--platform', platform] : []),
+    dockerImageOperand(image),
+  ];
   if (getLogger().getLevel() === 'debug') {
     logger.info(
       `Pulling ${displayIdent(image)}${platform ? ` (${displayIdent(platform)})` : ''}...`
     );
     try {
-      await runDockerForeground(['pull', ...platformArgs, image]);
+      await runDockerForeground(pullArgs);
     } catch (err) {
       const e = err as Error;
       throw new DockerRunnerError(`docker pull ${displayIdent(image)} failed: ${e.message}`);
@@ -105,7 +110,7 @@ export async function pullImage(
   }
   logger.debug(`Pulling ${displayIdent(image)} (silent — pass --verbose to stream progress)`);
   try {
-    await runDockerStreaming(['pull', ...platformArgs, image], {
+    await runDockerStreaming(pullArgs, {
       streamLive: false,
       progressLabel: `Pulling ${displayIdent(image)}`,
     });
@@ -406,7 +411,8 @@ function samePorts(a: readonly number[], b: readonly number[]): boolean {
 }
 
 async function runDetachedContainer(opts: DockerRunOptions): Promise<string> {
-  const args: string[] = opts.autoRemove === false ? ['run', '-d'] : ['run', '-d', '--rm'];
+  const args: string[] = ['run', '-d'];
+  if (opts.autoRemove !== false) args.push('--rm');
 
   if (opts.name) {
     args.push('--name', opts.name);
@@ -464,7 +470,12 @@ async function runDetachedContainer(opts: DockerRunOptions): Promise<string> {
     entryPointTail = opts.entryPoint.slice(1);
   }
 
-  args.push(...noImplicitEcrPullArgs(opts.image), opts.image, ...entryPointTail, ...opts.cmd);
+  args.push(
+    ...noImplicitEcrPullArgs(opts.image),
+    dockerImageOperand(opts.image, opts.name ? `Container ${displayIdent(opts.name)}` : undefined),
+    ...entryPointTail,
+    ...opts.cmd
+  );
 
   const logger = getLogger().child('docker');
   logger.debug(

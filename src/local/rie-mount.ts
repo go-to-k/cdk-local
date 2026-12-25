@@ -6,6 +6,7 @@ import { basename, dirname, join } from 'node:path';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { userCacheHome } from '../utils/cache-home.js';
 import { runDockerStreaming } from '../utils/docker-cmd.js';
+import { dockerImageOperand } from '../utils/docker-image-operand.js';
 import { displayToolOutput } from '../utils/ident-display.js';
 import { getLogger } from '../utils/logger.js';
 import { getEmbedConfig } from './embed-config.js';
@@ -117,12 +118,10 @@ function nonEmpty(v: readonly string[] | undefined): v is readonly string[] {
 export async function inspectImageEntrypointCmd(
   image: string
 ): Promise<{ entrypoint: string[]; cmd: string[] }> {
+  const args = ['image', 'inspect', '--format', '{{json .Config}}', dockerImageOperand(image)];
   let stdout: string;
   try {
-    ({ stdout } = await runDockerStreaming(
-      ['image', 'inspect', '--format', '{{json .Config}}', image],
-      { streamLive: false }
-    ));
+    ({ stdout } = await runDockerStreaming(args, { streamLive: false }));
   } catch (err) {
     throw new Error(`docker image inspect failed: ${messageOf(err)}`);
   }
@@ -209,9 +208,12 @@ async function extractRie(
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   if (!skipPull) {
     try {
-      await runDockerStreaming(['pull', '--platform', platform, RIE_SOURCE_IMAGE], {
-        streamLive: false,
-      });
+      await runDockerStreaming(
+        ['pull', '--platform', platform, dockerImageOperand(RIE_SOURCE_IMAGE)],
+        {
+          streamLive: false,
+        }
+      );
     } catch (err) {
       throw new Error(`docker pull failed: ${messageOf(err)}`);
     }
@@ -226,7 +228,7 @@ async function extractRie(
     ...(skipPull ? ['--pull', 'never'] : []),
     '--platform',
     platform,
-    RIE_SOURCE_IMAGE,
+    dockerImageOperand(RIE_SOURCE_IMAGE),
   ];
   let containerId: string;
   try {

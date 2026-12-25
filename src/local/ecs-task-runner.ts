@@ -13,6 +13,7 @@ import {
   runDockerStreaming,
   warnFinchArgvExposure,
 } from '../utils/docker-cmd.js';
+import { dockerImageOperand } from '../utils/docker-image-operand.js';
 import { getLogger } from '../utils/logger.js';
 import { defineOwnKey } from '../utils/own-keys.js';
 import {
@@ -826,8 +827,14 @@ async function prepareOneImage(
         workload: { containerName: container.name },
       });
       if (actualTag !== tag) {
+        const subject = `Container ${displayIdent(container.name)}`;
+        const tagArgs = [
+          'tag',
+          dockerImageOperand(actualTag, subject),
+          dockerImageOperand(tag, subject),
+        ];
         try {
-          await runDockerStreaming(['tag', actualTag, tag]);
+          await runDockerStreaming(tagArgs);
         } catch (err) {
           const e = err as { stderr?: string; message?: string };
           throw new LocalInvokeBuildError(
@@ -1294,7 +1301,15 @@ export function buildDockerRunArgs(opts: BuildDockerRunArgs): {
     entryPointTail = container.entryPoint.slice(1);
   }
 
-  both(...noImplicitEcrPullArgs(image), image, ...entryPointTail, ...(container.command ?? []));
+  both(
+    ...noImplicitEcrPullArgs(image),
+    dockerImageOperand(
+      image,
+      `Container ${displayIdent(container.name)} in task ${displayIdent(task.family)}`
+    ),
+    ...entryPointTail,
+    ...(container.command ?? [])
+  );
   const loopbackPorts = wiring ? effectiveLoopbackPorts(finalEnv, wiring) : [];
   return {
     args,

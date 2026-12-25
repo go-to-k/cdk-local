@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { promisify } from 'node:util';
 import { describeExitWithoutArgv } from '../utils/docker-argv-redaction.js';
 import { getDockerCmd } from '../utils/docker-cmd.js';
+import { dockerImageOperand } from '../utils/docker-image-operand.js';
 import { displayToolOutput } from '../utils/ident-display.js';
 import { getLogger } from '../utils/logger.js';
 import { pullImage } from './docker-runner.js';
@@ -96,7 +97,13 @@ export function buildLoopbackForwarderDockerArgs(
   const ns = `container:${opts.workloadContainer}`;
   const args = ['run', '-d', '--rm', '--name', opts.name, '--network', ns, '--pid', ns];
   if (opts.skipPull) args.push('--pull', 'never');
-  args.push(...forwarderMounts(opts), ...forwarderCommand(opts));
+  args.push(
+    ...forwarderMounts(opts),
+    '--entrypoint',
+    'node',
+    dockerImageOperand(LOOPBACK_FORWARDER_IMAGE),
+    ...forwarderCommand(opts)
+  );
   return args;
 }
 
@@ -133,7 +140,13 @@ export function buildNamespaceOwnerForwarderDockerArgs(
   for (const h of ns.addHosts ?? []) args.push('--add-host', h);
   for (const l of ns.links ?? []) args.push('--link', l);
   if (opts.skipPull) args.push('--pull', 'never');
-  args.push(...forwarderMounts(opts), ...forwarderCommand(opts));
+  args.push(
+    ...forwarderMounts(opts),
+    '--entrypoint',
+    'node',
+    dockerImageOperand(LOOPBACK_FORWARDER_IMAGE),
+    ...forwarderCommand(opts)
+  );
   return args;
 }
 
@@ -156,9 +169,6 @@ function forwarderCommand(
 ): string[] {
   const resign = opts.resignConfigHostPath !== undefined;
   return [
-    '--entrypoint',
-    'node',
-    LOOPBACK_FORWARDER_IMAGE,
     '-e',
     resign ? RESIGN_SIDECAR_SCRIPT + LOOPBACK_FORWARDER_SCRIPT : LOOPBACK_FORWARDER_SCRIPT,
     opts.ports.length > 0 ? opts.ports.join(',') : '-',
@@ -178,7 +188,11 @@ export async function ensureForwarderImage(skipPull = false): Promise<void> {
   if (pullFailure && Date.now() - pullFailure.at < PULL_FAILURE_TTL_MS) throw pullFailure.error;
   imageReady ??= (async () => {
     try {
-      await execFileAsync(getDockerCmd(), ['image', 'inspect', LOOPBACK_FORWARDER_IMAGE]);
+      await execFileAsync(getDockerCmd(), [
+        'image',
+        'inspect',
+        dockerImageOperand(LOOPBACK_FORWARDER_IMAGE),
+      ]);
     } catch {
       await pullImage(LOOPBACK_FORWARDER_IMAGE, false);
     }

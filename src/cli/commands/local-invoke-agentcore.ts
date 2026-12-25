@@ -39,6 +39,7 @@ import {
 } from '../../utils/role-arn.js';
 import { emulateRoleAfterDeniedAssume } from '../../utils/role-permission-emulation.js';
 import { getDockerCmd } from '../../utils/docker-cmd.js';
+import { dockerImageOperand } from '../../utils/docker-image-operand.js';
 import { CdkLocalError, withErrorHandling } from '../../utils/error-handler.js';
 import { listTargets } from '../../local/target-lister.js';
 import { resolveSingleTarget } from '../../local/target-picker.js';
@@ -897,6 +898,7 @@ export async function resolveAgentCoreImage(
     });
   }
 
+  dockerImageOperand(containerUri, `AgentCore Runtime ${displayIdent(resolved.logicalId)}`);
   await pullImage(containerUri, options.pull === false, platform);
   return containerUri;
 }
