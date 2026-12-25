@@ -3,6 +3,7 @@ import { buildDockerImage } from '../assets/docker-build.js';
 import type { DockerImageAssetSource } from '../types/assets.js';
 import type { AwsEmulatorWorkload } from '../utils/aws-proxy.js';
 import { runDockerStreaming } from '../utils/docker-cmd.js';
+import { dockerImageOperand } from '../utils/docker-image-operand.js';
 import { LocalInvokeBuildError } from '../utils/error-handler.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { displayIdent, displayToolOutput } from '../utils/ident-display.js';
@@ -64,8 +65,9 @@ export async function buildContainerImage(
     logger.debug(
       `Re-tagging executable-built image ${displayIdent(actualTag)} → ${displayIdent(tag)}`
     );
+    const tagArgs = ['tag', dockerImageOperand(actualTag), dockerImageOperand(tag)];
     try {
-      await runDockerStreaming(['tag', actualTag, tag]);
+      await runDockerStreaming(tagArgs);
     } catch (err) {
       const e = err as { stderr?: string; message?: string };
       throw new LocalInvokeBuildError(

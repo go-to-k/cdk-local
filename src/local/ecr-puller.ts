@@ -5,6 +5,8 @@ import {
   runDockerForeground,
   runDockerStreaming,
 } from '../utils/docker-cmd.js';
+import { dockerImageOperand } from '../utils/docker-image-operand.js';
+import { displayIdent } from '../utils/ident-display.js';
 import { LocalInvokeBuildError } from '../utils/error-handler.js';
 import { getLogger } from '../utils/logger.js';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
@@ -89,6 +91,12 @@ function isCredentialFresh(creds: TempCredentials): boolean {
   return creds.expiration.getTime() - Date.now() > STS_CREDENTIAL_SAFETY_MARGIN_MS;
 }
 
+function workloadSubject(workload: AwsEmulatorWorkload | undefined): string | undefined {
+  if (workload?.containerName) return `Container ${displayIdent(workload.containerName)}`;
+  if (workload?.logicalId) return `Resource ${displayIdent(workload.logicalId)}`;
+  return undefined;
+}
+
 export async function pullEcrImage(imageUri: string, options: EcrPullOptions): Promise<string> {
   const logger = getLogger().child('ecr-puller');
 
@@ -100,7 +108,8 @@ export async function pullEcrImage(imageUri: string, options: EcrPullOptions): P
     );
   }
 
-  const canonicalUri = parsed.canonicalUri;
+  const subject = workloadSubject(options.workload);
+  const canonicalUri = dockerImageOperand(parsed.canonicalUri, subject);
 
   const callerRegion =
     options.region ?? process.env['AWS_REGION'] ?? process.env['AWS_DEFAULT_REGION'];
@@ -210,9 +219,13 @@ export async function pullEcrImage(imageUri: string, options: EcrPullOptions): P
   }
 
   logger.info(`Pulling ${canonicalUri}...`);
+  const pullArgs = [
+    'pull',
+    ...(options.platform ? ['--platform', options.platform] : []),
+    dockerImageOperand(canonicalUri, subject),
+  ];
   try {
-    const platformArgs = options.platform ? ['--platform', options.platform] : [];
-    await runDockerForeground(['pull', ...platformArgs, canonicalUri], { env: dockerEnv });
+    await runDockerForeground(pullArgs, { env: dockerEnv });
   } catch (err) {
     const e = err as Error;
     throw new LocalInvokeBuildError(`docker pull ${canonicalUri} failed: ${e.message}`);
@@ -317,8 +330,9 @@ async function ecrLogin(
 }
 
 async function verifyImageInLocalCache(imageUri: string): Promise<void> {
+  const args = ['image', 'inspect', dockerImageOperand(imageUri)];
   try {
-    await runDockerStreaming(['image', 'inspect', imageUri]);
+    await runDockerStreaming(args);
   } catch {
     throw new LocalInvokeBuildError(
       `Image ${displayUntrustedValue(imageUri)} is not in the local docker cache and --no-pull was set. ` +
@@ -328,8 +342,9 @@ async function verifyImageInLocalCache(imageUri: string): Promise<void> {
 }
 
 export async function isImageInLocalCache(imageRef: string): Promise<boolean> {
+  const args = ['image', 'inspect', dockerImageOperand(imageRef)];
   try {
-    await runDockerStreaming(['image', 'inspect', imageRef]);
+    await runDockerStreaming(args);
     return true;
   } catch {
     return false;

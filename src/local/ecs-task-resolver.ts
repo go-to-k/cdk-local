@@ -1,4 +1,5 @@
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { IMAGE_OPERAND_RULE, isDockerImageOperand } from '../utils/docker-image-operand.js';
 import { resourcesWithNestedStacks } from '../synthesis/nested-stacks.js';
 import {
   getActiveWorkloadAwsWiring,
@@ -1175,6 +1176,25 @@ function buildSubstitutionContextFromImageContext(
 
 /** Must not throw on an unresolvable image, so --image-override can still replace it. */
 function parseContainerImage(
+  raw: unknown,
+  containerName: string,
+  taskLogicalId: string,
+  resources: Record<string, TemplateResource>,
+  stack: StackInfo,
+  context?: EcsImageResolutionContext
+): ResolvedEcsImage {
+  const image = parseImage(raw, containerName, taskLogicalId, resources, stack, context);
+  if ((image.kind === 'public' || image.kind === 'ecr') && !isDockerImageOperand(image.uri)) {
+    return unresolvedImage(
+      `Container ${displayIdent(containerName)} in task ${displayIdent(taskLogicalId)} has the Image ${displayIdent(image.uri)}, ` +
+        `which is not a valid image reference: ${IMAGE_OPERAND_RULE}. ` +
+        'Fix the Image in the CDK app and re-synthesize, or pass --image-override to build the image from a local Dockerfile.'
+    );
+  }
+  return image;
+}
+
+function parseImage(
   raw: unknown,
   containerName: string,
   taskLogicalId: string,

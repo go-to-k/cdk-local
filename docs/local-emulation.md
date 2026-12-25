@@ -1161,6 +1161,21 @@ outside the assembly. A warning names each one that reads, or writes, a host
 path outside the assembly, because the CloudFormation template does not show
 them.
 
+### Image references
+
+cdk-local passes a container image to `docker run`, `docker pull`,
+`docker create`, `docker tag` and `docker image inspect` as a bare argument, so
+it refuses an image reference docker would read as an option. The reference
+must start with a letter or a digit, or `[` for an IPv6 registry host, and must
+not contain whitespace or control characters; every reference docker accepts
+(`nginx`, `registry:5000/app`, `[2001:db8::1]:5000/app`, a `@sha256:` digest,
+ECR, `public.ecr.aws`, `ghcr.io`, `docker.io/library/...`) passes. The check
+covers every command that starts a container. `run-task`, `start-service` and
+`start-alb` refuse an ECS container's `Image` while resolving the task, naming
+the container and task; pass `--image-override` to build that container from a
+local Dockerfile instead. `invoke-agentcore` and `start-agentcore` name the
+AgentCore Runtime.
+
 ### Ephemeral storage (`/tmp` cap)
 
 When a Lambda's template declares `Properties.EphemeralStorage.Size`

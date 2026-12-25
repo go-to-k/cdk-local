@@ -3,6 +3,7 @@ import { basename, dirname } from 'path';
 import { promisify } from 'util';
 import { buildDockerImage } from '../assets/docker-build.js';
 import { getDockerCmd } from '../utils/docker-cmd.js';
+import { dockerImageOperand } from '../utils/docker-image-operand.js';
 import { CdkLocalError, LocalInvokeBuildError } from '../utils/error-handler.js';
 import { displayToolOutput } from '../utils/ident-display.js';
 import { getLogger } from '../utils/logger.js';
@@ -72,14 +73,15 @@ export async function buildMicrovmImage(opts: {
 }
 
 export async function readExposedPorts(image: string): Promise<number[]> {
+  const args = [
+    'image',
+    'inspect',
+    '-f',
+    '{{json .Config.ExposedPorts}}',
+    dockerImageOperand(image),
+  ];
   try {
-    const { stdout } = await execFileAsync(getDockerCmd(), [
-      'image',
-      'inspect',
-      '-f',
-      '{{json .Config.ExposedPorts}}',
-      image,
-    ]);
+    const { stdout } = await execFileAsync(getDockerCmd(), args);
     const parsed = JSON.parse(stdout.trim() || 'null') as Record<string, unknown> | null;
     if (!parsed) return [];
     return Object.keys(parsed)

@@ -6,6 +6,7 @@ import { isCancel, multiselect, select, text } from '@clack/prompts';
 import { CdkLocalError, LocalStartServiceError } from '../utils/error-handler.js';
 import { getLogger } from '../utils/logger.js';
 import { runDockerStreaming } from '../utils/docker-cmd.js';
+import { dockerImageOperand } from '../utils/docker-image-operand.js';
 import { getEmbedConfig } from './embed-config.js';
 import { isInteractive } from './target-picker.js';
 import { displayIdent, displayStackName, displayToolOutput } from '../utils/ident-display.js';
@@ -756,7 +757,7 @@ export async function runImageOverrideBuilds(
       );
       for (const priorTag of builtTags) {
         try {
-          await runDockerStreaming(['image', 'rm', priorTag], {});
+          await runDockerStreaming(['image', 'rm', dockerImageOperand(priorTag)], {});
         } catch (rmErr) {
           logger.debug(
             `Image-override rollback: \`docker image rm ${priorTag}\` failed: ` +
