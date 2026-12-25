@@ -416,15 +416,20 @@ function resourcePatternMatch(
   if (pattern === '*') return true;
   const p = splitArnSegments(pattern);
   if (p.length !== 6 || p[0] !== 'arn') return undefined;
+  const a = splitArnSegments(methodArn);
   if (ignoreDeployedIds) {
     // The local methodArn's partition, region, account and api id are synthetic, so a Deny naming
-    // the deployed ones must still apply.
+    // the deployed ones must still apply. Only the api-id component is skipped: the wildcard must
+    // not cross `/` into the stage / method / path.
     p[1] = '*';
     p[3] = '*';
     p[4] = '*';
-    p[5] = p[5]!.replace(/^[^/]*/, '*');
+    const slash = p[5]!.indexOf('/');
+    const localSlash = (a[5] ?? '').indexOf('/');
+    if (slash === -1 || localSlash === -1) return false;
+    p[5] = p[5]!.slice(slash);
+    a[5] = a[5]!.slice(localSlash);
   }
-  const a = splitArnSegments(methodArn);
   return p.every((seg, i) => globToRegExp(seg, '').test(a[i] ?? ''));
 }
 

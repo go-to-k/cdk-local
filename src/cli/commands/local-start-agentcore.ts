@@ -56,6 +56,7 @@ import {
 } from '../../local/agentcore-http-server.js';
 import { selectServeInboundAuth } from '../../local/agentcore-serve-auth.js';
 import { firstUsableRegion } from '../../local/dynamic-reference-resolver.js';
+import { isLoopbackHostname } from '../../utils/loopback-host.js';
 import { signAgentCoreInvocation } from '../../local/agentcore-sigv4-sign.js';
 import { createFileWatcher, type FileWatcher } from '../../local/file-watcher.js';
 import { createShutdownSignalHandler } from '../../utils/shutdown-signal.js';
@@ -371,6 +372,10 @@ async function serveAgentCore(
         `requests.`
     );
   }
+  const inboundChecked =
+    inboundSigV4 || (resolved.jwtAuthorizer !== undefined && options.verifyAuth !== false);
+  const exposure = containerHostExposureWarning(options.containerHost, inboundChecked);
+  if (exposure) logger.warn(exposure);
   if (authPlan.authCheck && resolved.jwtAuthorizer) {
     logger.info(
       `Inbound JWT: each request verified per-request against ${resolved.jwtAuthorizer.discoveryUrl}` +
@@ -864,4 +869,16 @@ export function planInboundSigV4Gate(
   if (resolved.jwtAuthorizer || options.verifyAuth === false) return undefined;
   const region = firstUsableRegion(resolved.stack.region, options.region);
   return region !== undefined ? { region } : {};
+}
+
+export function containerHostExposureWarning(
+  containerHost: string,
+  inboundChecked: boolean
+): string | undefined {
+  if (!inboundChecked || isLoopbackHostname(containerHost)) return undefined;
+  return (
+    `--container-host ${displayIdent(containerHost)} is not a loopback address: the agent ` +
+    `container's published port is reachable there directly, bypassing the inbound auth check ` +
+    `this serve applies on its own port.`
+  );
 }

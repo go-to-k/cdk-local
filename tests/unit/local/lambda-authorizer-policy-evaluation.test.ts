@@ -74,6 +74,8 @@ const CASES: ReadonlyArray<[string, Stmt[], string, boolean]> = [
   ['an Allow naming the deployed ids does not grant locally', [allow('arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*')], GET_ITEMS, false],
   ['an Allow whose NotResource names the deployed ids excludes the route', [{ Effect: 'Allow', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*' }], GET_ITEMS, false],
   ['a Deny whose NotResource names the deployed ids excludes the route it names', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*' }], GET_ITEMS, true],
+  ['a Deny NotResource on deployed ids is not fooled by a path that embeds the stage', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/items/*' }], `${BASE}/dev/GET/x/prod/GET/items/1`, false],
+  ['a Deny Resource on deployed ids does not match a path that only embeds it', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/DELETE/admin')], `${BASE}/dev/GET/x/prod/DELETE/admin`, true],
   ['a Deny whose NotResource names the deployed ids still denies other routes', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*' }], DELETE_ADMIN, false],
   ['a full six-segment wildcard ARN grants', [allow('arn:*:*:*:*:*')], GET_ITEMS, true],
   ['a malformed NotResource in an Allow never grants', [{ Effect: 'Allow', Action: INVOKE, NotResource: 'arn:x' }], GET_ITEMS, false],

@@ -1,4 +1,4 @@
-import { createServer, request, type Server } from 'node:http';
+import { createServer, request, Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Sha256 } from '@aws-crypto/sha256-js';
 import { SignatureV4 } from '@smithy/signature-v4';
@@ -166,5 +166,32 @@ describe('startSigV4Gate — upgrade tunnelling', () => {
       Object.entries(out.headers as Record<string, string>).filter(([k]) => k.toLowerCase() !== 'host')
     );
     expect(await connect(port, headers)).toBe('echo:hi');
+  });
+});
+
+describe('startAgentCoreHttpServer — gate start failure', () => {
+  it('closes the inner loopback server when the gate cannot bind', async () => {
+    const blocker = createServer();
+    await new Promise<void>((r) => blocker.listen(0, '127.0.0.1', () => r()));
+    const busy = (blocker.address() as AddressInfo).port;
+    try {
+      await expect(
+        startAgentCoreHttpServer({
+          containerHost: '127.0.0.1',
+          containerPort: 1,
+          host: '127.0.0.1',
+          port: busy,
+          attachWs: false,
+          inboundSigV4: { loadCredentials: async () => CREDS },
+        })
+      ).rejects.toThrow(/EADDRINUSE/);
+      const handles = (process as unknown as { _getActiveHandles(): unknown[] })._getActiveHandles();
+      const listening = handles.filter(
+        (h) => h instanceof Server && (h as Server).listening && h !== blocker
+      );
+      expect(listening).toEqual([]);
+    } finally {
+      await new Promise<void>((r) => blocker.close(() => r()));
+    }
   });
 });

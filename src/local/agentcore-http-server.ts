@@ -258,6 +258,9 @@ export function startAgentCoreHttpServer(
       requireBodyDigest: false,
       tunnelUpgrades: true,
       ...(gated.loadCredentials && { loadCredentials: gated.loadCredentials }),
+    }).catch(async (err: unknown) => {
+      await inner.close();
+      throw err;
     });
     const authority = formatAuthority(host, gate.port);
     return {

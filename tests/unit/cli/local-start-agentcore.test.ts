@@ -4,6 +4,7 @@ import {
   addStartAgentCoreSpecificOptions,
   resolveAgentCoreServePlan,
   planInboundSigV4Gate,
+  containerHostExposureWarning,
 } from '../../../src/cli/commands/local-start-agentcore.js';
 import { Command } from 'commander';
 import { getEmbedConfig, setEmbedConfig } from '../../../src/local/embed-config.js';
@@ -129,5 +130,14 @@ describe('planInboundSigV4Gate', () => {
 
   it('a JWT runtime gets no SigV4 gate', () => {
     expect(planInboundSigV4Gate({ jwtAuthorizer: { discoveryUrl: 'x' }, stack: {} }, {})).toBeUndefined();
+  });
+});
+
+describe('containerHostExposureWarning', () => {
+  it('warns for a non-loopback container host only while an inbound check is active', () => {
+    expect(containerHostExposureWarning('0.0.0.0', true)).toMatch(/bypassing the inbound auth check/);
+    expect(containerHostExposureWarning('192.168.1.5', true)).toMatch(/not a loopback address/);
+    expect(containerHostExposureWarning('127.0.0.1', true)).toBeUndefined();
+    expect(containerHostExposureWarning('0.0.0.0', false)).toBeUndefined();
   });
 });
