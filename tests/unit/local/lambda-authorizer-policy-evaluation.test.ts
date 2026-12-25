@@ -69,6 +69,7 @@ const CASES: ReadonlyArray<[string, Stmt[], string, boolean]> = [
   ['a short ARN pattern in a Deny denies', [allow('*'), deny('arn:aws:execute-api:*')], GET_ITEMS, false],
   ['a pattern not starting with arn: never grants', [allow('aws:execute-api:local:123456789012:local/*/*/*:x')], GET_ITEMS, false],
   ['a Deny naming the deployed region, account and api id still applies', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*')], GET_ITEMS, false],
+  ['a Deny naming another partition still applies', [allow('*'), deny('arn:aws-cn:execute-api:cn-north-1:111122223333:a1b2c3/prod/GET/*')], GET_ITEMS, false],
   ['a Deny naming the deployed ids still needs its stage / method / path to match', [allow('*'), deny('arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/DELETE/*')], GET_ITEMS, true],
   ['an Allow naming the deployed ids does not grant locally', [allow('arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*')], GET_ITEMS, false],
   ['an Allow whose NotResource names the deployed ids excludes the route', [{ Effect: 'Allow', Action: INVOKE, NotResource: 'arn:aws:execute-api:us-east-1:111122223333:a1b2c3/prod/GET/*' }], GET_ITEMS, false],

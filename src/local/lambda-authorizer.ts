@@ -415,8 +415,9 @@ function resourcePatternMatch(
   const p = splitArnSegments(pattern);
   if (p.length !== 6 || p[0] !== 'arn') return undefined;
   if (ignoreDeployedIds) {
-    // The local methodArn's region, account and api id are synthetic, so a Deny naming the deployed
-    // ones must still apply.
+    // The local methodArn's partition, region, account and api id are synthetic, so a Deny naming
+    // the deployed ones must still apply.
+    p[1] = '*';
     p[3] = '*';
     p[4] = '*';
     p[5] = p[5]!.replace(/^[^/]*/, '*');
