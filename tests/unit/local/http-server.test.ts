@@ -228,6 +228,7 @@ describe('startApiServer — REQUEST authorizer cache (must-fix #1)', () => {
               Statement: [
                 {
                   Effect: 'Allow',
+                  Action: 'execute-api:Invoke',
                   Resource: 'arn:aws:execute-api:local:123456789012:local/prod/GET/items/*',
                 },
               ],
@@ -282,6 +283,7 @@ describe('startApiServer — REQUEST authorizer cache (must-fix #1)', () => {
               Statement: [
                 {
                   Effect: 'Allow',
+                  Action: 'execute-api:Invoke',
                   Resource: 'arn:aws:execute-api:local:123456789012:local/prod/GET/items/*',
                 },
               ],
@@ -386,6 +388,7 @@ describe('startApiServer — narrow-Resource cache leak (must-fix #2)', () => {
               Statement: [
                 {
                   Effect: 'Allow',
+                  Action: 'execute-api:Invoke',
                   // Narrow: only /items/42 is allowed.
                   Resource: 'arn:aws:execute-api:local:123456789012:local/prod/GET/items/42',
                 },

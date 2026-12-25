@@ -16,6 +16,7 @@ export interface RequestSnapshotForAuthorizer {
   sourceIp: string;
   matchedPath: string;
   stage: string;
+  stageVariables?: Readonly<Record<string, string>> | null;
 }
 
 export interface AuthorizerInvocationContext {
@@ -92,12 +93,35 @@ export function extractIdentityValue(
     case 'query':
       return request.queryStringParameters[sel.name];
     case 'context':
-      return undefined;
+      return contextIdentityValue(sel.name, request);
     case 'stage-variable':
+      return request.stageVariables?.[sel.name];
+  }
+}
+
+function contextIdentityValue(
+  name: string,
+  request: RequestSnapshotForAuthorizer
+): string | undefined {
+  switch (name) {
+    case 'identity.sourceIp':
+      return request.sourceIp;
+    case 'httpMethod':
+      return request.method;
+    case 'stage':
+      return request.stage;
+    case 'identity.userAgent':
+      return request.headers['user-agent'];
+    default:
       return undefined;
   }
 }
 
+/**
+ * AWS returns 401 without invoking the authorizer when ANY configured identity source is missing
+ * or empty (REST REQUEST and HTTP API alike). A `context.*` source is never absent in AWS, so it
+ * is never treated as missing here even when cdk-local cannot produce its value.
+ */
 export function computeRequestIdentityHash(
   authorizer: LambdaRequestAuthorizer,
   request: RequestSnapshotForAuthorizer
@@ -105,10 +129,10 @@ export function computeRequestIdentityHash(
   const identityValues = authorizer.identitySources.map((sel) =>
     extractIdentityValue(sel, request)
   );
-  const missing =
-    authorizer.apiVersion === 'v1' &&
-    authorizer.identitySources.length > 0 &&
-    identityValues.every((v) => v === undefined || v === '');
+  const missing = authorizer.identitySources.some(
+    (sel, i) =>
+      sel.kind !== 'context' && (identityValues[i] === undefined || identityValues[i] === '')
+  );
   return { identityHash: buildIdentityHash(identityValues), missing };
 }
 
@@ -132,7 +156,7 @@ function buildRequestEventV1(
       Object.entries(request.queryStringParameters).map(([k, v]) => [k, [v]])
     ),
     pathParameters: request.pathParameters,
-    stageVariables: null,
+    stageVariables: request.stageVariables ?? null,
     requestContext: {
       accountId: ctx.mockAccountId,
       apiId: ctx.mockApiId,
@@ -146,7 +170,7 @@ function buildRequestEventV1(
 }
 
 function buildRequestEventV2(
-  _authorizer: LambdaRequestAuthorizer,
+  authorizer: LambdaRequestAuthorizer,
   request: RequestSnapshotForAuthorizer,
   ctx: AuthorizerInvocationContext
 ): Record<string, unknown> {
@@ -154,14 +178,16 @@ function buildRequestEventV2(
     version: '2.0',
     type: 'REQUEST',
     routeArn: ctx.methodArn,
-    identitySource: [],
+    identitySource: authorizer.identitySources
+      .map((sel) => extractIdentityValue(sel, request))
+      .filter((v): v is string => v !== undefined && v !== ''),
     routeKey: `${request.method} ${request.matchedPath}`,
     rawPath: request.matchedPath,
     rawQueryString: '',
     headers: request.headers,
     queryStringParameters: request.queryStringParameters,
     pathParameters: request.pathParameters,
-    stageVariables: null,
+    stageVariables: request.stageVariables ?? null,
     requestContext: {
       accountId: ctx.mockAccountId,
       apiId: ctx.mockApiId,
@@ -232,16 +258,8 @@ export function parseLambdaAuthorizerResponse(
     };
   }
 
-  const allow = stmts.some((stmt) => {
-    if (!stmt || typeof stmt !== 'object' || Array.isArray(stmt)) return false;
-    const s = stmt as Record<string, unknown>;
-    if (s['Effect'] !== 'Allow') return false;
-    const resources = Array.isArray(s['Resource']) ? s['Resource'] : [s['Resource']];
-    return resources.some((r) => typeof r === 'string' && resourceMatches(r, methodArn));
-  });
-
   return {
-    allow,
+    allow: evaluatePolicyStatements(stmts, methodArn),
     identityHash,
     ...(principalId !== undefined && { principalId }),
     ...(context && { context }),
@@ -271,33 +289,99 @@ function parseHttpV2RequestResponse(
   return parseLambdaAuthorizerResponse(payload, methodArn, identityHash);
 }
 
+const INVOKE_ACTION = 'execute-api:Invoke';
+
 /**
- * IAM-style glob: `*` and `?` stay within one `:` or `/` segment; `**` (local-only extension)
- * crosses segments.
+ * IAM evaluation over the statements: an explicit Deny wins, then an Allow, else implicit deny. A
+ * statement applies only when both its Action (or NotAction) and its Resource (or NotResource)
+ * match; one missing both of a pair never applies.
+ */
+export function evaluatePolicyStatements(stmts: readonly unknown[], methodArn: string): boolean {
+  let allowed = false;
+  for (const stmt of stmts) {
+    if (!stmt || typeof stmt !== 'object' || Array.isArray(stmt)) continue;
+    const s = stmt as Record<string, unknown>;
+    const effect = s['Effect'];
+    if (effect !== 'Allow' && effect !== 'Deny') continue;
+    if (!statementApplies(s, methodArn)) continue;
+    if (effect === 'Deny') return false;
+    allowed = true;
+  }
+  return allowed;
+}
+
+function statementApplies(s: Record<string, unknown>, methodArn: string): boolean {
+  const action = matchElement(s, 'Action', 'NotAction', (p) => actionMatches(p, INVOKE_ACTION));
+  if (!action) return false;
+  return matchElement(s, 'Resource', 'NotResource', (p) => resourceMatches(p, methodArn));
+}
+
+function matchElement(
+  s: Record<string, unknown>,
+  key: string,
+  notKey: string,
+  test: (pattern: string) => boolean
+): boolean {
+  const toList = (v: unknown): string[] | undefined => {
+    if (typeof v === 'string') return [v];
+    if (Array.isArray(v) && v.every((e) => typeof e === 'string')) return v as string[];
+    return undefined;
+  };
+  if (s[key] !== undefined) {
+    if (s[notKey] !== undefined) return false;
+    const list = toList(s[key]);
+    return list !== undefined && list.some(test);
+  }
+  if (s[notKey] !== undefined) {
+    const list = toList(s[notKey]);
+    return list !== undefined && !list.some(test);
+  }
+  return false;
+}
+
+/** IAM action names compare case-insensitively; `*` and `?` are wildcards. */
+export function actionMatches(pattern: string, action: string): boolean {
+  return globToRegExp(pattern, 'i').test(action);
+}
+
+/**
+ * IAM ARN match: the first five `:` split the ARN into six segments, and a wildcard never crosses
+ * one of those; within a segment `*` matches any run (including `/`) and `?` one character. A
+ * pattern with fewer segments lets its last segment cover the rest of the ARN.
  */
 export function resourceMatches(pattern: string, methodArn: string): boolean {
-  if (pattern === methodArn) return true;
-  if (!pattern.includes('*') && !pattern.includes('?')) return false;
-  let regex = '';
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (ch === '*') {
-      if (pattern[i + 1] === '*') {
-        regex += '.*';
-        i++;
-      } else {
-        regex += '[^:/]*';
-      }
-    } else if (ch === '?') {
-      regex += '[^:/]';
-    } else if ('.+^${}()|[]\\'.includes(ch)) {
-      regex += '\\' + ch;
-    } else {
-      regex += ch;
-    }
+  if (pattern === methodArn || pattern === '*') return true;
+  const p = splitArnSegments(pattern);
+  const a = splitArnSegments(methodArn);
+  if (p.length > a.length) return false;
+  for (let i = 0; i < p.length; i++) {
+    const target = i === p.length - 1 ? a.slice(i).join(':') : a[i]!;
+    if (!globToRegExp(p[i]!, '').test(target)) return false;
   }
-  const re = new RegExp(`^${regex}$`);
-  return re.test(methodArn);
+  return true;
+}
+
+function splitArnSegments(arn: string): string[] {
+  const out: string[] = [];
+  let rest = arn;
+  while (out.length < 5) {
+    const idx = rest.indexOf(':');
+    if (idx === -1) break;
+    out.push(rest.slice(0, idx));
+    rest = rest.slice(idx + 1);
+  }
+  out.push(rest);
+  return out;
+}
+
+function globToRegExp(pattern: string, flags: string): RegExp {
+  let regex = '';
+  for (const ch of pattern) {
+    if (ch === '*') regex += '.*';
+    else if (ch === '?') regex += '.';
+    else regex += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${regex}$`, flags + 's');
 }
 
 /**
@@ -316,12 +400,5 @@ export function evaluateCachedLambdaPolicy(
   if (!Array.isArray(stmts)) {
     return { ...cached, allow: false };
   }
-  const allow = stmts.some((stmt) => {
-    if (!stmt || typeof stmt !== 'object' || Array.isArray(stmt)) return false;
-    const s = stmt as Record<string, unknown>;
-    if (s['Effect'] !== 'Allow') return false;
-    const resources = Array.isArray(s['Resource']) ? s['Resource'] : [s['Resource']];
-    return resources.some((r) => typeof r === 'string' && resourceMatches(r, methodArn));
-  });
-  return { ...cached, allow };
+  return { ...cached, allow: evaluatePolicyStatements(stmts, methodArn) };
 }

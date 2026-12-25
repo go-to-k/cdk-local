@@ -44,6 +44,8 @@ export interface ResolvedBehavior {
   pathPattern?: string;
   targetOriginId: string;
   viewerProtocolPolicy?: string;
+  /** `TrustedKeyGroups` / `TrustedSigners` is set: signed URLs and cookies are not verified locally, so every request is denied. */
+  restrictedViewerAccess?: true;
   viewerRequest?: ResolvedCloudFrontFunction;
   viewerResponse?: ResolvedCloudFrontFunction;
   lambdaEdge?: ResolvedLambdaEdge;
@@ -264,6 +266,11 @@ function describeBehaviorGuards(behavior: Record<string, unknown>): string[] {
   return out;
 }
 
+function restrictsViewerAccess(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  return !Array.isArray(value) || value.length > 0;
+}
+
 function resolveBehavior(
   behavior: Record<string, unknown>,
   pathPattern: string | undefined,
@@ -294,6 +301,15 @@ function resolveBehavior(
   }
   if (typeof behavior['ViewerProtocolPolicy'] === 'string') {
     resolved.viewerProtocolPolicy = behavior['ViewerProtocolPolicy'] as string;
+  }
+  const restrictedBy = ['TrustedKeyGroups', 'TrustedSigners'].filter((key) =>
+    restrictsViewerAccess(behavior[key])
+  );
+  if (restrictedBy.length > 0) {
+    resolved.restrictedViewerAccess = true;
+    getLogger().warn(
+      `Cache behavior ${displayIdent(pathPattern ?? 'default')} of distribution ${displayIdent(distLogicalId)} sets ${restrictedBy.join(' / ')} (restricted viewer access). cdk-local does not verify CloudFront signed URLs or signed cookies, so it answers every request to this behavior with 403 MissingKey.`
+    );
   }
   const assocs = Array.isArray(behavior['FunctionAssociations'])
     ? (behavior['FunctionAssociations'] as unknown[])

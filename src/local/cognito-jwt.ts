@@ -395,6 +395,14 @@ async function verifyAndShape(
   if (claims['exp'] * 1000 <= now()) {
     return { allow: false, identityHash, ttlSeconds: 0, expired: true };
   }
+  if (
+    (claims['nbf'] !== undefined &&
+      !(typeof claims['nbf'] === 'number' && claims['nbf'] * 1000 <= now())) ||
+    (claims['iat'] !== undefined &&
+      !(typeof claims['iat'] === 'number' && claims['iat'] * 1000 <= now()))
+  ) {
+    return { allow: false, identityHash, ttlSeconds: 0 };
+  }
   if (typeof claims['iss'] !== 'string' || claims['iss'].replace(/\/+$/, '') !== expectedIssuer) {
     return { allow: false, identityHash, ttlSeconds: 0 };
   }

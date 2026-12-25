@@ -89,6 +89,7 @@ describe('parseLambdaAuthorizerResponse', () => {
           Statement: [
             {
               Effect: 'Allow',
+              Action: 'execute-api:Invoke',
               // ** crosses path segments — needed to match the full
               // `<METHOD>/<resource>/<id>` tail of the methodArn.
               Resource: 'arn:aws:execute-api:local:123456789012:local/prod/**',
@@ -107,7 +108,7 @@ describe('parseLambdaAuthorizerResponse', () => {
       {
         principalId: 'u',
         policyDocument: {
-          Statement: [{ Effect: 'Deny', Resource: methodArn }],
+          Statement: [{ Effect: 'Deny', Action: 'execute-api:Invoke', Resource: methodArn }],
         },
       },
       methodArn,
@@ -120,7 +121,7 @@ describe('parseLambdaAuthorizerResponse', () => {
     const result = parseLambdaAuthorizerResponse(
       {
         policyDocument: {
-          Statement: [{ Effect: 'Allow', Resource: 'arn:aws:execute-api:local:111:other/x/y/z' }],
+          Statement: [{ Effect: 'Allow', Action: 'execute-api:Invoke', Resource: 'arn:aws:execute-api:local:111:other/x/y/z' }],
         },
       },
       methodArn,
@@ -150,6 +151,7 @@ describe('invokeTokenAuthorizer', () => {
           Statement: [
             {
               Effect: 'Allow',
+              Action: 'execute-api:Invoke',
               Resource: 'arn:aws:execute-api:local:123456789012:local/prod/GET/items/42',
             },
           ],
@@ -235,6 +237,7 @@ describe('invokeRequestAuthorizer (HTTP v2 simple shape)', () => {
           Statement: [
             {
               Effect: 'Allow',
+              Action: 'execute-api:Invoke',
               Resource: 'arn:aws:execute-api:local:123456789012:local/prod/GET/items/42',
             },
           ],
@@ -299,7 +302,7 @@ describe('evaluateCachedLambdaPolicy', () => {
       principalId: 'u',
       policy: {
         Version: '2012-10-17',
-        Statement: [{ Effect: 'Allow', Resource: arnA }],
+        Statement: [{ Effect: 'Allow', Action: 'execute-api:Invoke', Resource: arnA }],
       },
     };
     expect(evaluateCachedLambdaPolicy(cached, arnA).allow).toBe(true);
@@ -311,7 +314,7 @@ describe('evaluateCachedLambdaPolicy', () => {
       principalId: 'u',
       policy: {
         Version: '2012-10-17',
-        Statement: [{ Effect: 'Allow', Resource: arnA }],
+        Statement: [{ Effect: 'Allow', Action: 'execute-api:Invoke', Resource: arnA }],
       },
     };
     // Pre-fix: cache hit returned allow=true even for the second route
@@ -326,7 +329,7 @@ describe('evaluateCachedLambdaPolicy', () => {
       policy: {
         Statement: [
           // ** crosses path segments — covers every method+path under the stage.
-          { Effect: 'Allow', Resource: 'arn:aws:execute-api:local:123456789012:local/prod/**' },
+          { Effect: 'Allow', Action: 'execute-api:Invoke', Resource: 'arn:aws:execute-api:local:123456789012:local/prod/**' },
         ],
       },
     };
@@ -339,7 +342,7 @@ describe('evaluateCachedLambdaPolicy', () => {
       allow: true,
       principalId: 'u',
       context: { tier: 'pro' },
-      policy: { Statement: [{ Effect: 'Allow', Resource: arnA }] },
+      policy: { Statement: [{ Effect: 'Allow', Action: 'execute-api:Invoke', Resource: arnA }] },
     };
     const out = evaluateCachedLambdaPolicy(cached, arnA);
     expect(out.principalId).toBe('u');
@@ -429,7 +432,7 @@ describe('computeRequestIdentityHash', () => {
     expect(out.identityHash).toBe('Bearer xyz');
   });
 
-  it('HTTP v2 + missing → missing=false (HTTP v2 falls through)', () => {
+  it('HTTP v2 + missing → missing=true (AWS returns 401 without invoking)', () => {
     const auth: LambdaRequestAuthorizer = {
       kind: 'lambda-request',
       logicalId: 'A',
@@ -440,7 +443,7 @@ describe('computeRequestIdentityHash', () => {
       declaredAt: 'S/R',
     };
     const out = computeRequestIdentityHash(auth, baseRequestNoAuth);
-    expect(out.missing).toBe(false);
+    expect(out.missing).toBe(true);
   });
 });
 
@@ -487,17 +490,12 @@ describe('resourceMatches', () => {
       resourceMatches('arn:aws:execute-api:local:123456789012:local/prod/GET/items/*', arn)
     ).toBe(true);
   });
-  it('* does NOT cross / segment boundaries (matches AWS IAM spec)', () => {
-    // Pattern has 4 trailing path-segments after `prod/`: `*/*/*` is only
-    // three segments, would-match if `*` greedily ate `GET/items/42`,
-    // but does NOT under the segmented rule. Pre-fix this returned true.
+  it('* crosses / within the resource segment (IAM ARN matching)', () => {
     expect(
       resourceMatches('arn:aws:execute-api:local:123456789012:local/prod/*/*', arn)
-    ).toBe(false);
-    // Three single-segment wildcards line up — matches.
-    expect(
-      resourceMatches('arn:aws:execute-api:local:123456789012:local/prod/*/*/*', arn)
     ).toBe(true);
+    expect(resourceMatches('arn:aws:execute-api:local:123456789012:local/prod/*', arn)).toBe(true);
+    expect(resourceMatches('arn:aws:execute-api:local:123456789012:local/dev/*', arn)).toBe(false);
   });
   it('* does NOT cross : segment boundaries (matches AWS IAM spec)', () => {
     // `*` in the region/account slot can NOT eat through `:` into the
@@ -521,10 +519,18 @@ describe('resourceMatches', () => {
       true
     );
   });
-  it('? does NOT cross / boundary', () => {
-    // Trying to match `T/i` with `???` — the middle char is `/`, must be rejected.
+  it('? matches exactly one character, which may be /', () => {
     expect(resourceMatches('arn:aws:execute-api:local:123456789012:local/prod/GE???tems/42', arn)).toBe(
+      true
+    );
+    expect(resourceMatches('arn:aws:execute-api:local:123456789012:local/prod/GE??tems/42', arn)).toBe(
       false
     );
+  });
+  it('a bare * matches any ARN', () => {
+    expect(resourceMatches('*', arn)).toBe(true);
+  });
+  it('matches case-sensitively', () => {
+    expect(resourceMatches('arn:aws:execute-api:local:123456789012:local/prod/get/*', arn)).toBe(false);
   });
 });

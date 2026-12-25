@@ -176,3 +176,28 @@ describe('cloudfront-server Lambda@Edge not-booted warn (#761)', () => {
     );
   });
 });
+
+describe('cloudfront-server restricted viewer access', () => {
+  it('answers 403 MissingKey before any origin or function runs', async () => {
+    server = await startCloudFrontServer({
+      distribution: {
+        logicalId: 'Dist',
+        stackName: 'Stack',
+        customErrorResponses: [],
+        behaviors: [
+          { targetOriginId: 'o1', pathPattern: '/private/*', restrictedViewerAccess: true },
+          { targetOriginId: 'o1' },
+        ],
+        origins: new Map(),
+      } as ResolvedDistribution,
+      host: '127.0.0.1',
+      port: 0,
+    });
+    const denied = await fetch(`${server.url}/private/a?Key-Pair-Id=K&Signature=s&Expires=1`);
+    expect(denied.status).toBe(403);
+    expect(await denied.text()).toContain('<Code>MissingKey</Code>');
+    const open = await fetch(`${server.url}/public`);
+    expect(open.status).toBe(502);
+    await open.text();
+  });
+});

@@ -140,6 +140,13 @@ async function handleRequest(
     return;
   }
 
+  if (behavior.restrictedViewerAccess) {
+    res.statusCode = 403;
+    res.setHeader('content-type', 'text/xml');
+    res.end(MISSING_KEY_BODY);
+    return;
+  }
+
   if (behavior.cors) {
     const preflight = matchPreflight(
       { method: req.method ?? 'GET', headers: nodeHeadersToRecord(req.headers) },
@@ -631,6 +638,10 @@ function cfHeadersToPlain(
   }
   return out;
 }
+
+const MISSING_KEY_BODY =
+  '<?xml version="1.0" encoding="UTF-8"?><Error><Code>MissingKey</Code>' +
+  '<Message>Missing Key-Pair-Id query parameter or cookie value</Message></Error>';
 
 function writePlain(res: ServerResponse, status: number, body: string): void {
   res.statusCode = status;

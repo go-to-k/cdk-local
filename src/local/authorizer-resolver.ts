@@ -61,6 +61,8 @@ export interface CognitoUserPoolAuthorizer {
    * access tokens lack.
    */
   identityValidation?: RouteAuthSetting<string>;
+  /** Lower-cased header from `IdentitySource`; absent means `authorization`. */
+  tokenHeader?: string;
   // No audience check: the template lacks the app client id, and deployed REST v1 Cognito
   // authorizers match this.
   declaredAt: string;
@@ -75,6 +77,8 @@ export interface JwtAuthorizer {
   userPoolId?: string;
   pending?: { stackName: string; issuer: unknown; audience: readonly unknown[] };
   scopes?: RouteAuthSetting<readonly string[]>;
+  /** Lower-cased header from `IdentitySource`; absent means `authorization`. */
+  tokenHeader?: string;
   declaredAt: string;
 }
 
@@ -189,6 +193,11 @@ export function resolveRestV1Authorizer(
       props['IdentityValidationExpression'],
       stackName
     );
+    const tokenHeader = nonDefaultTokenHeader(
+      parseRestV1IdentitySources(
+        typeof props['IdentitySource'] === 'string' ? props['IdentitySource'] : ''
+      )
+    );
     return {
       ...buildCognitoAuthorizer(
         authorizerLogicalId,
@@ -197,6 +206,7 @@ export function resolveRestV1Authorizer(
         anyIntrinsic ? { stackName, providerArns: arns } : undefined
       ),
       ...(identityValidation && { identityValidation }),
+      ...(tokenHeader && { tokenHeader }),
     };
   }
 
@@ -258,6 +268,7 @@ export function resolveHttpApiAuthorizer(
     const rawAudience: readonly unknown[] = Array.isArray(audienceRaw) ? audienceRaw : [];
     const audienceIsIntrinsic = rawAudience.some(isIntrinsicObject);
     const scopes = parseScopesSetting(routeAuthorizationScopes, stackName);
+    const tokenHeader = nonDefaultTokenHeader(parseHttpV2IdentitySources(props['IdentitySource']));
     if (issuerIsIntrinsic || audienceIsIntrinsic) {
       return {
         ...buildJwtAuthorizer(
@@ -268,6 +279,7 @@ export function resolveHttpApiAuthorizer(
         ),
         pending: { stackName, issuer: rawIssuer, audience: rawAudience },
         ...(scopes && { scopes }),
+        ...(tokenHeader && { tokenHeader }),
       };
     }
     return {
@@ -278,6 +290,7 @@ export function resolveHttpApiAuthorizer(
         declaredAt
       ),
       ...(scopes && { scopes }),
+      ...(tokenHeader && { tokenHeader }),
     };
   }
 
@@ -354,6 +367,11 @@ function parseRestV1IdentitySources(raw: string): IdentitySourceSelector[] {
   return out;
 }
 
+function nonDefaultTokenHeader(sources: IdentitySourceSelector[]): string | undefined {
+  const header = sources.find((s) => s.kind === 'header');
+  return header && header.name !== 'authorization' ? header.name : undefined;
+}
+
 function parseHttpV2IdentitySources(raw: unknown): IdentitySourceSelector[] {
   if (!Array.isArray(raw)) return [];
   const out: IdentitySourceSelector[] = [];
@@ -367,6 +385,16 @@ function parseHttpV2IdentitySources(raw: unknown): IdentitySourceSelector[] {
     const queryMatch = /^\$request\.querystring\.([A-Za-z0-9-_]+)$/.exec(entry);
     if (queryMatch) {
       out.push({ kind: 'query', name: queryMatch[1]! });
+      continue;
+    }
+    const contextMatch = /^\$context\.([A-Za-z0-9._-]+)$/.exec(entry);
+    if (contextMatch) {
+      out.push({ kind: 'context', name: contextMatch[1]! });
+      continue;
+    }
+    const stageMatch = /^\$stageVariables\.([A-Za-z0-9._-]+)$/.exec(entry);
+    if (stageMatch) {
+      out.push({ kind: 'stage-variable', name: stageMatch[1]! });
       continue;
     }
     out.push({ kind: 'header', name: entry.toLowerCase() });

@@ -2280,7 +2280,11 @@ substitutes intrinsic env values against a deployed stack, and
 (see the options table). Without a state-source flag the dev shell's
 credentials are forwarded and intrinsic env values are dropped (warn-per-key),
 matching `cdkl invoke`. `AWS_IAM` auth on the Function URL is not enforced
-locally and response streaming is invoked buffered.
+locally and response streaming is invoked buffered. A cache behavior with restricted viewer
+access (`TrustedKeyGroups` / `TrustedSigners`) answers every request `403`
+with the `MissingKey` error body, before any function or origin runs: signed
+URLs and signed cookies are not verified locally, so such a behavior is denied
+rather than served unsigned. A warning at startup names the behavior.
 
 ### Resolution model
 

@@ -1389,3 +1389,32 @@ describe('verifyJwtViaDiscovery — warn re-emits per time window (#247)', () =>
     }
   });
 });
+
+describe('verifyJwtAuthorizer — nbf / iat', () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const fixture = makeJwtFixture();
+  const cache = createJwksCache({
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ keys: [fixture.jwk] }),
+    }),
+  });
+  const verify = (claims: Record<string, unknown>): ReturnType<typeof verifyJwtAuthorizer> =>
+    verifyJwtAuthorizer(
+      JWT_AUTH,
+      `Bearer ${fixture.sign({}, { iss: JWT_AUTH.issuer, aud: 'test-audience', exp: nowSec + 3600, ...claims })}`,
+      cache
+    );
+
+  it.each([
+    ['nbf and iat in the past', { nbf: nowSec - 60, iat: nowSec - 60 }, true],
+    ['neither claim', {}, true],
+    ['nbf in the future', { nbf: nowSec + 600 }, false],
+    ['iat in the future', { iat: nowSec + 600 }, false],
+    ['a non-numeric nbf', { nbf: 'soon' }, false],
+    ['a non-numeric iat', { iat: null }, false],
+  ])('%s', async (_name, claims, expected) => {
+    expect((await verify(claims)).allow).toBe(expected);
+  });
+});

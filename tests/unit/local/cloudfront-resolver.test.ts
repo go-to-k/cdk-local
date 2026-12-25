@@ -1033,3 +1033,43 @@ describe('resolveBucketDeploymentDirs (shared s3-object-asset lookup)', () => {
     expect(resolveBucketDeploymentDirs(tpl, manifest, stack(tpl), 'SiteBucket')).toEqual([]);
   });
 });
+
+describe('resolveCloudFrontDistribution — restricted viewer access', () => {
+  function withDefaultBehavior(extra: Record<string, unknown>): CloudFormationTemplate {
+    const template = s3DistributionTemplate();
+    const dist = template.Resources!['Dist']!.Properties!['DistributionConfig'] as Record<
+      string,
+      Record<string, unknown>
+    >;
+    Object.assign(dist['DefaultCacheBehavior']!, extra);
+    return template;
+  }
+
+  it.each([
+    ['TrustedKeyGroups', { TrustedKeyGroups: [{ Ref: 'KeyGroup' }] }],
+    ['TrustedSigners', { TrustedSigners: ['self'] }],
+    ['a non-literal TrustedKeyGroups', { TrustedKeyGroups: { 'Fn::If': ['C', ['a'], []] } }],
+  ])('marks a behavior with %s as restricted and warns naming it', (_name, extra) => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    const resolved = resolveCloudFrontDistribution({
+      stack: buildStack(withDefaultBehavior(extra), HASH),
+      logicalId: 'Dist',
+    });
+    expect(resolved.behaviors[0]!.restrictedViewerAccess).toBe(true);
+    const lines = warn.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(lines).toContain('Cache behavior default of distribution Dist');
+    expect(lines).toContain('403 MissingKey');
+    warn.mockRestore();
+  });
+
+  it.each([
+    ['absent', {}],
+    ['empty arrays', { TrustedKeyGroups: [], TrustedSigners: [] }],
+  ])('leaves a behavior with %s unrestricted', (_name, extra) => {
+    const resolved = resolveCloudFrontDistribution({
+      stack: buildStack(withDefaultBehavior(extra), HASH),
+      logicalId: 'Dist',
+    });
+    expect(resolved.behaviors[0]!.restrictedViewerAccess).toBeUndefined();
+  });
+});

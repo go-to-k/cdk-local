@@ -6,6 +6,7 @@ import type {
   AuthorizerInfo,
   CognitoUserPoolAuthorizer,
   JwtAuthorizer,
+  LambdaRequestAuthorizer,
   LambdaTokenAuthorizer,
   RouteWithAuth,
 } from '../../../src/local/authorizer-resolver.js';
@@ -151,6 +152,7 @@ beforeEach(() => {
             Statement: [
               {
                 Effect: 'Allow',
+                Action: 'execute-api:Invoke',
                 Resource: 'arn:aws:execute-api:local:123456789012:local/prod/GET/token',
               },
             ],
@@ -471,5 +473,89 @@ describe('REST v1 TOKEN IdentityValidationExpression (#1011)', () => {
     } finally {
       await srv.close();
     }
+  });
+});
+
+describe('authorizer fields AWS evaluates (policy Deny, identity sources, token header)', () => {
+  let srv: Awaited<ReturnType<typeof serve>> | undefined;
+  afterEach(async () => {
+    await srv?.close();
+    srv = undefined;
+  });
+  const authorizerCalls = (type: string): number =>
+    invokeRieMock.mock.calls.filter((c) => (c[2] as { type?: string }).type === type).length;
+
+  it('REST v1 TOKEN: an explicit Deny wins on the fresh and the cached decision', async () => {
+    invokeRieMock.mockImplementation(async (_h, _p, event) => {
+      if ((event as { type?: string }).type === 'TOKEN') {
+        return {
+          raw: '',
+          payload: {
+            principalId: 'u',
+            policyDocument: {
+              Statement: [
+                { Effect: 'Allow', Action: 'execute-api:Invoke', Resource: 'arn:aws:execute-api:local:123456789012:local/prod/*' },
+                { Effect: 'Deny', Action: 'execute-api:Invoke', Resource: 'arn:aws:execute-api:local:123456789012:local/prod/GET/denied' },
+              ],
+            },
+          },
+        };
+      }
+      return { raw: '', payload: { statusCode: 200, body: 'ok' } };
+    });
+    const token: LambdaTokenAuthorizer = {
+      kind: 'lambda-token',
+      logicalId: 'TokAuth',
+      lambdaLogicalId: 'AuthFn',
+      tokenHeader: 'authorization',
+      resultTtlSeconds: 300,
+      declaredAt: 'S/Method',
+    };
+    srv = await serve([route('/denied', token), route('/ok', token)]);
+    expect((await get(srv.url('/denied'), 't1')).status).toBe(403);
+    expect((await get(srv.url('/ok'), 't1')).status).toBe(200);
+    expect((await get(srv.url('/denied'), 't1')).status).toBe(403);
+    expect(authorizerCalls('TOKEN')).toBe(1);
+  });
+
+  for (const apiVersion of ['v1', 'v2'] as const) {
+    it(`${apiVersion} REQUEST: one absent identity source answers 401 without invoking`, async () => {
+      invokeRieMock.mockImplementation(async (_h, _p, event) =>
+        (event as { type?: string }).type === 'REQUEST'
+          ? { raw: '', payload: { isAuthorized: true } }
+          : { raw: '', payload: { statusCode: 200, body: 'ok' } }
+      );
+      const auth: LambdaRequestAuthorizer = {
+        kind: 'lambda-request',
+        logicalId: 'ReqAuth',
+        lambdaLogicalId: 'AuthFn',
+        identitySources: [
+          { kind: 'header', name: 'authorization' },
+          { kind: 'header', name: 'x-tenant' },
+        ],
+        resultTtlSeconds: 0,
+        apiVersion,
+        declaredAt: 'S/Method',
+      };
+      srv = await serve([route('/req', auth, apiVersion)]);
+      expect(await get(srv.url('/req'), 'tok')).toEqual(UNAUTHORIZED);
+      expect(authorizerCalls('REQUEST')).toBe(0);
+    });
+  }
+
+  it('HTTP API JWT: the token is read from the IdentitySource header, not Authorization', async () => {
+    srv = await serve([route('/jwt', { ...JWT, tokenHeader: 'x-token' }, 'v2')]);
+    expect((await get(srv.url('/jwt'), `Bearer ${ACCESS_TOKEN}`)).status).toBe(401);
+    const r = await http(srv.url('/jwt'), { headers: { 'x-token': `Bearer ${ACCESS_TOKEN}` } });
+    expect(r.status).toBe(200);
+    await r.text();
+  });
+
+  it('REST Cognito: the token is read from the IdentitySource header, not Authorization', async () => {
+    srv = await serve([route('/cog', { ...COGNITO, tokenHeader: 'x-id-token' })]);
+    expect((await get(srv.url('/cog'), ID_TOKEN)).status).toBe(401);
+    const r = await http(srv.url('/cog'), { headers: { 'x-id-token': ID_TOKEN } });
+    expect(r.status).toBe(200);
+    await r.text();
   });
 });

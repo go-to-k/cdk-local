@@ -142,6 +142,14 @@ export async function verifySigV4(
     return { allow: false, identityHash: undefined };
   }
 
+  if (signedPayloadHashMismatch(req, parsed.signedHeaders)) {
+    logger.info(
+      'AWS_IAM authorizer: rejecting request — the signed x-amz-content-sha256 header does not ' +
+        'equal the SHA-256 of the request body. Re-sign the request after the body is final.'
+    );
+    return { allow: false, identityHash: undefined };
+  }
+
   let local: ResolvedCredentials;
   try {
     local = await loadCredentials();
@@ -397,12 +405,7 @@ function computeSignature(
   const canonicalHeaders = headerLines.join('');
   const signedHeadersStr = parsed.signedHeaders.join(';');
 
-  const xAmzContentSha = pickHeader(req.headers, 'x-amz-content-sha256');
-  const payloadHash =
-    xAmzContentSha &&
-    (xAmzContentSha === 'UNSIGNED-PAYLOAD' || /^[0-9a-f]{64}$/i.test(xAmzContentSha))
-      ? xAmzContentSha.toLowerCase()
-      : sha256Hex(req.body);
+  const payloadHash = resolvePayloadHash(req, parsed) ?? sha256Hex(req.body);
 
   const canonicalRequest = [
     req.method.toUpperCase(),
@@ -426,6 +429,31 @@ function computeSignature(
   const kService = hmac(kRegion, parsed.credentialService);
   const kSigning = hmac(kService, 'aws4_request');
   return hmac(kSigning, stringToSign).toString('hex');
+}
+
+/**
+ * `x-amz-content-sha256` counts only when it is a signed header: `UNSIGNED-PAYLOAD`, or a hex
+ * digest that must equal the body's. `undefined` means hash the body.
+ */
+function resolvePayloadHash(
+  req: SigV4VerifyRequest,
+  parsed: ParsedAuthorization
+): string | undefined {
+  if (!parsed.signedHeaders.includes('x-amz-content-sha256')) return undefined;
+  const value = pickHeader(req.headers, 'x-amz-content-sha256');
+  if (value === 'UNSIGNED-PAYLOAD') return value;
+  if (value !== undefined && /^[0-9a-f]{64}$/i.test(value)) return value.toLowerCase();
+  return undefined;
+}
+
+export function signedPayloadHashMismatch(
+  req: SigV4VerifyRequest,
+  signedHeaders: readonly string[]
+): boolean {
+  if (!signedHeaders.includes('x-amz-content-sha256')) return false;
+  const value = pickHeader(req.headers, 'x-amz-content-sha256');
+  if (value === undefined || !/^[0-9a-f]{64}$/i.test(value)) return false;
+  return value.toLowerCase() !== sha256Hex(req.body);
 }
 
 function hmac(key: string | Buffer, data: string): Buffer {

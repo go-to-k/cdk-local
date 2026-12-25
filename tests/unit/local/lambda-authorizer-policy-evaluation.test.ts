@@ -1,0 +1,207 @@
+import { describe, expect, it, vi } from 'vite-plus/test';
+import {
+  actionMatches,
+  computeRequestIdentityHash,
+  evaluateCachedLambdaPolicy,
+  invokeRequestAuthorizer,
+  parseLambdaAuthorizerResponse,
+} from '../../../src/local/lambda-authorizer.js';
+import type { LambdaRequestAuthorizer } from '../../../src/local/authorizer-resolver.js';
+
+vi.mock('../../../src/local/rie-client.js', () => ({ invokeRie: vi.fn() }));
+import * as rieClient from '../../../src/local/rie-client.js';
+const invokeRieMock = rieClient.invokeRie as unknown as ReturnType<typeof vi.fn>;
+
+const BASE = 'arn:aws:execute-api:local:123456789012:local';
+const DELETE_ADMIN = `${BASE}/prod/DELETE/admin`;
+const GET_ITEMS = `${BASE}/prod/GET/items/42`;
+const INVOKE = 'execute-api:Invoke';
+
+type Stmt = Record<string, unknown>;
+const allow = (Resource: unknown, Action: unknown = INVOKE): Stmt => ({
+  Effect: 'Allow',
+  Action,
+  Resource,
+});
+const deny = (Resource: unknown, Action: unknown = INVOKE): Stmt => ({
+  Effect: 'Deny',
+  Action,
+  Resource,
+});
+
+// [name, statements, methodArn, expected]
+const CASES: ReadonlyArray<[string, Stmt[], string, boolean]> = [
+  ['explicit Deny wins over a wildcard Allow', [allow(`${BASE}/prod/*/*`), deny(DELETE_ADMIN)], DELETE_ADMIN, false],
+  ['the same policy still allows other routes', [allow(`${BASE}/prod/*/*`), deny(DELETE_ADMIN)], GET_ITEMS, true],
+  ['Deny listed first still wins', [deny(DELETE_ADMIN), allow('*')], DELETE_ADMIN, false],
+  ['a wildcard Deny covers nested paths', [allow('*'), deny(`${BASE}/prod/*`)], GET_ITEMS, false],
+  ['a Deny for another action does not apply', [allow('*'), deny('*', 'execute-api:InvalidateCache')], GET_ITEMS, true],
+  ['an Allow for another action does not authorize', [allow('*', 'execute-api:InvalidateCache')], GET_ITEMS, false],
+  ['an Allow for another service does not authorize', [allow('*', 's3:GetObject')], GET_ITEMS, false],
+  ['execute-api:* authorizes', [allow('*', 'execute-api:*')], GET_ITEMS, true],
+  ['a bare * action authorizes', [allow('*', '*')], GET_ITEMS, true],
+  ['action names compare case-insensitively', [allow('*', 'EXECUTE-API:invoke')], GET_ITEMS, true],
+  ['an action list containing Invoke authorizes', [allow('*', ['s3:GetObject', INVOKE])], GET_ITEMS, true],
+  ['an action wildcard matching Invoke authorizes', [allow('*', 'execute-api:Inv*')], GET_ITEMS, true],
+  ['a statement without Action never applies', [{ Effect: 'Allow', Resource: '*' }], GET_ITEMS, false],
+  ['a Deny without Action never applies', [allow('*'), { Effect: 'Deny', Resource: '*' }], GET_ITEMS, true],
+  ['NotAction excluding Invoke does not authorize', [{ Effect: 'Allow', NotAction: INVOKE, Resource: '*' }], GET_ITEMS, false],
+  ['NotAction excluding another action authorizes', [{ Effect: 'Allow', NotAction: 's3:*', Resource: '*' }], GET_ITEMS, true],
+  ['NotResource Deny excluding the route does not apply', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: GET_ITEMS }], GET_ITEMS, true],
+  ['NotResource Deny covering the route applies', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: DELETE_ADMIN }], GET_ITEMS, false],
+  ['a statement with both Action and NotAction never applies', [{ Effect: 'Allow', Action: INVOKE, NotAction: 's3:*', Resource: '*' }], GET_ITEMS, false],
+  ['a statement without Resource never applies', [{ Effect: 'Allow', Action: INVOKE }], GET_ITEMS, false],
+  ['a lowercase effect is not an Allow', [{ Effect: 'allow', Action: INVOKE, Resource: '*' }], GET_ITEMS, false],
+  ['a lowercase deny effect is ignored', [allow('*'), { Effect: 'deny', Action: INVOKE, Resource: '*' }], GET_ITEMS, true],
+  ['a non-string Resource entry never matches', [allow([42])], GET_ITEMS, false],
+  ['no statements is an implicit deny', [], GET_ITEMS, false],
+];
+
+describe('Lambda authorizer policy evaluation (explicit deny > allow > implicit deny)', () => {
+  it.each(CASES)('%s — fresh response', (_name, Statement, methodArn, expected) => {
+    const result = parseLambdaAuthorizerResponse(
+      { principalId: 'u', policyDocument: { Version: '2012-10-17', Statement } },
+      methodArn,
+      'h'
+    );
+    expect(result.allow).toBe(expected);
+  });
+
+  // A cache hit re-evaluates the stored policy; it must reach the same verdict as the fresh path.
+  it.each(CASES)('%s — cached policy', (_name, Statement, methodArn, expected) => {
+    const fresh = parseLambdaAuthorizerResponse(
+      { principalId: 'u', policyDocument: { Statement } },
+      `${BASE}/prod/GET/other`,
+      'h'
+    );
+    expect(evaluateCachedLambdaPolicy(fresh, methodArn).allow).toBe(expected);
+  });
+});
+
+describe('actionMatches', () => {
+  it('matches wildcards and ignores case', () => {
+    expect(actionMatches('execute-api:*', INVOKE)).toBe(true);
+    expect(actionMatches('execute-api:invoke', INVOKE)).toBe(true);
+    expect(actionMatches('execute-api:Invoke?', INVOKE)).toBe(false);
+    expect(actionMatches('execute-api:ManageConnections', INVOKE)).toBe(false);
+  });
+});
+
+describe('REQUEST authorizer identity sources', () => {
+  const request = {
+    method: 'GET',
+    headers: { authorization: 'tok', 'x-tenant': 'acme' } as Record<string, string>,
+    queryStringParameters: { q: 'v' } as Record<string, string>,
+    pathParameters: {},
+    sourceIp: '10.0.0.1',
+    matchedPath: '/items',
+    stage: 'prod',
+  };
+  const auth = (
+    apiVersion: 'v1' | 'v2',
+    identitySources: LambdaRequestAuthorizer['identitySources']
+  ): LambdaRequestAuthorizer => ({
+    kind: 'lambda-request',
+    logicalId: 'A',
+    lambdaLogicalId: 'F',
+    identitySources,
+    resultTtlSeconds: 0,
+    apiVersion,
+    declaredAt: 'S/M',
+  });
+
+  for (const v of ['v1', 'v2'] as const) {
+    it(`${v}: one missing source out of several is missing`, () => {
+      const a = auth(v, [
+        { kind: 'header', name: 'authorization' },
+        { kind: 'header', name: 'x-absent' },
+      ]);
+      expect(computeRequestIdentityHash(a, request).missing).toBe(true);
+    });
+
+    it(`${v}: an empty source is missing`, () => {
+      const a = auth(v, [
+        { kind: 'header', name: 'authorization' },
+        { kind: 'query', name: 'q' },
+      ]);
+      const out = computeRequestIdentityHash(a, {
+        ...request,
+        queryStringParameters: { q: '' },
+      });
+      expect(out.missing).toBe(true);
+    });
+
+    it(`${v}: every source present is not missing`, () => {
+      const a = auth(v, [
+        { kind: 'header', name: 'authorization' },
+        { kind: 'header', name: 'x-tenant' },
+        { kind: 'query', name: 'q' },
+      ]);
+      expect(computeRequestIdentityHash(a, request).missing).toBe(false);
+    });
+
+    it(`${v}: no configured sources is never missing`, () => {
+      expect(computeRequestIdentityHash(auth(v, []), request).missing).toBe(false);
+    });
+
+    it(`${v}: a stage variable source reads the route's stage variables`, () => {
+      const a = auth(v, [{ kind: 'stage-variable', name: 'env' }]);
+      expect(computeRequestIdentityHash(a, request).missing).toBe(true);
+      const out = computeRequestIdentityHash(a, { ...request, stageVariables: { env: 'dev' } });
+      expect(out.missing).toBe(false);
+      expect(out.identityHash).toBe('dev');
+    });
+
+    it(`${v}: a context source is never missing`, () => {
+      const a = auth(v, [{ kind: 'context', name: 'requestId' }]);
+      expect(computeRequestIdentityHash(a, request).missing).toBe(false);
+      const ip = computeRequestIdentityHash(auth(v, [{ kind: 'context', name: 'identity.sourceIp' }]), request);
+      expect(ip.identityHash).toBe('10.0.0.1');
+    });
+
+    it(`${v}: a missing source denies without invoking the authorizer`, async () => {
+      invokeRieMock.mockClear();
+      const acquire = vi.fn();
+      const result = await invokeRequestAuthorizer(
+        auth(v, [
+          { kind: 'header', name: 'authorization' },
+          { kind: 'header', name: 'x-absent' },
+        ]),
+        request,
+        {
+          pool: { acquire, release: vi.fn() } as never,
+          rieTimeoutMs: 1000,
+          methodArn: GET_ITEMS,
+          mockAccountId: '123456789012',
+          mockApiId: 'local',
+        }
+      );
+      expect(result.allow).toBe(false);
+      expect(acquire).not.toHaveBeenCalled();
+      expect(invokeRieMock).not.toHaveBeenCalled();
+    });
+  }
+
+  it('v2: the event carries the identity source values', async () => {
+    invokeRieMock.mockReset();
+    invokeRieMock.mockResolvedValueOnce({ raw: '', payload: { isAuthorized: true } });
+    await invokeRequestAuthorizer(
+      auth('v2', [
+        { kind: 'header', name: 'authorization' },
+        { kind: 'query', name: 'q' },
+      ]),
+      request,
+      {
+        pool: {
+          acquire: vi.fn(async () => ({ containerHost: '127.0.0.1', hostPort: 1 })),
+          release: vi.fn(),
+        } as never,
+        rieTimeoutMs: 1000,
+        methodArn: GET_ITEMS,
+        mockAccountId: '123456789012',
+        mockApiId: 'local',
+      }
+    );
+    expect(invokeRieMock.mock.calls[0]![2]).toMatchObject({ identitySource: ['tok', 'v'] });
+  });
+});

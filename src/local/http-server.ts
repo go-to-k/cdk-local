@@ -643,6 +643,7 @@ async function runAuthorizerPass(
     sourceIp,
     matchedPath: matchCtx.matchedPath,
     stage: matchCtx.route.stage,
+    stageVariables: matchCtx.route.stageVariables ?? null,
   };
 
   const methodArn = buildMethodArn({
@@ -765,7 +766,7 @@ async function runAuthorizerPass(
     return { result: { allow: false }, denyKind: 'policy-deny' };
   }
 
-  const authHeader = headers['authorization'];
+  const authHeader = headers[authorizer.tokenHeader ?? 'authorization'];
   // The verifiers cache under the extracted token, not the raw header; the lookup key must match.
   const cacheToken = extractToken(authHeader);
   const jwksOpts = { ...(opts.jwksWarnedAt && { warnedAt: opts.jwksWarnedAt }) };

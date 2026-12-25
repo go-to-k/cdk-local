@@ -158,22 +158,24 @@ Covers the container artifact AND the CodeConfiguration managed-runtime artifact
 One distribution per invocation.
 
 - **CloudFront Functions** run in-process in a `node:vm` sandbox
-  (`cloudfront-js-1.0` / `2.0`, async handlers awaited) that adds the 2.0
-  built-ins a bare vm lacks (`Buffer`, `atob` / `btoa`, text codecs, `require`
-  of `crypto` / `querystring` / `buffer`). `fs` / `process` / timers / network /
-  `eval` are absent. The vm is a fidelity sandbox, not a security boundary.
+  (`cloudfront-js-1.0` / `2.0`, async handlers awaited) adding the 2.0
+  built-ins a bare vm lacks (`Buffer`, `atob`/`btoa`, text codecs, `require`
+  of `crypto`/`querystring`/`buffer`); `fs`/`process`/timers/network/`eval`
+  are absent. The vm is a fidelity sandbox, not a security boundary.
 - **S3 origin content** is the BucketDeployment source asset from the cloud
   assembly (origin bucket -> `Custom::CDKBucketDeployment` -> `SourceObjectKeys`),
   served with `DefaultRootObject` (ROOT ONLY — sub-paths are not auto-indexed)
   and `CustomErrorResponses`.
 - With NO local BucketDeployment source, `--from-cfn-stack` reads the deployed
-  bucket from **real S3 on demand** (`GetObject` per key). Bucket name, in
+  bucket from **real S3** (`GetObject` per key). Bucket name, in
   PRIORITY ORDER: same-stack physical id, a literal `DomainName`, else
   `GetDistributionConfig`. `AccessDenied` warns with the `--origin` hatch.
 - `--cache-origin` caches that reader only (a WARNED no-op without
   `--from-cfn-stack`).
 - Path patterns route across `DefaultCacheBehavior` + `CacheBehaviors[]`; a
   viewer-request function returning a `statusCode` short-circuits.
+- `TrustedKeyGroups` / `TrustedSigners` behaviors answer EVERY request `403
+  MissingKey` (boot warn): signed URLs are not verified (fail closed).
 - **ResponseHeadersPolicy CORS** per behavior: a matching `OPTIONS` preflight
   gets `204` + CORS headers without the origin; a real response gets them added
   LAST (`OriginOverride: false` NOT distinguished). Origin match is
@@ -181,24 +183,24 @@ One distribution per invocation.
   custom / remove headers apply to every viewer response (remove first, then
   `Override`-aware); `ServerTimingHeadersConfig` does not.
 - **Lambda Function URL origins** resolve `DomainName` -> `AWS::Lambda::Url` ->
-  the backing function in a warm RIE container (payload v2.0 event); a pure-S3
+  the backing function in warm RIE (v2.0 event); a pure-S3
   distribution needs no Docker. **AWS_IAM auth is NOT enforced; streaming is
   buffered.**
 - **Web Function endpoint origins** (`GetAtt[<endpoint>, DomainName]`) run the
-  endpoint's pick as `start-web-function` does (shared `WebFunctionServe`) and
-  forward the origin request to it (502 unreachable, 504 past
-  `OriginReadTimeout`). OAC signing and `AuthType` are NOT reproduced.
-- `--env-vars` overlays both kinds, never Lambda@Edge (AWS forbids its env) (#863).
+  endpoint's pick via the shared `WebFunctionServe` and get the origin request
+  (502 unreachable, 504 past `OriginReadTimeout`). OAC signing and `AuthType`
+  are NOT reproduced.
+- `--env-vars` overlays both kinds, never Lambda@Edge (no env in AWS) (#863).
 - **KeyValueStore reads** (`cf.kvs().get` / `exists`) are backed by the deployed
-  store (by NAME via `ListKeyValueStores`, then the SigV4A `GetKey`) or a local
+  store (by NAME: `ListKeyValueStores`, then SigV4A `GetKey`) or a local
   JSON map (`--kvs-file`); a read with NO binding fails naming both flags.
   `meta()` / `count()` and writes are NOT reproduced.
-- **Lambda@Edge** functions ARE run in warm RIE containers at all four event
-  types (`viewer-request` / `origin-request` may short-circuit or rewrite). The
-  `request.origin` rewrite block and the edge tiers are out of scope.
+- **Lambda@Edge** runs in warm RIE containers at all four events (viewer /
+  origin request may short-circuit or rewrite); `request.origin` rewrites and
+  edge tiers are out of scope.
 - **Other custom origins** and `cf.fetch` WARN-and-skip; unresolved ones 502.
 - `--watch` swaps the routing model under the live socket: viewer functions and
-  S3 origins reload; Lambda / Web Function origin containers are BOOT-TIME ONLY.
+  S3 origins reload; Lambda / Web Function origins are BOOT-TIME ONLY.
 
 ## Lambda Web Functions: `start-web-function`
 
