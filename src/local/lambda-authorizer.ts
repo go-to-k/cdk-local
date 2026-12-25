@@ -426,9 +426,14 @@ function resourcePatternMatch(
     p[4] = '*';
     const slash = p[5]!.indexOf('/');
     const localSlash = (a[5] ?? '').indexOf('/');
-    if (slash === -1 || localSlash === -1) return false;
-    p[5] = p[5]!.slice(slash);
-    a[5] = a[5]!.slice(localSlash);
+    if (slash === -1 || localSlash === -1) {
+      // No path in the pattern: only a trailing `*` (spanning the whole API) reaches a route.
+      if (!p[5]!.endsWith('*')) return false;
+      p[5] = '*';
+    } else {
+      p[5] = p[5]!.slice(slash);
+      a[5] = a[5]!.slice(localSlash);
+    }
   }
   return p.every((seg, i) => globToRegExp(seg, '').test(a[i] ?? ''));
 }
