@@ -85,7 +85,7 @@ describe('docker-runner refuses an option-shaped image before docker runs', () =
   });
 });
 
-describe('pullEcrImage names the workload before any AWS call', () => {
+describe('pullEcrImage names the workload before any docker process starts', () => {
   const uri = '123456789012.dkr.ecr.us-east-1.amazonaws.com/repo:t ag';
   it.each([
     [{ logicalId: 'MyFn' }, /^Resource MyFn has the image reference "/],
