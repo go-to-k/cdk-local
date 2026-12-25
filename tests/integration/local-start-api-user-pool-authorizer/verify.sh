@@ -329,8 +329,29 @@ expect_status "${REST_PORT}" /rest-token "Bearer ABC1" 401 "${UNAUTH}" "REST TOK
 stop_server
 
 echo "[verify] step 7: cdk destroy --force"
-cdk destroy "${STACK}" --force --region "${REGION}" \
-  --no-version-reporting --no-asset-metadata --no-path-metadata
+# CloudFormation deletes the many AWS::Lambda::Permission resources on one function in parallel
+# and Lambda refuses concurrent policy updates (409). Retry only on that error; any other failure
+# fails at once, and the output stays visible.
+DESTROY_LOG="$(mktemp)"
+destroy_ok=0
+for attempt in 1 2 3; do
+  if cdk destroy "${STACK}" --force --region "${REGION}" \
+    --no-version-reporting --no-asset-metadata --no-path-metadata 2>&1 | tee "${DESTROY_LOG}"; then
+    destroy_ok=1
+    break
+  fi
+  if ! grep -q 'concurrent update operation' "${DESTROY_LOG}"; then
+    rm -f "${DESTROY_LOG}"
+    echo "[verify] FAIL: cdk destroy failed for a reason other than a Lambda concurrent update" >&2
+    exit 1
+  fi
+  if [ "${attempt}" -lt 3 ]; then
+    echo "[verify] cdk destroy hit the Lambda concurrent-update 409 (attempt ${attempt}/3); retrying in $((attempt * 15))s"
+    sleep $((attempt * 15))
+  fi
+done
+rm -f "${DESTROY_LOG}"
+[ "${destroy_ok}" -eq 1 ] || { echo "[verify] FAIL: cdk destroy still failed after 3 attempts" >&2; exit 1; }
 
 DESCRIBE_ERR="$(aws cloudformation describe-stacks --stack-name "${STACK}" --region "${REGION}" 2>&1 >/dev/null || true)"
 case "${DESCRIBE_ERR}" in
