@@ -1352,7 +1352,7 @@ cdkl start-agentcore MyStack/Agent --from-cfn-stack
 | `--env-vars <file>` | — | SAM-shape JSON env-var overrides for the agent container. |
 | `--platform <platform>` | from `CpuConfigurations` | `docker --platform` for the agent container (build and run). When omitted it follows the runtime's `CpuConfigurations[0].Architecture` exactly as `invoke-agentcore --platform` does (`X86_64` -> `linux/amd64`; `ARM64`, absent or not a literal -> `linux/arm64`, the last with a warning), re-resolved on every `--watch` reload (a soft reload whose platform changed becomes a rebuild). |
 | `--no-pull` / `--no-build` | (on) | Skip the image pull / local build. |
-| `--container-host <ip>` | `127.0.0.1` | Host IP used to bind the agent container port. |
+| `--container-host <ip>` | `127.0.0.1` | Host IP used to bind the agent container port. A non-loopback value is refused while an inbound check (JWT or SigV4) is active, since that port answers without it; pass `--no-verify-auth` to serve there unchecked. |
 | `--timeout <ms>` | `120000` | Container-ready probe timeout (`GET /ping` for HTTP / AGUI; an HTTP-response probe to the protocol path for MCP / A2A). |
 | `--assume-role [arn]` | — | Assume the runtime's execution role and forward STS credentials to the container. |
 | `--emulate-role-via <arn>` | — | When the `--assume-role` AssumeRole is refused with `AccessDenied`, emulate the role's permissions through this role (see [role permission emulation](#a-refused---assume-role-role-permission-emulation)). Not needed for IAM user credentials. |

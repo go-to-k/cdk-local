@@ -672,21 +672,19 @@ async function runAuthorizerPass(
       path,
     });
   const methodArn = arnFor(collapseSlashes(matchCtx.matchedPath));
-  // A policy must hold for every spelling of the path a router may read, or a slash or
-  // percent-encoded variant slips past a narrow Deny.
+  // An Allow must cover the ARN the authorizer was handed; a Deny applies if it matches any
+  // spelling of the path a router may read, or a slash or percent-encoded variant slips past it.
   const methodArns = [...new Set(pathAuthVariants(matchCtx.matchedPath).map(arnFor))];
   const evaluateAll = (r: CachedAuthorizerResult): CachedAuthorizerResult =>
     r.policy === undefined
       ? r
       : {
           ...r,
-          allow: methodArns.every(
-            (arn) =>
-              evaluateCachedLambdaPolicy(r, arn, {
-                apiIdKnown: deployedApiId !== undefined,
-                onUnresolvedApiId: () => warnUnresolvedApiIdOnce(authorizer.logicalId),
-              }).allow
-          ),
+          allow: evaluateCachedLambdaPolicy(r, methodArn, {
+            apiIdKnown: deployedApiId !== undefined,
+            onUnresolvedApiId: () => warnUnresolvedApiIdOnce(authorizer.logicalId),
+            denyArns: methodArns,
+          }).allow,
         };
 
   const cache = opts.authorizerCache;

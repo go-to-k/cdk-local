@@ -3,7 +3,11 @@ import { connect as netConnect, type Socket } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { StudioEventBus, type StudioTargetKind } from './studio-events.js';
 import { formatAuthority } from '../utils/url-authority.js';
-import { isLoopbackHostname, isWildcardHostname } from '../utils/loopback-host.js';
+import {
+  isLoopbackHostHeader,
+  isLoopbackHostname,
+  isWildcardHostname,
+} from '../utils/loopback-host.js';
 import { getLogger } from '../utils/logger.js';
 import type { UpstreamSigner } from './studio-upstream-signer.js';
 
@@ -12,7 +16,8 @@ export { isLoopbackHostname, isWildcardHostname };
 export interface StudioProxyConfig {
   /**
    * Sign each forwarded request (and upgrade) for an upstream that verifies SigV4. Applied only
-   * while this proxy binds loopback, so it cannot become a signing oracle for another host.
+   * while this proxy binds loopback and the request's Host is loopback; any local process that
+   * reaches the port is still served as the local identity.
    */
   signer?: UpstreamSigner;
   bus: StudioEventBus;
@@ -202,7 +207,7 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
       clientReq.pipe(upstreamReq);
       return;
     }
-    if (!hostHeaderIsLoopback(clientReq.headers.host)) {
+    if (!isLoopbackHostHeader(clientReq.headers.host)) {
       upstreamReq.destroy();
       clientRes.writeHead(403, { 'content-type': 'text/plain' });
       clientRes.end('studio proxy: refusing to sign a request whose Host is not loopback.\n');
@@ -242,7 +247,7 @@ export function startStudioProxy(config: StudioProxyConfig): Promise<RunningStud
       bridgeUpgrade(req, sock, head, upstreamHost, upstreamPort);
       return;
     }
-    if (!hostHeaderIsLoopback(req.headers.host)) {
+    if (!isLoopbackHostHeader(req.headers.host)) {
       sock.end('HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n');
       return;
     }
@@ -357,14 +362,4 @@ function bridgeUpgrade(
   upstream.on('close', teardown);
   clientSocket.on('error', teardown);
   clientSocket.on('close', teardown);
-}
-
-/** A signing proxy answers only a loopback Host, so a DNS-rebound page cannot use it. */
-function hostHeaderIsLoopback(host: string | undefined): boolean {
-  if (host === undefined) return false;
-  try {
-    return isLoopbackHostname(new URL(`http://${host}`).hostname);
-  } catch {
-    return false;
-  }
 }

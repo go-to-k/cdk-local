@@ -98,6 +98,9 @@ const STUDIO_TARGET_KINDS: readonly StudioTargetKind[] = [
   'agentcore-ws',
 ];
 
+/** studio binds loopback only: it relays requests (and signs some) as the local identity. */
+export const STUDIO_HOST = '127.0.0.1';
+
 export function coerceRunRequest(body: unknown): StudioRunRequest {
   if (typeof body !== 'object' || body === null) {
     throw new Error('Request body must be a JSON object.');
@@ -833,9 +836,12 @@ async function localStudioCommand(options: LocalStudioOptions): Promise<void> {
     awsEmulator?: string;
     caBundle?: string;
     watch?: boolean;
+    studioHost: string;
   } = {
     cliEntry,
     bus,
+    // The serve manager signs for a SigV4-gated child only while the studio server binds loopback.
+    studioHost: STUDIO_HOST,
     cwd: process.cwd(),
     ...(appCmd ? { app: appCmd } : {}),
     ...(assemblyDir ? { assemblyDir } : {}),
@@ -862,6 +868,7 @@ async function localStudioCommand(options: LocalStudioOptions): Promise<void> {
   const reclassifyToken = { current: 0 };
 
   const server = await startStudioServer({
+    host: STUDIO_HOST,
     port,
     bus,
     targetGroups: initialGroups,

@@ -1003,3 +1003,42 @@ describe('startStudioServer — session config (issue #301 slice 3)', () => {
     expect(res.status).toBe(501);
   });
 });
+
+describe('studio server — Host and Origin checks (DNS rebinding, cross-site requests)', () => {
+  let srv: RunningStudioServer | undefined;
+
+  it('answers a non-loopback Host 403 on reads and writes, and never runs the request', async () => {
+    let runs = 0;
+    srv = await boot({ onRun: async () => ((runs += 1), { ok: true }) });
+    const host = { host: 'attacker.example' };
+    expect((await http(`${srv.url}/api/targets`, { headers: host })).status).toBe(403);
+    expect((await http(`${srv.url}/api/run`, { method: 'POST', body: '{}', headers: host })).status).toBe(403);
+    expect(runs).toBe(0);
+  });
+
+  it('answers a cross-origin state-changing request 403, and serves one from its own page', async () => {
+    const seen: unknown[] = [];
+    srv = await boot({
+      onServeRequest: async (b) => {
+        seen.push(b);
+        return { ok: true };
+      },
+    });
+    const body = JSON.stringify({ targetId: 'X', method: 'GET' });
+    const cross = await http(`${srv.url}/api/request`, {
+      method: 'POST',
+      body,
+      headers: { origin: 'http://attacker.example' },
+    });
+    expect(cross.status).toBe(403);
+    const nullOrigin = await http(`${srv.url}/api/request`, { method: 'POST', body, headers: { origin: 'null' } });
+    expect(nullOrigin.status).toBe(403);
+    expect(seen).toEqual([]);
+    const own = new URL(srv.url).host;
+    const same = await http(`${srv.url}/api/request`, { method: 'POST', body, headers: { origin: `http://${own}` } });
+    expect(same.status).not.toBe(403);
+    const none = await http(`${srv.url}/api/request`, { method: 'POST', body });
+    expect(none.status).not.toBe(403);
+    expect(seen).toHaveLength(2);
+  });
+});

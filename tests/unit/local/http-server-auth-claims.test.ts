@@ -609,6 +609,41 @@ describe('authorizer fields AWS evaluates (policy Deny, identity sources, token 
     warn.mockRestore();
   });
 
+  for (const apiVersion of ['v1', 'v2'] as const) {
+    it(`${apiVersion}: an Allow that echoes event.methodArn serves encoded and trailing-slash paths`, async () => {
+      invokeRieMock.mockImplementation(async (_h, _p, event) => {
+        const e = event as { type?: string; methodArn?: string; routeArn?: string };
+        if (e.type === 'TOKEN' || e.type === 'REQUEST') {
+          return {
+            raw: '',
+            payload: {
+              principalId: 'u',
+              policyDocument: {
+                Statement: [
+                  { Effect: 'Allow', Action: 'execute-api:Invoke', Resource: e.methodArn ?? e.routeArn },
+                ],
+              },
+            },
+          };
+        }
+        return { raw: '', payload: { statusCode: 200, body: 'ok' } };
+      });
+      const auth: LambdaRequestAuthorizer = {
+        kind: 'lambda-request',
+        logicalId: `Echo${apiVersion}`,
+        lambdaLogicalId: 'AuthFn',
+        identitySources: [{ kind: 'header', name: 'authorization' }],
+        resultTtlSeconds: 0,
+        apiVersion,
+        declaredAt: 'S/Method',
+      };
+      srv = await serve([route('/{proxy+}', auth, apiVersion)]);
+      for (const path of ['/items/hello%20world', '/users/john%40example.com', '/items/caf%C3%A9', '/admin/']) {
+        expect([path, (await get(srv.url(path), 't')).status]).toEqual([path, 200]);
+      }
+    });
+  }
+
   it('REST v1: an empty path segment answers 403 Missing Authentication Token without invoking', async () => {
     invokeRieMock.mockImplementation(async () => ({ raw: '', payload: { statusCode: 200, body: 'ok' } }));
     srv = await serve([route('/{proxy+}', COGNITO)]);

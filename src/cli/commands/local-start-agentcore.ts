@@ -376,8 +376,7 @@ async function serveAgentCore(
   }
   const inboundChecked =
     inboundSigV4 || (resolved.jwtAuthorizer !== undefined && options.verifyAuth !== false);
-  const exposure = containerHostExposureWarning(options.containerHost, inboundChecked);
-  if (exposure) logger.warn(exposure);
+  assertContainerHostKeepsAuth(options.containerHost, inboundChecked);
   if (authPlan.authCheck && resolved.jwtAuthorizer) {
     logger.info(
       `Inbound JWT: each request verified per-request against ${resolved.jwtAuthorizer.discoveryUrl}` +
@@ -874,14 +873,17 @@ export function planInboundSigV4Gate(
   return region !== undefined ? { region } : {};
 }
 
-export function containerHostExposureWarning(
-  containerHost: string,
-  inboundChecked: boolean
-): string | undefined {
-  if (!inboundChecked || isLoopbackHostname(containerHost)) return undefined;
-  return (
+/**
+ * The agent container publishes its port on `--container-host`; anywhere but loopback that port
+ * answers without the inbound auth check this serve applies, so refuse rather than expose it.
+ */
+export function assertContainerHostKeepsAuth(containerHost: string, inboundChecked: boolean): void {
+  if (!inboundChecked || isLoopbackHostname(containerHost)) return;
+  throw new CdkLocalError(
     `--container-host ${displayIdent(containerHost)} is not a loopback address: the agent ` +
-    `container's published port is reachable there directly, bypassing the inbound auth check ` +
-    `this serve applies on its own port.`
+      `container's published port would answer there without the inbound auth check this serve ` +
+      `applies. Use a loopback --container-host, or pass --no-verify-auth to serve the runtime ` +
+      `without the check.`,
+    'LOCAL_START_AGENTCORE_CONTAINER_HOST_EXPOSED'
   );
 }

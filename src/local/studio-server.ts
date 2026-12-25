@@ -1,3 +1,4 @@
+import { isLoopbackHostHeader } from '../utils/loopback-host.js';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
@@ -218,6 +219,19 @@ function handleRequest(
 ): void {
   const url = req.url ?? '/';
   const path = url.split('?')[0];
+
+  // A DNS-rebound page reaches this loopback port under its own name, and a cross-site page can
+  // POST to it: studio relays (and signs) as the local identity, so refuse both.
+  if (!isLoopbackHostHeader(req.headers.host)) {
+    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('studio answers only a loopback Host.\n');
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !sameLoopbackOrigin(req)) {
+    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('studio accepts a request that changes state only from its own page.\n');
+    return;
+  }
 
   if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -450,4 +464,16 @@ function listenWithBump(
     };
     tryListen(port);
   });
+}
+
+/** No `Origin` (a non-browser client), or the studio page's own loopback origin. */
+function sameLoopbackOrigin(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  try {
+    const o = new URL(origin);
+    return o.host === req.headers.host && isLoopbackHostHeader(o.host);
+  } catch {
+    return false;
+  }
 }

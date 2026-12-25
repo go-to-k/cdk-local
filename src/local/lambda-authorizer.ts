@@ -322,6 +322,11 @@ export interface PolicyEvaluationOptions {
   apiIdKnown?: boolean;
   /** Called when a Deny's NotResource names a specific api id cdk-local cannot compare. */
   onUnresolvedApiId?: () => void;
+  /**
+   * Further method ARNs a Deny is also checked against (other spellings of the request path). An
+   * Allow is matched against `methodArn` alone: the ARN the authorizer Lambda was handed.
+   */
+  denyArns?: readonly string[];
 }
 
 export function evaluatePolicyStatements(
@@ -340,11 +345,16 @@ export function evaluatePolicyStatements(
     const action = matchElement(s, 'Action', 'NotAction', isDeny, (p) =>
       actionPatternMatch(p, INVOKE_ACTION)
     );
-    const resource = matchElement(s, 'Resource', 'NotResource', isDeny, (p, role) =>
-      resourcePatternMatch(p, methodArn, role, opts)
-    );
-    if (action === undefined || resource === undefined) return false;
-    if (!action || !resource) continue;
+    const arns = isDeny ? [methodArn, ...(opts.denyArns ?? [])] : [methodArn];
+    let applies = false;
+    for (const arn of arns) {
+      const resource = matchElement(s, 'Resource', 'NotResource', isDeny, (p, role) =>
+        resourcePatternMatch(p, arn, role, opts)
+      );
+      if (action === undefined || resource === undefined) return false;
+      if (action && resource) applies = true;
+    }
+    if (!applies) continue;
     if (isDeny) denied = true;
     else if (s['Condition'] === undefined) allowed = true;
   }
