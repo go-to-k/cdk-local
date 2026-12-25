@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { promisify } from 'node:util';
 import { getDockerCmd, warnFinchArgvExposure } from '../utils/docker-cmd.js';
+import { dockerImageOperand } from '../utils/docker-image-operand.js';
 import { getLogger } from '../utils/logger.js';
 import {
   DockerRunnerError,
@@ -379,7 +380,7 @@ async function startSidecar(args: {
   if (sidecarCollisions.length > 0) {
     logger.warn(describeRefusedSensitiveEnvKeys('Metadata sidecar', sidecarCollisions));
   }
-  sidecarArgs.push(image);
+  sidecarArgs.push(dockerImageOperand(image));
   warnFinchArgvExposure(Object.keys(sidecarPassthroughEnv));
 
   logger.info(`Starting ECS local-container-endpoints sidecar at ${sidecarIp}...`);

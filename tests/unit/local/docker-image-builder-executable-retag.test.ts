@@ -108,7 +108,7 @@ describe('docker-image-builder: executable source re-tag', () => {
   });
 
   it('renders a forging actualTag as one JSON literal and escapes the stderr (#761)', async () => {
-    mockBuildDockerImage.mockResolvedValueOnce("img' x\u001b[2Kforged");
+    mockBuildDockerImage.mockResolvedValueOnce("img'forged");
     mockRunDocker.mockImplementationOnce(async () => {
       throw Object.assign(new Error('tag failed'), { stderr: 'denied\u001b[2K\rINFO ok' });
     });
@@ -117,8 +117,18 @@ describe('docker-image-builder: executable source re-tag', () => {
         architecture: 'x86_64',
       })
     ).rejects.toThrow(
-      /re-tagging "img' x \[2Kforged" → cdkl-invoke-[0-9a-f]+: denied\\u001b\[2K\\u000dINFO ok$/
+      /re-tagging "img'forged" → cdkl-invoke-[0-9a-f]+: denied\\u001b\[2K\\u000dINFO ok$/
     );
+  });
+
+  it('refuses an actualTag docker would not read as one image operand, before docker tag', async () => {
+    mockBuildDockerImage.mockResolvedValueOnce("img' x\u001b[2Kforged");
+    await expect(
+      buildContainerImage({ source: { executable: ['./build.sh'] } }, '/cdk.out', {
+        architecture: 'x86_64',
+      })
+    ).rejects.toThrow(/^A container has the image reference "img' x \[2Kforged", which is not a valid/);
+    expect(mockRunDocker.mock.calls.some((c) => (c[0] as string[])[0] === 'tag')).toBe(false);
   });
 
   it('prints a plain actualTag bare and a plain stderr unchanged (#761)', async () => {

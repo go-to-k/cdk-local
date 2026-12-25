@@ -141,6 +141,11 @@ CLIs print one value alike); a path, URL or ARN through `displayUntrustedValue`
 literal — so a line another module PARSES (studio's ECS publish banner) must
 accept both forms (#761).
 
+**An image in a docker argv goes through `dockerImageOperand`**
+(`docker-image-operand.ts`): docker reads a bare positional led by `-` as an
+option. A new `run` / `pull` / `create` / `tag` / `image inspect` / `image rm` argv calls it
+on the image and is added to `tests/unit/local/docker-image-operand-fence.test.ts`.
+
 **aws-proxy — two seams, both mandatory.** Neither the AWS SDK nor the global
 `fetch` reads `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`.
 

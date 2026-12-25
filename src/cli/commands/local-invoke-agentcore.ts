@@ -39,6 +39,7 @@ import {
 } from '../../utils/role-arn.js';
 import { emulateRoleAfterDeniedAssume } from '../../utils/role-permission-emulation.js';
 import { getDockerCmd } from '../../utils/docker-cmd.js';
+import { dockerImageOperand } from '../../utils/docker-image-operand.js';
 import { CdkLocalError, withErrorHandling } from '../../utils/error-handler.js';
 import { listTargets } from '../../local/target-lister.js';
 import { resolveSingleTarget } from '../../local/target-picker.js';
@@ -882,6 +883,8 @@ export async function resolveAgentCoreImage(
     }
   }
 
+  // After the manifest match: an unsubstituted fromAsset URI (`${AWS::AccountId}...`) builds locally.
+  dockerImageOperand(containerUri, `AgentCore Runtime ${displayIdent(resolved.logicalId)}`);
   if (parseEcrUri(containerUri)) {
     logger.info(`Pulling agent image from ECR: ${containerUri}`);
     return pullEcrImage(containerUri, {
