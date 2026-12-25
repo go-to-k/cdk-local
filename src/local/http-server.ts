@@ -43,6 +43,7 @@ import {
   evaluateCachedLambdaPolicy,
   invokeRequestAuthorizer,
   invokeTokenAuthorizer,
+  warnPolicyConditionOnce,
 } from './lambda-authorizer.js';
 import {
   type JwksCache,
@@ -692,6 +693,7 @@ async function runAuthorizerPass(
         stripHash(result)
       );
     }
+    warnPolicyConditionOnce(authorizer.logicalId, result.policy);
     return shapeOutcome(stripHash(result));
   }
 
@@ -724,6 +726,7 @@ async function runAuthorizerPass(
         stripHash(result)
       );
     }
+    warnPolicyConditionOnce(authorizer.logicalId, result.policy);
     return shapeOutcome(stripHash(result));
   }
 

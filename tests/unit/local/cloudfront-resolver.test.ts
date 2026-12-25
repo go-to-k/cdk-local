@@ -1073,3 +1073,63 @@ describe('resolveCloudFrontDistribution — restricted viewer access', () => {
     expect(resolved.behaviors[0]!.restrictedViewerAccess).toBeUndefined();
   });
 });
+
+describe('resolveCloudFrontDistribution — AWS_IAM Function URL origin', () => {
+  function iamTemplate(oac: 'none' | 'always' | 'no-override' | 'never' | 'imported'): CloudFormationTemplate {
+    const t = functionUrlDistributionTemplate();
+    const res = t.Resources as Record<string, { Type: string; Properties: Record<string, unknown> }>;
+    res['HandlerUrl']!.Properties['AuthType'] = 'AWS_IAM';
+    const origin = (
+      (res['Dist']!.Properties['DistributionConfig'] as Record<string, unknown>)['Origins'] as Record<
+        string,
+        unknown
+      >[]
+    )[0]!;
+    if (oac === 'imported') origin['OriginAccessControlId'] = 'E2ABCDEF123456';
+    else if (oac !== 'none') {
+      res['Oac'] = {
+        Type: 'AWS::CloudFront::OriginAccessControl',
+        Properties: {
+          OriginAccessControlConfig: {
+            Name: 'oac',
+            OriginAccessControlOriginType: 'lambda',
+            SigningBehavior: oac,
+            SigningProtocol: 'sigv4',
+          },
+        },
+      };
+      origin['OriginAccessControlId'] = { 'Fn::GetAtt': ['Oac', 'Id'] };
+    }
+    return t;
+  }
+  const iamAuthOf = (oac: Parameters<typeof iamTemplate>[0]): unknown => {
+    const origin = resolveCloudFrontDistribution({
+      stack: buildStack(iamTemplate(oac)),
+      logicalId: 'Dist',
+    }).origins.get('lambda');
+    return origin?.kind === 'lambda-url' ? origin.iamAuth : 'not-lambda-url';
+  };
+
+  it.each([
+    ['no OAC', 'none', 'deny'],
+    ['an OAC that never signs', 'never', 'deny'],
+    ['a no-override OAC', 'no-override', 'oac-no-override'],
+    ['an imported OAC whose signing is unknown', 'imported', 'oac-no-override'],
+    ['an OAC that always signs', 'always', undefined],
+  ] as const)('%s → %s', (_name, oac, expected) => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    expect(iamAuthOf(oac)).toBe(expected);
+    const lines = warn.mock.calls.map((c) => String(c[0])).join('\n');
+    if (expected === undefined) expect(lines).not.toContain('AuthType AWS_IAM');
+    else expect(lines).toContain('Origin lambda: Function URL HandlerUrl has AuthType AWS_IAM');
+    warn.mockRestore();
+  });
+
+  it('leaves an AuthType NONE origin unrestricted', () => {
+    const origin = resolveCloudFrontDistribution({
+      stack: buildStack(functionUrlDistributionTemplate()),
+      logicalId: 'Dist',
+    }).origins.get('lambda');
+    expect(origin?.kind === 'lambda-url' && origin.iamAuth).toBeFalsy();
+  });
+});

@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vite-plus/test';
+import { getLogger } from '../../../src/utils/logger.js';
 import {
   actionMatches,
+  policyHasCondition,
+  warnPolicyConditionOnce,
   computeRequestIdentityHash,
   evaluateCachedLambdaPolicy,
   invokeRequestAuthorizer,
@@ -58,6 +61,18 @@ const CASES: ReadonlyArray<[string, Stmt[], string, boolean]> = [
   ['an empty Action list never authorizes', [allow('*', [])], GET_ITEMS, false],
   ['a non-string Resource entry never matches', [allow([42])], GET_ITEMS, false],
   ['no statements is an implicit deny', [], GET_ITEMS, false],
+  ['an Allow carrying a Condition never grants', [{ ...allow('*'), Condition: { StringEquals: { 'aws:SourceIp': '10.0.0.1' } } }], GET_ITEMS, false],
+  ['an Allow carrying a Condition next to a plain Allow: the plain one grants', [{ ...allow('*'), Condition: { StringEquals: { 'aws:SourceIp': '10.0.0.1' } } }, allow('*')], GET_ITEMS, true],
+  ['a Deny carrying a Condition always denies', [allow('*'), { ...deny('*'), Condition: { StringEquals: { 'aws:SourceIp': '10.0.0.1' } } }], GET_ITEMS, false],
+  ['a Deny carrying a Condition still needs its Resource to match', [allow('*'), { ...deny(DELETE_ADMIN), Condition: { StringEquals: { 'aws:SourceIp': '10.0.0.1' } } }], GET_ITEMS, true],
+  ['a short ARN pattern in an Allow never grants', [allow('arn:aws:execute-api:*')], GET_ITEMS, false],
+  ['a short ARN pattern in a Deny denies', [allow('*'), deny('arn:aws:execute-api:*')], GET_ITEMS, false],
+  ['a pattern not starting with arn: never grants', [allow('aws:execute-api:local:123456789012:local/*/*/*:x')], GET_ITEMS, false],
+  ['a full six-segment wildcard ARN grants', [allow('arn:*:*:*:*:*')], GET_ITEMS, true],
+  ['a malformed NotResource in an Allow never grants', [{ Effect: 'Allow', Action: INVOKE, NotResource: 'arn:x' }], GET_ITEMS, false],
+  ['a malformed NotResource in a Deny denies', [allow('*'), { Effect: 'Deny', Action: INVOKE, NotResource: 'arn:x' }], GET_ITEMS, false],
+  ['an action without a service prefix in an Allow never grants', [allow('*', 'Invoke')], GET_ITEMS, false],
+  ['an action without a service prefix in a Deny denies', [allow('*'), deny('*', 'Invoke')], GET_ITEMS, false],
 ];
 
 describe('Lambda authorizer policy evaluation (explicit deny > allow > implicit deny)', () => {
@@ -261,5 +276,20 @@ describe('REQUEST authorizer cache key with an unresolvable context source', () 
       req
     );
     expect(out.identityHash).toBe('10.0.0.1');
+  });
+});
+
+describe('warnPolicyConditionOnce', () => {
+  it('warns once per authorizer, naming it, only for a policy with a Condition', () => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    const withCondition = { Statement: [{ ...allow('*'), Condition: { Bool: { x: 'true' } } }] };
+    expect(policyHasCondition({ Statement: [allow('*')] })).toBe(false);
+    warnPolicyConditionOnce('CondAuthA', { Statement: [allow('*')] });
+    expect(warn).not.toHaveBeenCalled();
+    warnPolicyConditionOnce('CondAuthA', withCondition);
+    warnPolicyConditionOnce('CondAuthA', withCondition);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toContain('CondAuthA');
+    warn.mockRestore();
   });
 });

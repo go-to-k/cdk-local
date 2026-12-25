@@ -508,11 +508,11 @@ describe('resourceMatches', () => {
       resourceMatches('arn:aws:execute-api:*:123456789012:local/prod/GET/items/42', arn)
     ).toBe(true);
   });
-  it('** crosses / and : boundaries (cdk-local extension)', () => {
+  it('** spans / inside the resource part only', () => {
     expect(
       resourceMatches('arn:aws:execute-api:local:123456789012:local/prod/**', arn)
     ).toBe(true);
-    expect(resourceMatches('arn:**', arn)).toBe(true);
+    expect(resourceMatches('arn:**', arn)).toBe(false);
   });
   it('? matches a single character within a segment', () => {
     expect(resourceMatches('arn:aws:execute-api:local:123456789012:local/prod/?ET/items/42', arn)).toBe(

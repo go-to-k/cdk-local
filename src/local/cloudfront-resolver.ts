@@ -82,6 +82,11 @@ export type ResolvedOrigin =
       originId: string;
       functionLogicalId: string;
       functionUrlLogicalId: string;
+      /**
+       * `AuthType: AWS_IAM` on the Function URL: `deny` (no OAC signs for CloudFront, so Lambda
+       * answers 403) or `oac-no-override` (OAC signs only a request without `Authorization`).
+       */
+      iamAuth?: 'deny' | 'oac-no-override';
     }
   | {
       kind: 'web-function';
@@ -622,7 +627,53 @@ function resolveLambdaUrlOrigin(
   if (!functionLogicalId) return undefined;
   const fnResource = (template.Resources ?? {})[functionLogicalId];
   if (!fnResource || fnResource.Type !== LAMBDA_FUNCTION_TYPE) return undefined;
-  return { kind: 'lambda-url', originId, functionLogicalId, functionUrlLogicalId: urlLogicalId };
+  const resolved: Extract<ResolvedOrigin, { kind: 'lambda-url' }> = {
+    kind: 'lambda-url',
+    originId,
+    functionLogicalId,
+    functionUrlLogicalId: urlLogicalId,
+  };
+  if ((urlResource.Properties ?? {})['AuthType'] === 'AWS_IAM') {
+    const signing = originOacSigning(origin, template);
+    if (signing === 'never') {
+      resolved.iamAuth = 'deny';
+      getLogger().warn(
+        `Origin ${displayIdent(originId)}: Function URL ${displayIdent(urlLogicalId)} has AuthType AWS_IAM and no Origin Access Control signs CloudFront's request to it, so cdk-local answers every request to this origin 403, as Lambda does.`
+      );
+    } else if (signing !== 'always') {
+      resolved.iamAuth = 'oac-no-override';
+      getLogger().warn(
+        `Origin ${displayIdent(originId)}: Function URL ${displayIdent(urlLogicalId)} has AuthType AWS_IAM behind an Origin Access Control that may forward a viewer's own Authorization header unsigned; cdk-local cannot verify that signature, so it answers 403 to any request to this origin that carries Authorization.`
+      );
+    }
+  }
+  return resolved;
+}
+
+/** What CloudFront does to the origin request: `unknown` is an OAC whose config is not in the template. */
+function originOacSigning(
+  origin: Record<string, unknown>,
+  template: CloudFormationTemplate
+): 'always' | 'no-override' | 'never' | 'unknown' {
+  const ref = origin['OriginAccessControlId'];
+  if (ref === undefined || ref === '') return 'never';
+  const id = refOrGetAttLogicalId(ref);
+  const oac = id ? template.Resources?.[id] : undefined;
+  if (!oac || oac.Type !== 'AWS::CloudFront::OriginAccessControl') return 'unknown';
+  const cfg = (oac.Properties ?? {})['OriginAccessControlConfig'];
+  const behavior =
+    cfg && typeof cfg === 'object'
+      ? (cfg as Record<string, unknown>)['SigningBehavior']
+      : undefined;
+  if (behavior === 'always' || behavior === 'no-override' || behavior === 'never') return behavior;
+  return 'unknown';
+}
+
+function refOrGetAttLogicalId(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const ref = (value as Record<string, unknown>)['Ref'];
+  if (typeof ref === 'string') return ref;
+  return getAttLogicalId(value);
 }
 
 export function pickWebFunctionEndpointLogicalIdFromOrigin(

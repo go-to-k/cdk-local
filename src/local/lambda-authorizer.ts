@@ -1,3 +1,5 @@
+import { getLogger } from '../utils/logger.js';
+import { displayIdent } from '../utils/ident-display.js';
 import { invokeRie } from './rie-client.js';
 import type { ContainerPool } from './container-pool.js';
 import type { CachedAuthorizerResult } from './authorizer-cache.js';
@@ -311,7 +313,9 @@ const INVOKE_ACTION = 'execute-api:Invoke';
 /**
  * IAM evaluation over the statements: an explicit Deny wins, then an Allow, else implicit deny. A
  * statement applies when both its Action (or NotAction) and its Resource (or NotResource) match.
- * A malformed statement makes AWS reject the whole policy, so it denies here too.
+ * A malformed statement makes AWS reject the whole policy, so it denies here too. What cdk-local
+ * cannot evaluate (a `Condition`, a malformed pattern) is read the way that denies: an Allow does
+ * not apply, a Deny does.
  */
 export function evaluatePolicyStatements(stmts: readonly unknown[], methodArn: string): boolean {
   let allowed = false;
@@ -321,24 +325,54 @@ export function evaluatePolicyStatements(stmts: readonly unknown[], methodArn: s
     const s = stmt as Record<string, unknown>;
     const effect = s['Effect'];
     if (effect !== 'Allow' && effect !== 'Deny') return false;
-    const action = matchElement(s, 'Action', 'NotAction', (p) => actionMatches(p, INVOKE_ACTION));
-    const resource = matchElement(s, 'Resource', 'NotResource', (p) =>
-      resourceMatches(p, methodArn)
+    const isDeny = effect === 'Deny';
+    const action = matchElement(s, 'Action', 'NotAction', isDeny, (p) =>
+      actionPatternMatch(p, INVOKE_ACTION)
+    );
+    const resource = matchElement(s, 'Resource', 'NotResource', isDeny, (p) =>
+      resourcePatternMatch(p, methodArn)
     );
     if (action === undefined || resource === undefined) return false;
     if (!action || !resource) continue;
-    if (effect === 'Deny') denied = true;
-    else allowed = true;
+    if (isDeny) denied = true;
+    else if (s['Condition'] === undefined) allowed = true;
   }
   return allowed && !denied;
 }
 
-/** `undefined` when the pair is malformed: neither or both keys set, or a non-string entry. */
+/** True when a statement carries a `Condition`, which cdk-local never evaluates. */
+export function policyHasCondition(policy: unknown): boolean {
+  if (!policy || typeof policy !== 'object') return false;
+  const stmts = (policy as Record<string, unknown>)['Statement'];
+  return (
+    Array.isArray(stmts) &&
+    stmts.some(
+      (st) =>
+        !!st && typeof st === 'object' && (st as Record<string, unknown>)['Condition'] !== undefined
+    )
+  );
+}
+
+const conditionWarned = new Set<string>();
+
+export function warnPolicyConditionOnce(authorizerLogicalId: string, policy: unknown): void {
+  if (conditionWarned.has(authorizerLogicalId) || !policyHasCondition(policy)) return;
+  conditionWarned.add(authorizerLogicalId);
+  getLogger().warn(
+    `Lambda authorizer ${displayIdent(authorizerLogicalId)} returned a policy with a Condition. cdk-local does not evaluate IAM conditions: an Allow carrying one never grants, and a Deny carrying one always denies.`
+  );
+}
+
+/**
+ * `undefined` when the pair is malformed: neither or both keys set, an empty list, or a
+ * non-string entry. A pattern `test` cannot read counts as matching for a Deny, not for an Allow.
+ */
 function matchElement(
   s: Record<string, unknown>,
   key: string,
   notKey: string,
-  test: (pattern: string) => boolean
+  isDeny: boolean,
+  test: (pattern: string) => boolean | undefined
 ): boolean | undefined {
   const hasKey = s[key] !== undefined;
   if (hasKey === (s[notKey] !== undefined)) return undefined;
@@ -347,30 +381,36 @@ function matchElement(
   if (!Array.isArray(list) || list.length === 0 || !list.every((e) => typeof e === 'string')) {
     return undefined;
   }
-  const hit = (list as string[]).some(test);
+  const unreadable = hasKey ? isDeny : !isDeny;
+  const hit = (list as string[]).some((p) => test(p) ?? unreadable);
   return hasKey ? hit : !hit;
 }
 
 /** IAM action names compare case-insensitively; `*` and `?` are wildcards. */
 export function actionMatches(pattern: string, action: string): boolean {
+  return actionPatternMatch(pattern, action) === true;
+}
+
+function actionPatternMatch(pattern: string, action: string): boolean | undefined {
+  if (pattern === '*') return true;
+  if (!pattern.includes(':')) return undefined;
   return globToRegExp(pattern, 'i').test(action);
 }
 
-/**
- * IAM ARN match: the first five `:` split the ARN into six segments, and a wildcard never crosses
- * one of those; within a segment `*` matches any run (including `/`) and `?` one character. A
- * pattern with fewer segments lets its last segment cover the rest of the ARN.
- */
 export function resourceMatches(pattern: string, methodArn: string): boolean {
-  if (pattern === methodArn || pattern === '*') return true;
+  return resourcePatternMatch(pattern, methodArn) === true;
+}
+
+/**
+ * IAM ARN match: `*` alone, or a full six-segment ARN whose first five `:` split it into segments a
+ * wildcard never crosses; in the resource part `*` spans `/`. `undefined` for any other pattern.
+ */
+function resourcePatternMatch(pattern: string, methodArn: string): boolean | undefined {
+  if (pattern === '*') return true;
   const p = splitArnSegments(pattern);
+  if (p.length !== 6 || p[0] !== 'arn') return undefined;
   const a = splitArnSegments(methodArn);
-  if (p.length > a.length) return false;
-  for (let i = 0; i < p.length; i++) {
-    const target = i === p.length - 1 ? a.slice(i).join(':') : a[i]!;
-    if (!globToRegExp(p[i]!, '').test(target)) return false;
-  }
-  return true;
+  return p.every((seg, i) => globToRegExp(seg, '').test(a[i] ?? ''));
 }
 
 function splitArnSegments(arn: string): string[] {

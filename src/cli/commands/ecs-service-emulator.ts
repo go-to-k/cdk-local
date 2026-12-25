@@ -161,6 +161,7 @@ import {
 import {
   pendingAuthGuardStackNames,
   resolveFrontDoorAuthGuardIntrinsics,
+  describeUnvalidatedSessionCookieGuards,
   type AuthGuardStateContext,
   type FrontDoorAuthGuard,
 } from '../../local/elb-front-door-resolver.js';
@@ -517,6 +518,11 @@ export async function runEcsServiceEmulator(
       frontDoor && options.verifyAuth !== false
         ? await resolveFrontDoorPlanAuthGuards(frontDoor, stacks, options, extraStateProviders)
         : frontDoor;
+    if (resolvedFrontDoor && options.verifyAuth !== false) {
+      for (const w of describeUnvalidatedSessionCookieGuards(resolvedFrontDoor.listeners)) {
+        logger.warn(w);
+      }
+    }
     perTarget = boots.map((boot) => ({ boot, runState: createServiceRunState() }));
 
     // Select overrides before creating the sidecar, network or front-door, so a refused run

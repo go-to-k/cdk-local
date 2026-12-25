@@ -2279,8 +2279,16 @@ substitutes intrinsic env values against a deployed stack, and
 `--assume-role [arn]` injects the deployed execution role's STS credentials
 (see the options table). Without a state-source flag the dev shell's
 credentials are forwarded and intrinsic env values are dropped (warn-per-key),
-matching `cdkl invoke`. `AWS_IAM` auth on the Function URL is not enforced
-locally and response streaming is invoked buffered. A cache behavior with restricted viewer
+matching `cdkl invoke`. A Function URL with `AuthType: AWS_IAM` is served only
+the way CloudFront can reach it: with no Origin Access Control signing for it
+(none, or `SigningBehavior: never`) every request to that origin answers `403`
+`{"Message":"Forbidden"}`, as Lambda does; behind a `no-override` or imported
+OAC a request that carries its own `Authorization` answers `403` (cdk-local
+cannot verify that signature), and one without is served; behind an `always`
+OAC every request is served. Each restricted origin is warned at startup.
+Response streaming is invoked buffered. Without `--tls`, a behavior whose
+`ViewerProtocolPolicy` is `https-only` or `redirect-to-https` is warned at
+startup and served over plain HTTP. A cache behavior with restricted viewer
 access (`TrustedKeyGroups` / `TrustedSigners`) answers every request `403`
 with the `MissingKey` error body, before any function or origin runs: signed
 URLs and signed cookies are not verified locally, so such a behavior is denied

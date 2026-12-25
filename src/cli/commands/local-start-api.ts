@@ -764,6 +764,7 @@ async function serveStartApi(
       'mTLS enabled: client certificates required (chain check against --mtls-truststore at TLS handshake).'
     );
   }
+  if (!mtlsConfig) warnUnenforcedMutualTls(initialMaterial.stacks ?? []);
 
   const initialGroups = groupRoutesByServer(initialMaterial.routes);
   let nextPort = basePort;
@@ -1520,6 +1521,22 @@ function warnVpcConfigLambdas(
         );
       }
       break;
+    }
+  }
+}
+
+export function warnUnenforcedMutualTls(stacks: readonly StackInfo[]): void {
+  for (const stack of stacks) {
+    for (const [logicalId, resource] of Object.entries(stack.template.Resources ?? {})) {
+      if (
+        resource.Type !== 'AWS::ApiGateway::DomainName' &&
+        resource.Type !== 'AWS::ApiGatewayV2::DomainName'
+      )
+        continue;
+      if ((resource.Properties ?? {})['MutualTlsAuthentication'] === undefined) continue;
+      getLogger().warn(
+        `${displayStackName(`${stack.stackName}/${logicalId}`)} requires mutual TLS on its custom domain; ${getEmbedConfig().cliName} start-api serves without client certificates unless --mtls-truststore / --mtls-cert / --mtls-key are set.`
+      );
     }
   }
 }

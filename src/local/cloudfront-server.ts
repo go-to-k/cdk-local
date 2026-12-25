@@ -97,6 +97,15 @@ export async function startCloudFrontServer(
   };
 
   const scheme: 'http' | 'https' = options.tls ? 'https' : 'http';
+  if (!options.tls) {
+    for (const b of options.distribution.behaviors) {
+      if (b.viewerProtocolPolicy !== 'https-only' && b.viewerProtocolPolicy !== 'redirect-to-https')
+        continue;
+      getLogger().warn(
+        `Cache behavior ${displayIdent(b.pathPattern ?? 'default')} has ViewerProtocolPolicy ${displayIdent(b.viewerProtocolPolicy)}, which is not applied: this server speaks plain HTTP (pass --tls to serve HTTPS), and an HTTP request is served rather than redirected or refused.`
+      );
+    }
+  }
   const server: Server = options.tls
     ? createHttpsServer({ cert: options.tls.certPem, key: options.tls.keyPem }, handler)
     : createHttpServer(handler);
@@ -480,6 +489,16 @@ async function serveFromOrigin(
   if (!origin) return undefined;
 
   if (origin.kind === 'lambda-url') {
+    if (
+      origin.iamAuth === 'deny' ||
+      (origin.iamAuth === 'oac-no-override' && args.headers['authorization'] !== undefined)
+    ) {
+      return {
+        statusCode: 403,
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from('{"Message":"Forbidden"}'),
+      };
+    }
     const invoke = args.lambdaInvokers.get(origin.functionLogicalId);
     if (!invoke) return undefined;
     const result = await serveLambdaUrlOrigin({

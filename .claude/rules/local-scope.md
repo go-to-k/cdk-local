@@ -175,7 +175,7 @@ One distribution per invocation.
 - Path patterns route across `DefaultCacheBehavior` + `CacheBehaviors[]`; a
   viewer-request function returning a `statusCode` short-circuits.
 - `TrustedKeyGroups` / `TrustedSigners` behaviors answer EVERY request `403
-  MissingKey` (boot warn): signed URLs are not verified (fail closed).
+  MissingKey` (warned): signed URLs unverified, fail closed.
 - **ResponseHeadersPolicy CORS** per behavior: a matching `OPTIONS` preflight
   gets `204` + CORS headers without the origin; a real response gets them added
   LAST (`OriginOverride: false` NOT distinguished). Origin match is
@@ -183,9 +183,9 @@ One distribution per invocation.
   custom / remove headers apply to every viewer response (remove first, then
   `Override`-aware); `ServerTimingHeadersConfig` does not.
 - **Lambda Function URL origins** resolve `DomainName` -> `AWS::Lambda::Url` ->
-  the backing function in warm RIE (v2.0 event); a pure-S3
-  distribution needs no Docker. **AWS_IAM auth is NOT enforced; streaming is
-  buffered.**
+  the backing function in warm RIE (v2.0); a pure-S3
+  distribution needs no Docker. **AWS_IAM: 403 unless an OAC signs (as Lambda);
+  streaming buffered.**
 - **Web Function endpoint origins** (`GetAtt[<endpoint>, DomainName]`) run the
   endpoint's pick via the shared `WebFunctionServe` and get the origin request
   (502 unreachable, 504 past `OriginReadTimeout`). OAC signing and `AuthType`

@@ -1395,6 +1395,10 @@ the same tier; cdk-local uses literal-segment count as a heuristic).
 | `--mtls-cert <path>` | unset | PEM-encoded server certificate for mutual TLS. Self-signed is fine for local dev. Must be set together with `--mtls-truststore` + `--mtls-key`. |
 | `--mtls-key <path>` | unset | PEM-encoded server private key matching `--mtls-cert`. Must be set together with `--mtls-truststore` + `--mtls-cert`. |
 
+Without these flags, a custom domain in the template that declares
+`MutualTlsAuthentication` is warned at startup: its routes are served without
+client certificates.
+
 **Container `AWS_REGION`**: a Lambda container gets `AWS_REGION` and
 `AWS_DEFAULT_REGION` from the first of `--region`, the shell's `AWS_REGION`,
 `AWS_DEFAULT_REGION`, `--stack-region` or the stack's `env.region` (read from
@@ -1633,10 +1637,15 @@ route:
   evaluated as IAM evaluates it: a statement applies only when its `Action`
   (or `NotAction`) matches `execute-api:Invoke` and its `Resource` (or
   `NotResource`) matches the request's methodArn; an applying `Deny` wins
-  over any `Allow`, and no applying `Allow` is a deny. Wildcards follow IAM:
-  `*` / `?` never cross the ARN's first five `:` separators, and inside the
-  resource part `*` spans `/` (so `.../prod/*` covers every method and
-  path). A malformed statement (no `Effect` of exactly `Allow` / `Deny`, no
+  over any `Allow`, and no applying `Allow` is a deny. A `Resource` is `*` or a
+  full six-segment ARN; `*` / `?` never cross its first five `:` separators,
+  and inside the resource part `*` spans `/` (so `.../prod/*` covers every
+  method and path). What cdk-local cannot evaluate is read the way that
+  denies: a `Condition` is never evaluated, so an `Allow` carrying one never
+  grants and a `Deny` carrying one always applies (warned once per
+  authorizer, the first time such a policy comes back); a shorter ARN pattern
+  or an action without a `service:` prefix never matches in an `Allow` and
+  always matches in a `Deny`. A malformed statement (no `Effect` of exactly `Allow` / `Deny`, no
   `Action` / `NotAction` or both, likewise for `Resource`, or a non-string
   entry) makes the whole policy deny, as the deployed API rejects such a
   policy. Cached results keep the

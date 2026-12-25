@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vite-plus/test';
 import {
+  describeUnvalidatedSessionCookieGuards,
   resolveAlbFrontDoor,
   isApplicationLoadBalancer,
   type FrontDoorEcsTarget,
@@ -2195,5 +2196,24 @@ describe('resolveAlbFrontDoor — listener MutualAuthentication', () => {
 
   it('says nothing for Mode off', () => {
     expect(resolveAlbFrontDoor(listenerWith({ Mode: 'off' }), ALB).warnings).toEqual([]);
+  });
+});
+
+describe('describeUnvalidatedSessionCookieGuards', () => {
+  const guard = (label: string, kind: 'authenticate-cognito' | 'authenticate-oidc') => ({
+    kind,
+    issuer: 'https://issuer.example.com',
+    sessionCookieName: 'AWSELBAuthSessionCookie',
+    label,
+  });
+  it('names each guarded listener / rule once, and nothing when no guard exists', () => {
+    const lines = describeUnvalidatedSessionCookieGuards([
+      { defaultAuthGuard: guard('L1 default', 'authenticate-oidc'), rules: [{ authGuard: guard('L1 default', 'authenticate-oidc') }, {}] },
+      { rules: [{ authGuard: guard('L2 rule 5', 'authenticate-cognito') }] },
+    ]);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^L1 default: authenticate-oidc admits/);
+    expect(lines[1]).toMatch(/^L2 rule 5: authenticate-cognito admits/);
+    expect(describeUnvalidatedSessionCookieGuards([{ rules: [{}] }])).toEqual([]);
   });
 });
