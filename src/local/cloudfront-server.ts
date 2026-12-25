@@ -6,6 +6,7 @@ import {
 } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { getLogger } from '../utils/logger.js';
+import { pathAuthVariants } from '../utils/path-variants.js';
 import { albPathPatternMatches } from './alb-path-matcher.js';
 import {
   buildViewerRequestEvent,
@@ -97,6 +98,15 @@ export async function startCloudFrontServer(
   };
 
   const scheme: 'http' | 'https' = options.tls ? 'https' : 'http';
+  if (!options.tls) {
+    for (const b of options.distribution.behaviors) {
+      if (b.viewerProtocolPolicy !== 'https-only' && b.viewerProtocolPolicy !== 'redirect-to-https')
+        continue;
+      getLogger().warn(
+        `Cache behavior ${displayIdent(b.pathPattern ?? 'default')} has ViewerProtocolPolicy ${displayIdent(b.viewerProtocolPolicy)}, which is not applied: this server speaks plain HTTP (pass --tls to serve HTTPS), and an HTTP request is served rather than redirected or refused.`
+      );
+    }
+  }
   const server: Server = options.tls
     ? createHttpsServer({ cert: options.tls.certPem, key: options.tls.keyPem }, handler)
     : createHttpServer(handler);
@@ -137,6 +147,18 @@ async function handleRequest(
   const behavior = matchBehavior(distribution.behaviors, uri);
   if (!behavior) {
     writePlain(res, 404, 'No cache behavior matched.\n');
+    return;
+  }
+
+  if (
+    behavior.restrictedViewerAccess ||
+    pathAuthVariants(uri).some(
+      (variant) => matchBehavior(distribution.behaviors, variant)?.restrictedViewerAccess
+    )
+  ) {
+    res.statusCode = 403;
+    res.setHeader('content-type', 'text/xml');
+    res.end(MISSING_KEY_BODY);
     return;
   }
 
@@ -473,6 +495,17 @@ async function serveFromOrigin(
   if (!origin) return undefined;
 
   if (origin.kind === 'lambda-url') {
+    if (
+      origin.iamAuth === 'deny' ||
+      (origin.iamAuth === 'oac-no-override' &&
+        Object.keys(args.headers).some((k) => k.toLowerCase() === 'authorization'))
+    ) {
+      return {
+        statusCode: 403,
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from('{"Message":"Forbidden"}'),
+      };
+    }
     const invoke = args.lambdaInvokers.get(origin.functionLogicalId);
     if (!invoke) return undefined;
     const result = await serveLambdaUrlOrigin({
@@ -497,6 +530,13 @@ async function serveFromOrigin(
   }
 
   if (origin.kind === 'web-function') {
+    if (origin.iamAuth === 'deny') {
+      return {
+        statusCode: 403,
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from('{"Message":"Forbidden"}'),
+      };
+    }
     const target = args.webFunctionOrigins.get(origin.endpointLogicalId);
     if (!target) return undefined;
     const result = await serveWebFunctionOrigin({
@@ -631,6 +671,10 @@ function cfHeadersToPlain(
   }
   return out;
 }
+
+const MISSING_KEY_BODY =
+  '<?xml version="1.0" encoding="UTF-8"?><Error><Code>MissingKey</Code>' +
+  '<Message>Missing Key-Pair-Id query parameter or cookie value</Message></Error>';
 
 function writePlain(res: ServerResponse, status: number, body: string): void {
   res.statusCode = status;

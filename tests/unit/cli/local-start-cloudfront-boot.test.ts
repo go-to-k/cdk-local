@@ -287,6 +287,13 @@ describe("host extra state providers reach the Lambda container env (go-to-k/cdk
     });
   });
 
+  it('buildLambdaBootOptions publishes origin containers on loopback whatever --host is', () => {
+    for (const host of ['0.0.0.0', '192.168.1.5', '127.0.0.1']) {
+      const boot = buildLambdaBootOptions({ host, port: '3000' } as never, undefined, undefined);
+      expect(boot.containerHost).toBe('127.0.0.1');
+    }
+  });
+
   it('buildLambdaBootOptions carries the registry the command hands both boot paths', () => {
     const options = { host: '127.0.0.1', pull: false, fromState: true } as never;
     const boot = buildLambdaBootOptions(options, undefined, providers);

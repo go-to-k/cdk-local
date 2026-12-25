@@ -182,6 +182,14 @@ describe('runEcsServiceEmulator resolves front-door auth guards before the front
     expect(warnText()).not.toMatch(/authenticate-cognito/);
   });
 
+  it('warns at boot that the guard admits an unvalidated session cookie', async () => {
+    const err = await boot(albStack(FIXED_RESPONSE), baseOptions());
+    expect(String(err)).toMatch(/boot stopped by the test/);
+    expect(warnText()).toMatch(
+      /authenticate-cognito admits a request carrying a AWSELBAuthSessionCookie session cookie without validating/
+    );
+  });
+
   it('fails a Lambda-only front-door boot on a state-source flag error before the front-door is built', async () => {
     // Pre-#1004 the same LocalStateSourceError surfaced from the Lambda
     // target's state load inside buildFrontDoor; the guard resolver now

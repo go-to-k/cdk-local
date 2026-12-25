@@ -5,6 +5,7 @@ import {
   readWebFunctionServiceConfig,
   webFunctionAssumeRole,
   webFunctionFidelityWarnings,
+  webFunctionIamGateWarning,
 } from '../../../src/local/web-function-service-config.js';
 import type { ResolvedWebFunction } from '../../../src/local/web-function-resolver.js';
 import type { StackInfo } from '../../../src/synthesis/assembly-reader.js';
@@ -191,10 +192,11 @@ describe('webFunctionFidelityWarnings', () => {
     ]);
   });
 
-  it('warns that a non-ApplicationManaged auth type is not enforced', () => {
-    expect(warn({}, homeEndpoint({ authType: 'AwsIam' }))).toEqual([
-      expect.stringMatching(/AuthType AwsIam; it is not enforced locally/),
-    ]);
+  it('leaves the auth type to the start-web-function gate (no fidelity warning)', () => {
+    expect(warn({}, homeEndpoint({ authType: 'IamAuth' }))).toEqual([]);
+    expect(webFunctionIamGateWarning({ logicalId: 'Ep', authType: 'IamAuth' })).toMatch(
+      /^Endpoint Ep has AuthType IamAuth, so Lambda authenticates every request with IAM/
+    );
   });
 
   it('does not count a weight-0 entry as a split', () => {

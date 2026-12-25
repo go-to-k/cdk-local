@@ -36,6 +36,8 @@ export interface DiscoveredRoute {
   /** The resource holding CORS/stage config; for Function URLs that is the AWS::Lambda::Url itself. */
   apiLogicalId?: string;
   apiStackName?: string;
+  /** The deployed API's physical id, when a state source supplied it. */
+  deployedApiId?: string;
   apiCdkPath?: string;
   stageVariables?: Record<string, string> | null;
   invokeMode?: 'BUFFERED' | 'RESPONSE_STREAM';

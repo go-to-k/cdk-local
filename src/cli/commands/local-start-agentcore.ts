@@ -49,12 +49,16 @@ import { waitForAgentCorePing, waitForAgentCoreHttpReady } from '../../local/age
 import { MCP_CONTAINER_PORT, MCP_PATH } from '../../local/agentcore-mcp-client.js';
 import { A2A_CONTAINER_PORT, A2A_PATH } from '../../local/agentcore-a2a-client.js';
 import {
+  AGENTCORE_SIGNING_SERVICE,
   startAgentCoreHttpServer,
   type AgentCoreServeRoute,
   type AgentCoreServeSignRequest,
   type RunningAgentCoreHttpServer,
 } from '../../local/agentcore-http-server.js';
 import { selectServeInboundAuth } from '../../local/agentcore-serve-auth.js';
+import { firstUsableRegion } from '../../local/dynamic-reference-resolver.js';
+import { inboundSigV4Line } from '../../local/studio-upstream-signer.js';
+import { isLoopbackHostname } from '../../utils/loopback-host.js';
 import { signAgentCoreInvocation } from '../../local/agentcore-sigv4-sign.js';
 import { createFileWatcher, type FileWatcher } from '../../local/file-watcher.js';
 import { createShutdownSignalHandler } from '../../utils/shutdown-signal.js';
@@ -357,6 +361,22 @@ async function serveAgentCore(
     stateProvider
   );
   const authPlan = selectServeInboundAuth(resolved, options, sigv4Context !== undefined);
+  const inboundGate = planInboundSigV4Gate(resolved, options);
+  const inboundSigV4 = inboundGate !== undefined;
+  const inboundRegion = inboundGate?.region;
+  if (inboundSigV4) {
+    logger.warn(
+      `Runtime ${displayIdent(resolved.logicalId)} declares no customJwtAuthorizer, so AgentCore ` +
+        `authenticates every inbound request with IAM (SigV4, service bedrock-agentcore): locally ` +
+        `a request reaches the agent only when it is signed with the AWS credentials cdk-local ` +
+        `resolves${inboundRegion !== undefined ? ` for ${inboundRegion}` : ''}; anything else ` +
+        `answers 403. IAM policies are not evaluated. Pass --no-verify-auth to serve unsigned ` +
+        `requests.`
+    );
+  }
+  const inboundChecked =
+    inboundSigV4 || (resolved.jwtAuthorizer !== undefined && options.verifyAuth !== false);
+  assertContainerHostKeepsAuth(options.containerHost, inboundChecked);
   if (authPlan.authCheck && resolved.jwtAuthorizer) {
     logger.info(
       `Inbound JWT: each request verified per-request against ${resolved.jwtAuthorizer.discoveryUrl}` +
@@ -448,6 +468,7 @@ async function serveAgentCore(
           }
         : undefined;
 
+    if (inboundSigV4) logger.info(inboundSigV4Line(AGENTCORE_SIGNING_SERVICE, inboundRegion));
     server = await startAgentCoreHttpServer({
       containerHost,
       containerPort: containerHostPort,
@@ -459,6 +480,9 @@ async function serveAgentCore(
       ...(authPlan.authCheck && { authCheck: authPlan.authCheck }),
       ...(signRequest && { signRequest }),
       ...(options.sessionId && { sessionId: options.sessionId }),
+      ...(inboundSigV4 && {
+        inboundSigV4: { ...(inboundRegion !== undefined && { region: inboundRegion }) },
+      }),
     });
   } catch (err) {
     await teardown();
@@ -742,8 +766,9 @@ export function addStartAgentCoreSpecificOptions(cmd: Command): Command {
     .addOption(
       new Option(
         '--no-verify-auth',
-        'Skip inbound JWT verification even when the runtime declares a customJwtAuthorizer ' +
-          '(local-dev escape hatch). A --bearer-token, if given, is still forwarded.'
+        'Skip inbound auth verification: the JWT check of a runtime declaring a ' +
+          'customJwtAuthorizer, or the SigV4 check of one that declares none (local-dev escape ' +
+          'hatch). A --bearer-token, if given, is still forwarded.'
       )
     )
     .addOption(
@@ -833,4 +858,32 @@ export function addStartAgentCoreSpecificOptions(cmd: Command): Command {
         'Region of the state record to read. Used with --from-cfn-stack as the CFn client region.'
       )
     );
+}
+
+/**
+ * A runtime without a `customJwtAuthorizer` authenticates inbound requests with IAM (SigV4), so
+ * the serve verifies them unless `--no-verify-auth` is given.
+ */
+export function planInboundSigV4Gate(
+  resolved: { jwtAuthorizer?: unknown; stack: { region?: string | undefined } },
+  options: { verifyAuth?: boolean; region?: string }
+): { region?: string } | undefined {
+  if (resolved.jwtAuthorizer || options.verifyAuth === false) return undefined;
+  const region = firstUsableRegion(resolved.stack.region, options.region);
+  return region !== undefined ? { region } : {};
+}
+
+/**
+ * The agent container publishes its port on `--container-host`; anywhere but loopback that port
+ * answers without the inbound auth check this serve applies, so refuse rather than expose it.
+ */
+export function assertContainerHostKeepsAuth(containerHost: string, inboundChecked: boolean): void {
+  if (!inboundChecked || isLoopbackHostname(containerHost)) return;
+  throw new CdkLocalError(
+    `--container-host ${displayIdent(containerHost)} is not a loopback address: the agent ` +
+      `container's published port would answer there without the inbound auth check this serve ` +
+      `applies. Use a loopback --container-host, or pass --no-verify-auth to serve the runtime ` +
+      `without the check.`,
+    'LOCAL_START_AGENTCORE_CONTAINER_HOST_EXPOSED'
+  );
 }

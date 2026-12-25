@@ -1,4 +1,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { firstUsableRegion } from './dynamic-reference-resolver.js';
+import {
+  collapseSlashes,
+  hasEmptyInteriorSegment,
+  pathAuthVariants,
+} from '../utils/path-variants.js';
 import { createServer as createHttpsServer } from 'node:https';
 import type { TLSSocket, PeerCertificate, DetailedPeerCertificate } from 'node:tls';
 import { readFileSync } from 'node:fs';
@@ -43,6 +49,7 @@ import {
   evaluateCachedLambdaPolicy,
   invokeRequestAuthorizer,
   invokeTokenAuthorizer,
+  warnPolicyConditionOnce,
 } from './lambda-authorizer.js';
 import {
   type JwksCache,
@@ -86,6 +93,8 @@ export interface StartApiServerOptions {
   /** Default off (warn-and-pass): local execution is not a full auth boundary. */
   sigV4Strict?: boolean;
   defaultRegion?: string;
+  /** `--region` as given (never an env default): the SigV4 scope region for an env-agnostic stack. */
+  sigV4Region?: string;
   preDispatch?: (req: IncomingMessage, res: ServerResponse) => Promise<boolean>;
 }
 
@@ -229,6 +238,13 @@ async function handleRequest(
   if (match.route.unsupported) {
     applyCors();
     writeNotImplemented(res, match.route.unsupported.reason);
+    return;
+  }
+
+  // An empty path segment matches no REST API resource, so API Gateway answers it 403.
+  if (match.route.apiVersion === 'v1' && hasEmptyInteriorSegment(requestPath)) {
+    applyCors();
+    writeError(res, 403, '{"message":"Missing Authentication Token"}');
     return;
   }
 
@@ -643,15 +659,33 @@ async function runAuthorizerPass(
     sourceIp,
     matchedPath: matchCtx.matchedPath,
     stage: matchCtx.route.stage,
+    stageVariables: matchCtx.route.stageVariables ?? null,
   };
 
-  const methodArn = buildMethodArn({
-    apiId: 'local',
-    accountId: '123456789012',
-    stage: matchCtx.route.stage,
-    method: snapshot.method,
-    path: matchCtx.matchedPath,
-  });
+  const deployedApiId = matchCtx.route.deployedApiId;
+  const arnFor = (path: string): string =>
+    buildMethodArn({
+      apiId: deployedApiId ?? 'local',
+      accountId: '123456789012',
+      stage: matchCtx.route.stage,
+      method: snapshot.method,
+      path,
+    });
+  const methodArn = arnFor(collapseSlashes(matchCtx.matchedPath));
+  // An Allow must cover the ARN the authorizer was handed; a Deny applies if it matches any
+  // spelling of the path a router may read, or a slash or percent-encoded variant slips past it.
+  const methodArns = [...new Set(pathAuthVariants(matchCtx.matchedPath).map(arnFor))];
+  const evaluateAll = (r: CachedAuthorizerResult): CachedAuthorizerResult =>
+    r.policy === undefined
+      ? r
+      : {
+          ...r,
+          allow: evaluateCachedLambdaPolicy(r, methodArn, {
+            apiIdKnown: deployedApiId !== undefined,
+            onUnresolvedApiId: () => warnUnresolvedApiIdOnce(authorizer.logicalId),
+            denyArns: methodArns,
+          }).allow,
+        };
 
   const cache = opts.authorizerCache;
 
@@ -671,7 +705,7 @@ async function runAuthorizerPass(
       if (cached) {
         // Re-evaluate Resource on cache hits, else a narrow-Resource Allow leaks across routes.
         if (cached.policy !== undefined) {
-          return shapeOutcome(evaluateCachedLambdaPolicy(cached, methodArn));
+          return shapeOutcome(evaluateAll(cached));
         }
         return shapeOutcome(cached);
       }
@@ -681,7 +715,7 @@ async function runAuthorizerPass(
       rieTimeoutMs: opts.rieTimeoutMs,
       methodArn,
       mockAccountId: '123456789012',
-      mockApiId: 'local',
+      mockApiId: deployedApiId ?? 'local',
     });
     if (cache && result.identityHash !== undefined) {
       cache.set(
@@ -691,7 +725,8 @@ async function runAuthorizerPass(
         stripHash(result)
       );
     }
-    return shapeOutcome(stripHash(result));
+    warnPolicyConditionOnce(authorizer.logicalId, result.policy);
+    return shapeOutcome(evaluateAll(stripHash(result)));
   }
 
   if (authorizer.kind === 'lambda-request') {
@@ -699,11 +734,11 @@ async function runAuthorizerPass(
     if (missing) {
       return { result: { allow: false }, denyKind: 'missing-identity' };
     }
-    if (cache && authorizer.resultTtlSeconds > 0) {
+    if (cache && authorizer.resultTtlSeconds > 0 && identityHash !== undefined) {
       const cached = cache.get(authorizer.logicalId, identityHash);
       if (cached) {
         if (cached.policy !== undefined) {
-          return shapeOutcome(evaluateCachedLambdaPolicy(cached, methodArn));
+          return shapeOutcome(evaluateAll(cached));
         }
         return shapeOutcome(cached);
       }
@@ -713,7 +748,7 @@ async function runAuthorizerPass(
       rieTimeoutMs: opts.rieTimeoutMs,
       methodArn,
       mockAccountId: '123456789012',
-      mockApiId: 'local',
+      mockApiId: deployedApiId ?? 'local',
     });
     if (cache && result.identityHash !== undefined && authorizer.resultTtlSeconds > 0) {
       cache.set(
@@ -723,7 +758,8 @@ async function runAuthorizerPass(
         stripHash(result)
       );
     }
-    return shapeOutcome(stripHash(result));
+    warnPolicyConditionOnce(authorizer.logicalId, result.policy);
+    return shapeOutcome(evaluateAll(stripHash(result)));
   }
 
   if (authorizer.kind === 'iam') {
@@ -734,6 +770,7 @@ async function runAuthorizerPass(
       return { result: { allow: false }, denyKind: 'policy-deny' };
     }
     const oacFronted = authorizer.oacFronted === true;
+    const signingRegion = firstUsableRegion(authorizer.region, opts.sigV4Region);
     const sigResult = await verifySigV4(
       {
         method: snapshot.method,
@@ -746,6 +783,8 @@ async function runAuthorizerPass(
         ...(opts.sigV4WarnedForeignIds && { warnedForeignIds: opts.sigV4WarnedForeignIds }),
         strict: opts.sigV4Strict === true,
         ...(oacFronted && { oacFronted: true }),
+        expectedService: authorizer.signingService,
+        ...(signingRegion !== undefined && { expectedRegion: signingRegion }),
       }
     );
     if (!sigResult.allow) {
@@ -765,7 +804,10 @@ async function runAuthorizerPass(
     return { result: { allow: false }, denyKind: 'policy-deny' };
   }
 
-  const authHeader = headers['authorization'];
+  const authHeader =
+    authorizer.kind === 'jwt' && authorizer.tokenQuery !== undefined
+      ? queryStringParameters[authorizer.tokenQuery] || undefined
+      : headers[authorizer.tokenHeader ?? 'authorization'];
   // The verifiers cache under the extracted token, not the raw header; the lookup key must match.
   const cacheToken = extractToken(authHeader);
   const jwksOpts = { ...(opts.jwksWarnedAt && { warnedAt: opts.jwksWarnedAt }) };
@@ -854,6 +896,16 @@ function checkJwtRouteScopes(
     return { result };
   }
   return { result: { allow: false }, denyKind: 'insufficient-scope' };
+}
+
+const unresolvedApiIdWarned = new Set<string>();
+
+function warnUnresolvedApiIdOnce(authorizerLogicalId: string): void {
+  if (unresolvedApiIdWarned.has(authorizerLogicalId)) return;
+  unresolvedApiIdWarned.add(authorizerLogicalId);
+  getLogger().warn(
+    `Lambda authorizer ${displayIdent(authorizerLogicalId)} returned a Deny whose NotResource names a specific API id. The deployed API id is not known locally, so the Deny is applied to every route it could cover (over-deny); pass a state source (--from-cfn-stack, or a host CLI's --from-state) so the deployed API id can be compared.`
+  );
 }
 
 function shapeOutcome(result: CachedAuthorizerResult): AuthorizerOutcome {

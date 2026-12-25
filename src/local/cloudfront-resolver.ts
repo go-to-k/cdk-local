@@ -4,6 +4,7 @@ import type { StackInfo } from '../synthesis/assembly-reader.js';
 import type { AssetManifest } from '../types/assets.js';
 import type { CloudFormationTemplate, TemplateResource } from '../types/resource.js';
 import { getLogger } from '../utils/logger.js';
+import { webFunctionEndpointRequiresIam } from './sigv4-gate.js';
 import { resolveAssetSourcePath } from '../assets/asset-source-path.js';
 import { assetPathDirs } from './lambda-resolver.js';
 import {
@@ -44,6 +45,8 @@ export interface ResolvedBehavior {
   pathPattern?: string;
   targetOriginId: string;
   viewerProtocolPolicy?: string;
+  /** `TrustedKeyGroups` / `TrustedSigners` is set: signed URLs and cookies are not verified locally, so every request is denied. */
+  restrictedViewerAccess?: true;
   viewerRequest?: ResolvedCloudFrontFunction;
   viewerResponse?: ResolvedCloudFrontFunction;
   lambdaEdge?: ResolvedLambdaEdge;
@@ -80,11 +83,18 @@ export type ResolvedOrigin =
       originId: string;
       functionLogicalId: string;
       functionUrlLogicalId: string;
+      /**
+       * `AuthType: AWS_IAM` on the Function URL: `deny` (no OAC signs for CloudFront, so Lambda
+       * answers 403) or `oac-no-override` (OAC signs only a request without `Authorization`).
+       */
+      iamAuth?: 'deny' | 'oac-no-override';
     }
   | {
       kind: 'web-function';
       originId: string;
       endpointLogicalId: string;
+      /** The endpoint requires IAM auth and no OAC signs for CloudFront, so Lambda answers 403. */
+      iamAuth?: 'deny';
       readTimeoutSeconds?: number;
     }
   | { kind: 'custom'; originId: string; domainName: string };
@@ -264,6 +274,11 @@ function describeBehaviorGuards(behavior: Record<string, unknown>): string[] {
   return out;
 }
 
+function restrictsViewerAccess(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  return !Array.isArray(value) || value.length > 0;
+}
+
 function resolveBehavior(
   behavior: Record<string, unknown>,
   pathPattern: string | undefined,
@@ -294,6 +309,15 @@ function resolveBehavior(
   }
   if (typeof behavior['ViewerProtocolPolicy'] === 'string') {
     resolved.viewerProtocolPolicy = behavior['ViewerProtocolPolicy'] as string;
+  }
+  const restrictedBy = ['TrustedKeyGroups', 'TrustedSigners'].filter((key) =>
+    restrictsViewerAccess(behavior[key])
+  );
+  if (restrictedBy.length > 0) {
+    resolved.restrictedViewerAccess = true;
+    getLogger().warn(
+      `Cache behavior ${displayIdent(pathPattern ?? 'default')} of distribution ${displayIdent(distLogicalId)} sets ${restrictedBy.join(' / ')} (restricted viewer access). cdk-local does not verify CloudFront signed URLs or signed cookies, so it answers every request to this behavior with 403 MissingKey.`
+    );
   }
   const assocs = Array.isArray(behavior['FunctionAssociations'])
     ? (behavior['FunctionAssociations'] as unknown[])
@@ -440,12 +464,14 @@ function resolveOrigins(
           customConfig && typeof customConfig === 'object'
             ? (customConfig as Record<string, unknown>)['OriginReadTimeout']
             : undefined;
+        const deny = webFunctionOriginDenied(origin, template, originId, endpointLogicalId);
         out.set(originId, {
           kind: 'web-function',
           originId,
           endpointLogicalId,
           ...(typeof readTimeout === 'number' &&
             readTimeout > 0 && { readTimeoutSeconds: readTimeout }),
+          ...(deny && { iamAuth: 'deny' as const }),
         });
         continue;
       }
@@ -606,7 +632,87 @@ function resolveLambdaUrlOrigin(
   if (!functionLogicalId) return undefined;
   const fnResource = (template.Resources ?? {})[functionLogicalId];
   if (!fnResource || fnResource.Type !== LAMBDA_FUNCTION_TYPE) return undefined;
-  return { kind: 'lambda-url', originId, functionLogicalId, functionUrlLogicalId: urlLogicalId };
+  const resolved: Extract<ResolvedOrigin, { kind: 'lambda-url' }> = {
+    kind: 'lambda-url',
+    originId,
+    functionLogicalId,
+    functionUrlLogicalId: urlLogicalId,
+  };
+  // A non-literal AuthType may be AWS_IAM, so only a literal NONE is served unauthenticated.
+  if ((urlResource.Properties ?? {})['AuthType'] !== 'NONE') {
+    const signing = originOacSigning(origin, template);
+    if (signing === 'never') {
+      resolved.iamAuth = 'deny';
+      getLogger().warn(
+        `Origin ${displayIdent(originId)}: Function URL ${displayIdent(urlLogicalId)} has AuthType AWS_IAM (or a non-literal AuthType) and no Origin Access Control signs CloudFront's request to it, so cdk-local answers every request to this origin 403, as Lambda does.`
+      );
+    } else if (signing !== 'always') {
+      resolved.iamAuth = 'oac-no-override';
+      getLogger().warn(
+        `Origin ${displayIdent(originId)}: Function URL ${displayIdent(urlLogicalId)} has AuthType AWS_IAM (or a non-literal AuthType) behind an Origin Access Control (an imported one is assumed to sign) that may forward a viewer's own Authorization header unsigned; cdk-local cannot verify that signature, so it answers 403 to any request to this origin that carries Authorization (stricter than AWS when the behavior does not forward Authorization).`
+      );
+    }
+  }
+  return resolved;
+}
+
+/**
+ * An IAM-authenticated endpoint is reachable through CloudFront only via an OAC signing
+ * `always-amz-auth`, the one behavior Lambda Web Function origins support.
+ */
+function webFunctionOriginDenied(
+  origin: Record<string, unknown>,
+  template: CloudFormationTemplate,
+  originId: string,
+  endpointLogicalId: string
+): boolean {
+  const authType = (template.Resources?.[endpointLogicalId]?.Properties ?? {})['AuthType'];
+  if (!webFunctionEndpointRequiresIam(authType)) return false;
+  const signing = originOacSigning(origin, template);
+  if (signing === 'always-amz-auth') return false;
+  if (signing === 'unknown') {
+    getLogger().warn(
+      `Origin ${displayIdent(originId)}: Web Function endpoint ${displayIdent(endpointLogicalId)} requires IAM auth behind an Origin Access Control that is not in the template; cdk-local assumes it signs (always-amz-auth) and serves the origin.`
+    );
+    return false;
+  }
+  getLogger().warn(
+    `Origin ${displayIdent(originId)}: Web Function endpoint ${displayIdent(endpointLogicalId)} requires IAM auth (AuthType is not ApplicationManaged) and no Origin Access Control signs CloudFront's request with always-amz-auth, so cdk-local answers every request to this origin 403, as Lambda does.`
+  );
+  return true;
+}
+
+/** What CloudFront does to the origin request: `unknown` is an OAC whose config is not in the template. */
+function originOacSigning(
+  origin: Record<string, unknown>,
+  template: CloudFormationTemplate
+): 'always' | 'always-amz-auth' | 'no-override' | 'never' | 'unknown' {
+  const ref = origin['OriginAccessControlId'];
+  if (ref === undefined || ref === '') return 'never';
+  const id = refOrGetAttLogicalId(ref);
+  const oac = id ? template.Resources?.[id] : undefined;
+  if (!oac || oac.Type !== 'AWS::CloudFront::OriginAccessControl') return 'unknown';
+  const cfg = (oac.Properties ?? {})['OriginAccessControlConfig'];
+  const behavior =
+    cfg && typeof cfg === 'object'
+      ? (cfg as Record<string, unknown>)['SigningBehavior']
+      : undefined;
+  if (
+    behavior === 'always' ||
+    behavior === 'always-amz-auth' ||
+    behavior === 'no-override' ||
+    behavior === 'never'
+  ) {
+    return behavior;
+  }
+  return 'unknown';
+}
+
+function refOrGetAttLogicalId(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const ref = (value as Record<string, unknown>)['Ref'];
+  if (typeof ref === 'string') return ref;
+  return getAttLogicalId(value);
 }
 
 export function pickWebFunctionEndpointLogicalIdFromOrigin(

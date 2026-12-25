@@ -1262,7 +1262,25 @@ does on every `InvokeAgentRuntime`: **401** when no token is present, **403**
 when the token is invalid (bad signature / issuer / expiry / audience / scope),
 forwarded on pass. `GET /ping` is an unauthenticated health check. A
 `--bearer-token` is the default injected when an inbound request carries none;
-`--no-verify-auth` disables the gate. `--sigv4` (a runtime with **no**
+`--no-verify-auth` disables the gate. A runtime with **no**
+`customJwtAuthorizer` authenticates inbound requests with IAM in the cloud
+(SigV4 is the default inbound auth, per the
+[AgentCore inbound-auth guide](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-oauth.html)),
+so the serve puts a SigV4 gate on its port: every request, `GET /ping` and the
+`/ws` upgrade included, reaches the agent only when it is signed for service
+`bedrock-agentcore` (and for the stack's literal region or `--region`, when one
+is known) with the AWS credentials cdk-local resolves; anything else answers
+`403` `{"Message":"Forbidden"}`. IAM policies are not evaluated, a presigned
+(query-string) SigV4 URL is not accepted, and a browser `WebSocket` cannot sign,
+so pass `--no-verify-auth` to serve such a runtime to unsigned clients.
+`cdkl studio` needs neither: the serve announces its gate
+(`Inbound SigV4 gate: service bedrock-agentcore, region <region>`), and studio's
+own loopback proxy signs the console's HTTP requests and `/ws` upgrade with the
+local credentials, server-side only; the browser never holds them. Studio
+refuses to sign (and warns) when it or that proxy binds a non-loopback host,
+and the proxy signs only a request whose `Host` is loopback (a DNS-rebound page
+is refused). Any local process that reaches the proxy port is still served as
+your local identity, as `--no-verify-auth` would serve it. `--sigv4` (a runtime with **no**
 `customJwtAuthorizer`) signs each forwarded request with AWS SigV4 (service
 `bedrock-agentcore`) so the container sees the same `Authorization` / `X-Amz-*`
 header set the cloud receives — mutually exclusive with `--bearer-token`.
@@ -1329,12 +1347,12 @@ cdkl start-agentcore MyStack/Agent --from-cfn-stack
 | `--host <ip>` | `127.0.0.1` | Serve bind host. |
 | `--session-id <id>` | random UUID per request / connection | Pin one AgentCore session-id header value for every forwarded request + `/ws` connection. |
 | `--bearer-token <jwt>` | — | Default Bearer JWT injected when an inbound `POST` carries no `Authorization` (a `customJwtAuthorizer` runtime); also injected on the container `/ws` upgrade. Each request's effective token is verified per request against the runtime's OIDC discovery URL. Mutually exclusive with `--sigv4`. |
-| `--no-verify-auth` | (verify on) | Skip the per-request inbound JWT verification (local-dev escape hatch); a `--bearer-token`, if given, is still forwarded. |
+| `--no-verify-auth` | (verify on) | Skip inbound verification (local-dev escape hatch): the per-request JWT check of a runtime with a `customJwtAuthorizer`, or the SigV4 gate of one without; a `--bearer-token`, if given, is still forwarded. |
 | `--sigv4` | off | Sign each forwarded `POST` with AWS SigV4 (service `bedrock-agentcore`) when the runtime declares **no** `customJwtAuthorizer`, so the container sees the cloud's `Authorization` / `X-Amz-*` headers. Mutually exclusive with `--bearer-token`; ignored (with a warning) on a JWT-protected runtime. |
 | `--env-vars <file>` | — | SAM-shape JSON env-var overrides for the agent container. |
 | `--platform <platform>` | from `CpuConfigurations` | `docker --platform` for the agent container (build and run). When omitted it follows the runtime's `CpuConfigurations[0].Architecture` exactly as `invoke-agentcore --platform` does (`X86_64` -> `linux/amd64`; `ARM64`, absent or not a literal -> `linux/arm64`, the last with a warning), re-resolved on every `--watch` reload (a soft reload whose platform changed becomes a rebuild). |
 | `--no-pull` / `--no-build` | (on) | Skip the image pull / local build. |
-| `--container-host <ip>` | `127.0.0.1` | Host IP used to bind the agent container port. |
+| `--container-host <ip>` | `127.0.0.1` | Host IP used to bind the agent container port. A non-loopback value is refused while an inbound check (JWT or SigV4) is active, since that port answers without it; pass `--no-verify-auth` to serve there unchecked. |
 | `--timeout <ms>` | `120000` | Container-ready probe timeout (`GET /ping` for HTTP / AGUI; an HTTP-response probe to the protocol path for MCP / A2A). |
 | `--assume-role [arn]` | — | Assume the runtime's execution role and forward STS credentials to the container. |
 | `--emulate-role-via <arn>` | — | When the `--assume-role` AssumeRole is refused with `AccessDenied`, emulate the role's permissions through this role (see [role permission emulation](#a-refused---assume-role-role-permission-emulation)). Not needed for IAM user credentials. |
@@ -2279,8 +2297,20 @@ substitutes intrinsic env values against a deployed stack, and
 `--assume-role [arn]` injects the deployed execution role's STS credentials
 (see the options table). Without a state-source flag the dev shell's
 credentials are forwarded and intrinsic env values are dropped (warn-per-key),
-matching `cdkl invoke`. `AWS_IAM` auth on the Function URL is not enforced
-locally and response streaming is invoked buffered.
+matching `cdkl invoke`. A Function URL with `AuthType: AWS_IAM` is served only
+the way CloudFront can reach it: with no Origin Access Control signing for it
+(none, or `SigningBehavior: never`) every request to that origin answers `403`
+`{"Message":"Forbidden"}`, as Lambda does; behind a `no-override` or imported
+OAC a request that carries its own `Authorization` answers `403` (cdk-local
+cannot verify that signature), and one without is served; behind an `always`
+OAC every request is served. Each restricted origin is warned at startup.
+Response streaming is invoked buffered. Without `--tls`, a behavior whose
+`ViewerProtocolPolicy` is `https-only` or `redirect-to-https` is warned at
+startup and served over plain HTTP. A cache behavior with restricted viewer
+access (`TrustedKeyGroups` / `TrustedSigners`) answers every request `403`
+with the `MissingKey` error body, before any function or origin runs: signed
+URLs and signed cookies are not verified locally, so such a behavior is denied
+rather than served unsigned. A warning at startup names the behavior.
 
 ### Resolution model
 
@@ -2427,11 +2457,17 @@ its `DistributionConfig`:
 - **Lambda Web Function endpoint origin → local server** — the origin's
   `DomainName` (`{Fn::GetAtt: [<endpoint>, DomainName]}`) → the
   `AWS::Lambda::WebFunctionEndpoint` → the revision its `RevisionWeights`
-  pick (the highest weight; weighted routing is not emulated, and the
-  endpoint's `AuthType` is not enforced — both warned at boot) → its code
+  pick (the highest weight; weighted routing is not emulated, warned at
+  boot) → its code
   (a cdk.out file asset, or the `BucketDeployment` `extract: false` object
   key) and `ServiceConfig` environment, resolved as `start-web-function`
-  resolves them. One server container per endpoint is booted at start-up
+  resolves them. An endpoint whose `AuthType` is not `ApplicationManaged`
+  (a non-literal one included) is reachable through CloudFront only via an
+  Origin Access Control signing `always-amz-auth`, the one behavior Lambda
+  supports for Web Function origins
+  ([CloudFront guide](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-lambda-web.html)):
+  with one (or an imported OAC, assumed to sign) the origin is served; without
+  it every request answers `403` `{"Message":"Forbidden"}`, warned at boot. One server container per endpoint is booted at start-up
   on an OS-assigned port, at the runtime's cloud architecture
   (`linux/arm64`; there is no `--platform` here), and removed on
   shutdown; a server that fails to come up stops start-up. A request
@@ -2601,9 +2637,24 @@ ARN explicitly. A refused assume is emulated ([role permission emulation](#a-ref
 
 **Not reproduced (warned once at boot, never a failure).**
 `EgressNetworkConnectorArn` (the container uses Docker's default network);
-endpoint types other than `HomeRegion`; weighted traffic splitting (every
-request goes to the one served revision, which the warning names); and an
-`AuthType` other than `ApplicationManaged`, which is not enforced locally.
+endpoint types other than `HomeRegion`; and weighted traffic splitting (every
+request goes to the one served revision, which the warning names).
+
+**IAM-authenticated endpoints.** An endpoint whose `AuthType` is not
+`ApplicationManaged` (a non-literal one included) makes Lambda authenticate
+every request with IAM: it must be SigV4-signed and carry
+`X-Amz-Content-SHA256`, else `403 Forbidden`
+([Lambda guide](https://docs.aws.amazon.com/lambda/latest/dg/web-functions-endpoint-access-control.html)).
+`start-web-function` puts a gate on the requested port in front of the
+container: a request reaches the server only when its signature verifies under
+the AWS credentials cdk-local resolves for service `lambda` (and for the
+endpoint's region, when the stack has a literal one or `--region` is given),
+and that header carries the body's hex digest (`UNSIGNED-PAYLOAD` is refused);
+anything
+else, including a request signed with other credentials (which cannot be
+verified locally) and a WebSocket upgrade, answers `403`
+`{"Message":"Forbidden"}`. IAM policies are not evaluated, and the warning at
+boot says so.
 
 ## `cdkl start-microvm` (run Lambda MicroVMs locally)
 

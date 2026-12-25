@@ -253,8 +253,9 @@ grep -q "Booting Lambda Web Function endpoint origin server for WebEndpoint" "${
   || web_fail "no Web Function origin server was booted for WebEndpoint"
 grep -q "weighted routing is not emulated" "${WEB_OUT}" \
   || web_fail "the endpoint's weighted-split warning was not printed"
-grep -q "AuthType AWS_IAM; it is not enforced" "${WEB_OUT}" \
-  || web_fail "the endpoint's AuthType warning was not printed"
+if grep -q "requires IAM auth" "${WEB_OUT}"; then
+  web_fail "an IamAuth endpoint behind an always-amz-auth OAC was refused (CloudFront signs it)"
+fi
 
 echo "==> WebDist: POST /hello?q=1 (higher-weight revision, origin request forwarded)"
 WEB_HEADERS_FILE=$(mktemp)

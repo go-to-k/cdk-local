@@ -13,6 +13,11 @@ import { AGENTCORE_SESSION_ID_HEADER } from './agentcore-client.js';
 import type { AgentCoreServeAuthCheck } from './agentcore-serve-auth.js';
 import { getLogger } from '../utils/logger.js';
 import { formatAuthority } from '../utils/url-authority.js';
+import { startSigV4Gate } from './sigv4-gate.js';
+import type { CredentialsLoader } from './sigv4-verify.js';
+
+/** The SigV4 service AgentCore Runtime is signed for (`bedrock-agentcore.<region>.amazonaws.com`). */
+export const AGENTCORE_SIGNING_SERVICE = 'bedrock-agentcore';
 
 const PING_PATH = '/ping';
 const INVOCATIONS_PATH = '/invocations';
@@ -46,6 +51,11 @@ export interface AgentCoreHttpServerConfig {
   authCheck?: AgentCoreServeAuthCheck;
   /** Mutually exclusive with a customJwtAuthorizer (the JWT path wins) and with `authorization`. */
   signRequest?: AgentCoreServeSignRequest;
+  /**
+   * The runtime authenticates inbound requests with IAM: a SigV4 gate (service
+   * `bedrock-agentcore`) listens on `host:port` and this server moves to a loopback port behind it.
+   */
+  inboundSigV4?: { region?: string; loadCredentials?: CredentialsLoader };
 }
 
 export interface RunningAgentCoreHttpServer {
@@ -206,9 +216,12 @@ export function startAgentCoreHttpServer(
       })
     : undefined;
 
-  return new Promise<RunningAgentCoreHttpServer>((resolve, reject) => {
+  const gated = config.inboundSigV4;
+  const listenHost = gated ? '127.0.0.1' : host;
+  const listenPort = gated ? 0 : (config.port ?? 0);
+  const started = new Promise<RunningAgentCoreHttpServer>((resolve, reject) => {
     httpServer.once('error', reject);
-    httpServer.listen(config.port ?? 0, host, () => {
+    httpServer.listen(listenPort, listenHost, () => {
       httpServer.removeListener('error', reject);
       httpServer.on('error', (err) =>
         getLogger().debug(`agentcore http serve server error: ${err.message}`)
@@ -232,6 +245,36 @@ export function startAgentCoreHttpServer(
           }),
       });
     });
+  });
+  if (!gated) return started;
+  return started.then(async (inner) => {
+    const gate = await startSigV4Gate({
+      host,
+      port: config.port ?? 0,
+      upstreamHost: '127.0.0.1',
+      upstreamPort: inner.port,
+      service: AGENTCORE_SIGNING_SERVICE,
+      ...(gated.region !== undefined && { signingRegion: gated.region }),
+      requireBodyDigest: false,
+      tunnelUpgrades: true,
+      ...(gated.loadCredentials && { loadCredentials: gated.loadCredentials }),
+    }).catch(async (err: unknown) => {
+      await inner.close();
+      throw err;
+    });
+    const authority = formatAuthority(host, gate.port);
+    return {
+      ...inner,
+      httpUrl: `http://${authority}`,
+      ...(inner.wsUrl !== undefined && {
+        wsUrl: `ws://${authority}${new URL(inner.wsUrl).pathname}`,
+      }),
+      port: gate.port,
+      close: async () => {
+        await gate.close();
+        await inner.close();
+      },
+    };
   });
 }
 

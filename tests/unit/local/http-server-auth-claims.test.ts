@@ -6,11 +6,13 @@ import type {
   AuthorizerInfo,
   CognitoUserPoolAuthorizer,
   JwtAuthorizer,
+  LambdaRequestAuthorizer,
   LambdaTokenAuthorizer,
   RouteWithAuth,
 } from '../../../src/local/authorizer-resolver.js';
 import { createAuthorizerCache } from '../../../src/local/authorizer-cache.js';
 import { createJwksCache } from '../../../src/local/cognito-jwt.js';
+import { getLogger } from '../../../src/utils/logger.js';
 import type { ContainerPool } from '../../../src/local/container-pool.js';
 
 vi.mock('../../../src/local/rie-client.js', () => ({
@@ -151,6 +153,7 @@ beforeEach(() => {
             Statement: [
               {
                 Effect: 'Allow',
+                Action: 'execute-api:Invoke',
                 Resource: 'arn:aws:execute-api:local:123456789012:local/prod/GET/token',
               },
             ],
@@ -471,5 +474,264 @@ describe('REST v1 TOKEN IdentityValidationExpression (#1011)', () => {
     } finally {
       await srv.close();
     }
+  });
+});
+
+describe('authorizer fields AWS evaluates (policy Deny, identity sources, token header)', () => {
+  let srv: Awaited<ReturnType<typeof serve>> | undefined;
+  afterEach(async () => {
+    await srv?.close();
+    srv = undefined;
+  });
+  const authorizerCalls = (type: string): number =>
+    invokeRieMock.mock.calls.filter((c) => (c[2] as { type?: string }).type === type).length;
+
+  it('REST v1 TOKEN: an explicit Deny wins on the fresh and the cached decision', async () => {
+    invokeRieMock.mockImplementation(async (_h, _p, event) => {
+      if ((event as { type?: string }).type === 'TOKEN') {
+        return {
+          raw: '',
+          payload: {
+            principalId: 'u',
+            policyDocument: {
+              Statement: [
+                { Effect: 'Allow', Action: 'execute-api:Invoke', Resource: 'arn:aws:execute-api:local:123456789012:local/prod/*' },
+                { Effect: 'Deny', Action: 'execute-api:Invoke', Resource: 'arn:aws:execute-api:local:123456789012:local/prod/GET/denied' },
+              ],
+            },
+          },
+        };
+      }
+      return { raw: '', payload: { statusCode: 200, body: 'ok' } };
+    });
+    const token: LambdaTokenAuthorizer = {
+      kind: 'lambda-token',
+      logicalId: 'TokAuth',
+      lambdaLogicalId: 'AuthFn',
+      tokenHeader: 'authorization',
+      resultTtlSeconds: 300,
+      declaredAt: 'S/Method',
+    };
+    srv = await serve([route('/denied', token), route('/ok', token)]);
+    expect((await get(srv.url('/denied'), 't1')).status).toBe(403);
+    expect((await get(srv.url('/ok'), 't1')).status).toBe(200);
+    expect((await get(srv.url('/denied'), 't1')).status).toBe(403);
+    expect(authorizerCalls('TOKEN')).toBe(1);
+  });
+
+  for (const apiVersion of ['v1', 'v2'] as const) {
+    it(`${apiVersion} TOKEN-style policy: a narrow Deny holds for every spelling of the path`, async () => {
+      const stage = apiVersion === 'v1' ? 'prod' : '$default';
+      const base = `arn:aws:execute-api:local:123456789012:local/${stage}`;
+      invokeRieMock.mockImplementation(async (_h, _p, event) => {
+        const type = (event as { type?: string }).type;
+        if (type === 'TOKEN' || type === 'REQUEST') {
+          return {
+            raw: '',
+            payload: {
+              principalId: 'u',
+              policyDocument: {
+                Statement: [
+                  { Effect: 'Allow', Action: 'execute-api:Invoke', Resource: `${base}/*/*` },
+                  { Effect: 'Deny', Action: 'execute-api:Invoke', Resource: `${base}/GET/admin` },
+                ],
+              },
+            },
+          };
+        }
+        return { raw: '', payload: { statusCode: 200, body: 'ok' } };
+      });
+      const auth: LambdaRequestAuthorizer = {
+        kind: 'lambda-request',
+        logicalId: 'PathAuth',
+        lambdaLogicalId: 'AuthFn',
+        identitySources: [{ kind: 'header', name: 'authorization' }],
+        resultTtlSeconds: 300,
+        apiVersion,
+        declaredAt: 'S/Method',
+      };
+      srv = await serve([route('/{proxy+}', auth, apiVersion)]);
+      const denied = apiVersion === 'v1' ? 403 : 401;
+      for (const path of ['/admin', '/admin/', '/admin//', '/%61dmin', '/x/../admin', '/./admin']) {
+        expect([path, (await get(srv.url(path), 't')).status]).toEqual([path, denied]);
+      }
+      expect((await get(srv.url('//admin'), 't')).status).toBe(apiVersion === 'v1' ? 403 : denied);
+      expect((await get(srv.url('/items'), 't')).status).toBe(200);
+    });
+  }
+
+  it.each([
+    ['known as apiA', 'apiA', 200],
+    ['known as apiB', 'apiB', 403],
+    ['unknown', undefined, 403],
+  ] as const)('a shared authorizer excluding apiA, deployed api id %s → %i', async (_n, apiId, status) => {
+    const seenArns: string[] = [];
+    invokeRieMock.mockImplementation(async (_h, _p, event) => {
+      const e = event as { type?: string; methodArn?: string };
+      if (e.type === 'TOKEN') {
+        seenArns.push(e.methodArn ?? '');
+        return {
+          raw: '',
+          payload: {
+            principalId: 'u',
+            policyDocument: {
+              Statement: [
+                { Effect: 'Allow', Action: 'execute-api:Invoke', Resource: '*' },
+                {
+                  Effect: 'Deny',
+                  Action: 'execute-api:Invoke',
+                  NotResource: 'arn:aws:execute-api:us-east-1:111122223333:apiA/*',
+                },
+              ],
+            },
+          },
+        };
+      }
+      return { raw: '', payload: { statusCode: 200, body: 'ok' } };
+    });
+    const token: LambdaTokenAuthorizer = {
+      kind: 'lambda-token',
+      logicalId: `Shared${apiId ?? 'Unknown'}`,
+      lambdaLogicalId: 'AuthFn',
+      tokenHeader: 'authorization',
+      resultTtlSeconds: 0,
+      declaredAt: 'S/Method',
+    };
+    const r = route('/items', token);
+    if (apiId !== undefined) r.route = { ...r.route, deployedApiId: apiId };
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    srv = await serve([r]);
+    expect((await get(srv.url('/items'), 't')).status).toBe(status);
+    expect((await get(srv.url('/items'), 't')).status).toBe(status);
+    expect(seenArns[0]).toContain(`:${apiId ?? 'local'}/prod/GET/items`);
+    const lines = warn.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('NotResource names a specific API id'));
+    expect(lines).toHaveLength(apiId === undefined ? 1 : 0);
+    warn.mockRestore();
+  });
+
+  for (const apiVersion of ['v1', 'v2'] as const) {
+    it(`${apiVersion}: an Allow that echoes event.methodArn serves encoded and trailing-slash paths`, async () => {
+      invokeRieMock.mockImplementation(async (_h, _p, event) => {
+        const e = event as { type?: string; methodArn?: string; routeArn?: string };
+        if (e.type === 'TOKEN' || e.type === 'REQUEST') {
+          return {
+            raw: '',
+            payload: {
+              principalId: 'u',
+              policyDocument: {
+                Statement: [
+                  { Effect: 'Allow', Action: 'execute-api:Invoke', Resource: e.methodArn ?? e.routeArn },
+                ],
+              },
+            },
+          };
+        }
+        return { raw: '', payload: { statusCode: 200, body: 'ok' } };
+      });
+      const auth: LambdaRequestAuthorizer = {
+        kind: 'lambda-request',
+        logicalId: `Echo${apiVersion}`,
+        lambdaLogicalId: 'AuthFn',
+        identitySources: [{ kind: 'header', name: 'authorization' }],
+        resultTtlSeconds: 0,
+        apiVersion,
+        declaredAt: 'S/Method',
+      };
+      srv = await serve([route('/{proxy+}', auth, apiVersion)]);
+      for (const path of ['/items/hello%20world', '/users/john%40example.com', '/items/caf%C3%A9', '/admin/']) {
+        expect([path, (await get(srv.url(path), 't')).status]).toEqual([path, 200]);
+      }
+    });
+  }
+
+  it('REST v1: an empty path segment answers 403 Missing Authentication Token without invoking', async () => {
+    invokeRieMock.mockImplementation(async () => ({ raw: '', payload: { statusCode: 200, body: 'ok' } }));
+    srv = await serve([route('/{proxy+}', COGNITO)]);
+    expect(await get(srv.url('/a//b'), ID_TOKEN)).toEqual({
+      status: 403,
+      body: '{"message":"Missing Authentication Token"}',
+    });
+    expect(invokeRieMock).not.toHaveBeenCalled();
+  });
+
+  for (const apiVersion of ['v1', 'v2'] as const) {
+    it(`${apiVersion} REQUEST: one absent identity source answers 401 without invoking`, async () => {
+      invokeRieMock.mockImplementation(async (_h, _p, event) =>
+        (event as { type?: string }).type === 'REQUEST'
+          ? { raw: '', payload: { isAuthorized: true } }
+          : { raw: '', payload: { statusCode: 200, body: 'ok' } }
+      );
+      const auth: LambdaRequestAuthorizer = {
+        kind: 'lambda-request',
+        logicalId: 'ReqAuth',
+        lambdaLogicalId: 'AuthFn',
+        identitySources: [
+          { kind: 'header', name: 'authorization' },
+          { kind: 'header', name: 'x-tenant' },
+        ],
+        resultTtlSeconds: apiVersion === 'v1' ? 300 : 0,
+        apiVersion,
+        declaredAt: 'S/Method',
+      };
+      srv = await serve([route('/req', auth, apiVersion)]);
+      expect(await get(srv.url('/req'), 'tok')).toEqual(UNAUTHORIZED);
+      expect(authorizerCalls('REQUEST')).toBe(0);
+    });
+  }
+
+  it('REST v1 REQUEST: an unresolvable context source is never served from the cache', async () => {
+    invokeRieMock.mockImplementation(async (_h, _p, event) =>
+      (event as { type?: string }).type === 'REQUEST'
+        ? {
+            raw: '',
+            payload: {
+              principalId: 'u',
+              policyDocument: {
+                Statement: [{ Effect: 'Allow', Action: 'execute-api:Invoke', Resource: '*' }],
+              },
+            },
+          }
+        : { raw: '', payload: { statusCode: 200, body: 'ok' } }
+    );
+    const auth: LambdaRequestAuthorizer = {
+      kind: 'lambda-request',
+      logicalId: 'CtxAuth',
+      lambdaLogicalId: 'AuthFn',
+      identitySources: [{ kind: 'context', name: 'requestId' }],
+      resultTtlSeconds: 300,
+      apiVersion: 'v1',
+      declaredAt: 'S/Method',
+    };
+    srv = await serve([route('/ctx', auth)]);
+    expect((await get(srv.url('/ctx'))).status).toBe(200);
+    expect((await get(srv.url('/ctx'))).status).toBe(200);
+    expect(authorizerCalls('REQUEST')).toBe(2);
+  });
+
+  it('HTTP API JWT: the token is read from the IdentitySource header, not Authorization', async () => {
+    srv = await serve([route('/jwt', { ...JWT, tokenHeader: 'x-token' }, 'v2')]);
+    expect((await get(srv.url('/jwt'), `Bearer ${ACCESS_TOKEN}`)).status).toBe(401);
+    const r = await http(srv.url('/jwt'), { headers: { 'x-token': `Bearer ${ACCESS_TOKEN}` } });
+    expect(r.status).toBe(200);
+    await r.text();
+  });
+
+  it('HTTP API JWT: a querystring IdentitySource reads the token there, and 401s without it', async () => {
+    srv = await serve([route('/jwtq', { ...JWT, tokenQuery: 'token' }, 'v2')]);
+    expect((await get(srv.url('/jwtq'), `Bearer ${ACCESS_TOKEN}`)).status).toBe(401);
+    const ok = await http(srv.url(`/jwtq?token=${ACCESS_TOKEN}`));
+    expect(ok.status).toBe(200);
+    await ok.text();
+    const empty = await http(srv.url('/jwtq?token='));
+    expect(empty.status).toBe(401);
+    await empty.text();
+  });
+
+  it('REST Cognito: the token is read from the IdentitySource header, not Authorization', async () => {
+    srv = await serve([route('/cog', { ...COGNITO, tokenHeader: 'x-id-token' })]);
+    expect((await get(srv.url('/cog'), ID_TOKEN)).status).toBe(401);
+    const r = await http(srv.url('/cog'), { headers: { 'x-id-token': ID_TOKEN } });
+    expect(r.status).toBe(200);
+    await r.text();
   });
 });

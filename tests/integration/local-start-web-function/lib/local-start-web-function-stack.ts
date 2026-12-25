@@ -112,5 +112,13 @@ export class LocalStartWebFunctionStack extends cdk.Stack {
         { revisionId: v2.attrRevisionId, weight: 80 },
       ],
     });
+
+    new CfnWebFunctionEndpoint(this, 'IamEndpoint', {
+      functionName: fn.ref,
+      endpointName: 'iam',
+      endpointType: 'HomeRegion',
+      authType: 'IamAuth',
+      revisionWeights: [{ revisionId: v2.attrRevisionId, weight: 100 }],
+    });
   }
 }

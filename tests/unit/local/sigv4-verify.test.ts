@@ -199,3 +199,41 @@ describe('verifySigV4 — embedConfig-driven flag polarity', () => {
     warn.restore();
   });
 });
+
+describe('verifySigV4 — credential-scope service and region are pinned in every mode', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  const quiet = (): void => {
+    vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    vi.spyOn(getLogger(), 'info').mockImplementation(() => {});
+  };
+
+  it.each([
+    ['foreign key, warn-and-pass', loadLocal, {}],
+    ['no local credentials, warn-and-pass', loadThrows, {}],
+    ['OAC-fronted', loadLocal, { oacFronted: true }],
+  ] as const)('%s: a wrong service is denied, the right one still passes', async (_n, loader, extra) => {
+    quiet();
+    const wrong = await verifySigV4(makeRequest('AKIAFOREIGN'), loader, {
+      now: () => NOW,
+      expectedService: 'lambda',
+      ...extra,
+    });
+    expect(wrong.allow).toBe(false);
+    const right = await verifySigV4(makeRequest('AKIAFOREIGN'), loader, {
+      now: () => NOW,
+      expectedService: 'cloudfront',
+      ...extra,
+    });
+    expect(right.allow).toBe(true);
+  });
+
+  it('a wrong region is denied when one is expected, any region passes when none is', async () => {
+    quiet();
+    const base = { now: () => NOW, expectedService: 'cloudfront' };
+    expect((await verifySigV4(makeRequest('AKIAFOREIGN'), loadLocal, { ...base, expectedRegion: 'us-east-1' })).allow).toBe(false);
+    expect((await verifySigV4(makeRequest('AKIAFOREIGN'), loadLocal, { ...base, expectedRegion: 'ap-northeast-1' })).allow).toBe(true);
+    expect((await verifySigV4(makeRequest('AKIAFOREIGN'), loadLocal, base)).allow).toBe(true);
+  });
+});

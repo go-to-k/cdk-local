@@ -235,7 +235,7 @@ export class LocalStartCloudFrontStack extends cdk.Stack {
       functionName: webFn.ref,
       endpointName: 'main',
       endpointType: 'HomeRegion',
-      authType: 'AWS_IAM',
+      authType: 'IamAuth',
       revisionWeights: [
         { revisionId: revOld.attrRevisionId, weight: 10 },
         { revisionId: revMain.attrRevisionId, weight: 90 },
@@ -263,11 +263,15 @@ export class LocalStartCloudFrontStack extends cdk.Stack {
       functionName: webFn.ref,
       endpointName: 'deploy',
       endpointType: 'HomeRegion',
-      authType: 'AWS_IAM',
+      authType: 'IamAuth',
       revisionWeights: [{ revisionId: revDeploy.attrRevisionId, weight: 100 }],
     });
 
-    const oac = new cloudfront.FunctionUrlOriginAccessControl(this, 'WebOac');
+    // Web Function origins support only always-amz-auth signing, the one way CloudFront reaches an
+    // IamAuth endpoint.
+    const oac = new cloudfront.FunctionUrlOriginAccessControl(this, 'WebOac', {
+      signing: cloudfront.Signing.SIGV4_ALWAYS_AMZ_AUTH,
+    });
     const webOrigin = (ep: CfnWebFunctionEndpoint): origins.HttpOrigin =>
       new origins.HttpOrigin(ep.attrDomainName, {
         originAccessControlId: oac.originAccessControlId,

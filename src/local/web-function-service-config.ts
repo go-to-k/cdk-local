@@ -136,12 +136,6 @@ export function webFunctionFidelityWarnings(
           `${HOME_REGION_ENDPOINT} endpoint is reproduced, on one local port.`
       );
     }
-    if (endpoint.authType !== undefined && endpoint.authType !== APPLICATION_MANAGED_AUTH) {
-      out.push(
-        `Endpoint ${ep} has AuthType ${displayIdent(endpoint.authType)}; it is not enforced ` +
-          `locally — every request reaches the server unauthenticated.`
-      );
-    }
     const routed = endpoint.weights.filter((w) => w.weight > 0);
     if (routed.length > 1) {
       out.push(
@@ -157,4 +151,17 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+/** For `start-web-function`, which fronts such an endpoint with the SigV4 gate. */
+export function webFunctionIamGateWarning(endpoint: {
+  logicalId: string;
+  authType?: string | undefined;
+}): string {
+  return (
+    `Endpoint ${displayIdent(endpoint.logicalId)} has AuthType ${displayIdent(endpoint.authType ?? '(none)')}, so Lambda ` +
+    `authenticates every request with IAM: locally a request reaches the server only when ` +
+    `it is SigV4-signed with the AWS credentials cdk-local resolves and carries ` +
+    `X-Amz-Content-SHA256; anything else answers 403. IAM policies are not evaluated.`
+  );
 }

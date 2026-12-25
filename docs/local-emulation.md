@@ -1410,6 +1410,10 @@ the same tier; cdk-local uses literal-segment count as a heuristic).
 | `--mtls-cert <path>` | unset | PEM-encoded server certificate for mutual TLS. Self-signed is fine for local dev. Must be set together with `--mtls-truststore` + `--mtls-key`. |
 | `--mtls-key <path>` | unset | PEM-encoded server private key matching `--mtls-cert`. Must be set together with `--mtls-truststore` + `--mtls-cert`. |
 
+Without these flags, a custom domain in the template that declares
+`MutualTlsAuthentication` is warned at startup: its routes are served without
+client certificates.
+
 **Container `AWS_REGION`**: a Lambda container gets `AWS_REGION` and
 `AWS_DEFAULT_REGION` from the first of `--region`, the shell's `AWS_REGION`,
 `AWS_DEFAULT_REGION`, `--stack-region` or the stack's `env.region` (read from
@@ -1644,12 +1648,35 @@ route:
 - **Lambda TOKEN** (REST v1) — `AWS::ApiGateway::Authorizer.Type: 'TOKEN'`.
   The header named in `IdentitySource` (default
   `method.request.header.Authorization`) is forwarded to the authorizer
-  Lambda as `event.authorizationToken`. The Lambda's response must carry
-  a `policyDocument` with at least one `{ Effect: 'Allow', Resource:
-  <methodArn> }` statement; cdk-local matches `Resource` against the
-  request's methodArn (literal or `*`/`?` wildcard) on every request —
-  cached verdicts get re-evaluated against the new methodArn so a
-  narrow-Resource Allow doesn't leak across routes. Allow → context
+  Lambda as `event.authorizationToken`. The Lambda's `policyDocument` is
+  evaluated as IAM evaluates it: a statement applies only when its `Action`
+  (or `NotAction`) matches `execute-api:Invoke` and its `Resource` (or
+  `NotResource`) matches the request's methodArn; an applying `Deny` wins
+  over any `Allow`, and no applying `Allow` is a deny. A `Resource` is `*` or a
+  full six-segment ARN; `*` / `?` never cross its first five `:` separators,
+  and inside the resource part `*` spans `/` (so `.../prod/*` covers every
+  method and path). What cdk-local cannot evaluate is read the way that
+  denies: a `Condition` is never evaluated, so an `Allow` carrying one never
+  grants and a `Deny` carrying one always applies (warned once per
+  authorizer, the first time such a policy comes back); a shorter ARN pattern
+  or an action without a `service:` prefix never matches in an `Allow` and
+  always matches in a `Deny`. The local method ARN's partition, region and
+  account are synthetic (`aws` / `local` / `123456789012`); its API id is the
+  deployed one when a state source (`--from-cfn-stack`) supplies it, else
+  `local`. A `Deny` naming the deployed partition / region / account still
+  applies to its stage / method / path; an `Allow` naming them does not grant
+  (build it from `event.methodArn`). With the deployed API id known, every
+  statement compares the API id exactly, so a shared authorizer's
+  `Deny NotResource <apiA>/*` lifts the Deny on apiA only. Without it, a
+  `Deny` still applies whatever API id it names, and a `Deny` whose
+  `NotResource` names a specific other API id is applied to every route it
+  could cover (over-deny, warned once per authorizer) rather than lifted. A
+  malformed statement (no `Effect` of exactly `Allow` / `Deny`, no
+  `Action` / `NotAction` or both, likewise for `Resource`, or a non-string
+  entry) makes the whole policy deny, as the deployed API rejects such a
+  policy. Cached results keep the
+  policy and re-evaluate it against each new methodArn, so a narrow Allow or
+  Deny never leaks across routes. Allow → context
   flat under `event.requestContext.authorizer`. Policy-deny → HTTP 403,
   missing identity header → HTTP 401 without invoking the Lambda. An
   `IdentityValidationExpression` is applied as the deployed API applies it:
@@ -1659,11 +1686,18 @@ route:
   (`AuthorizerType: 'REQUEST'`). The full request snapshot (headers,
   query string, path parameters) is passed to the authorizer Lambda.
   HTTP v2 also accepts the simple `{ isAuthorized, context }` response
-  shape in addition to the IAM-policy shape. REST v1 missing-identity →
-  HTTP 401 without invoking the Lambda; HTTP v2 falls through.
+  shape in addition to the IAM-policy shape, which is evaluated as above.
+  When ANY configured identity source (header, query string, stage variable)
+  is missing or empty → HTTP 401 without invoking the Lambda: on HTTP v2
+  whenever sources are configured, on REST v1 only while result caching is on
+  (`AuthorizerResultTtlInSeconds` > 0; with caching off the Lambda is always
+  invoked, as on the deployed API). A `context.*` / `$context.*` source is
+  never treated as missing; one whose value cdk-local cannot produce locally
+  (for example `requestId`) turns result caching off for that authorizer, so
+  callers never share a cached decision.
 - **Cognito User Pool** (REST v1) — `Type: 'COGNITO_USER_POOLS'`. The
-  token from `Authorization: <token>` (a `Bearer ` prefix is optional, as on
-  the deployed API) is verified locally against the user pool's published
+  token from the `IdentitySource` header (default `Authorization`; a `Bearer `
+  prefix is optional, as on the deployed API) is verified locally against the user pool's published
   JWKS. Allow → claims under `event.requestContext.authorizer.claims`. The
   token type and the method's `AuthorizationScopes` are checked as the
   deployed API checks them: a method without scopes accepts an ID token only,
@@ -1681,7 +1715,10 @@ route:
   pass-through mode below.
 - **JWT** (HTTP v2) — `AuthorizerType: 'JWT'`. Same JWKS-based
   verification, with `aud` / `client_id` matched against the
-  `JwtConfiguration.Audience` allowlist; the `Bearer ` prefix is optional.
+  `JwtConfiguration.Audience` allowlist; the token is read from the
+  `IdentitySource` header (default `Authorization`) and the `Bearer ` prefix
+  is optional. Both JWT kinds reject a token whose `nbf` or `iat` is more than
+  60 seconds in the future (host clock skew) or not a number.
   Allow → claims under `event.requestContext.authorizer.jwt.claims`. Deny →
   HTTP 401. A route's `AuthorizationScopes` require the token's `scope` (or
   `scp`) claim to carry at least one of them, else HTTP 403
@@ -1773,6 +1810,20 @@ credential chain every other cdk-local command uses):
 3. Derive the signing key from the local secret access key + the
    request's date / region / service scope.
 4. Constant-time compare the recomputed signature with the header's.
+
+Before step 2, the credential scope must name the service the target signs
+for (`execute-api` for a REST method, `lambda` for a Function URL, as the
+endpoints `execute-api.<region>.amazonaws.com` and `lambda-url.<region>.on.aws`
+are signed) and, when the region is known (the stack's literal `env` region,
+else `--region` as given; never an environment default), that region. A request
+signed for any other service or region is denied in every mode, warn-and-pass
+included: its signature provably targets something else.
+
+The payload hash in step 2 is the SHA-256 of the body unless
+`x-amz-content-sha256` is one of the `SignedHeaders`: then a signed
+`UNSIGNED-PAYLOAD` is used as written, and a signed hex digest must equal the
+body's hash (a mismatch is denied before credentials are consulted, on every
+path). An unsigned `x-amz-content-sha256` header is ignored.
 
 Outcomes:
 

@@ -44,3 +44,13 @@ export function isLoopbackHost(hostname: string): boolean {
   const h = normaliseHostLiteral(hostname).replace(/\.$/, '');
   return h.endsWith('.localhost') || isLoopbackLiteral(h) || isWildcardLiteral(h);
 }
+
+/** A `Host` header naming a loopback address; a missing or malformed one is not. */
+export function isLoopbackHostHeader(host: string | undefined): boolean {
+  if (host === undefined) return false;
+  try {
+    return isLoopbackHostname(new URL(`http://${host}`).hostname);
+  } catch {
+    return false;
+  }
+}

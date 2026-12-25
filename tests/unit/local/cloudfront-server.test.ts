@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { createServer as createHttpServer, request as httpRequest, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vite-plus/test';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vite-plus/test';
+import { getLogger } from '../../../src/utils/logger.js';
 import { compileCloudFrontFunction } from '../../../src/local/cloudfront-function-runtime.js';
 import type {
   ResolvedBehavior,
@@ -192,6 +193,59 @@ describe('startCloudFrontServer — Lambda Function URL origin', () => {
     expect(last['rawPath']).toBe('/api/items');
   });
 
+  it.each([
+    ['deny', undefined, 403],
+    ['deny', 'AWS4-HMAC-SHA256 Credential=x', 403],
+    ['oac-no-override', 'AWS4-HMAC-SHA256 Credential=x', 403],
+    ['oac-no-override', undefined, 201],
+  ] as const)('AWS_IAM origin %s with Authorization=%s answers %i', async (iamAuth, authorization, status) => {
+    const next = lambdaDistribution();
+    next.origins = new Map([
+      [
+        'fn',
+        { kind: 'lambda-url', originId: 'fn', functionLogicalId: 'Handler', functionUrlLogicalId: 'HandlerUrl', iamAuth },
+      ],
+    ]);
+    lambdaServer.update(next);
+    const before = invoked.length;
+    try {
+      const res = await fetch(`${lambdaServer.url}/x`, {
+        ...(authorization !== undefined && { headers: { authorization } }),
+      });
+      expect(res.status).toBe(status);
+      const body = await res.text();
+      if (status === 403) {
+        expect(body).toBe('{"Message":"Forbidden"}');
+        expect(invoked.length).toBe(before);
+      } else {
+        expect(invoked.length).toBe(before + 1);
+      }
+    } finally {
+      lambdaServer.update(lambdaDistribution());
+    }
+  });
+
+  it('warns at start-up for each behavior whose ViewerProtocolPolicy is not applied over HTTP', async () => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    const server = await startCloudFrontServer({
+      distribution: {
+        ...lambdaDistribution(),
+        behaviors: [
+          { targetOriginId: 'fn', pathPattern: '/secure/*', viewerProtocolPolicy: 'https-only' },
+          { targetOriginId: 'fn', viewerProtocolPolicy: 'allow-all' },
+        ],
+      },
+      host: '127.0.0.1',
+      port: 0,
+    });
+    await server.close();
+    const lines = warn.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(lines).toContain('/secure/*');
+    expect(lines).toContain('ViewerProtocolPolicy https-only');
+    expect(lines).not.toContain('ViewerProtocolPolicy allow-all');
+    warn.mockRestore();
+  });
+
   it('returns 502 when no invoker is booted for the lambda-url origin (added post-startup)', async () => {
     const next = lambdaDistribution();
     next.origins = new Map([
@@ -306,6 +360,34 @@ describe('startCloudFrontServer — Lambda Web Function endpoint origin', () => 
     expect(last.url).toBe('/page?x=1');
     expect(last.body).toBe('hello');
     expect(last.host).toBe(`127.0.0.1:${upstreamPort}`);
+  });
+
+  it.each([
+    ['deny', 403],
+    [undefined, 202],
+  ] as const)('an IAM endpoint origin with iamAuth %s answers %i', async (iamAuth, status) => {
+    const next = webDistribution();
+    next.origins = new Map([
+      [
+        'web',
+        { kind: 'web-function', originId: 'web', endpointLogicalId: 'Endpoint', ...(iamAuth && { iamAuth }) },
+      ],
+    ]);
+    webServer.update(next);
+    const before = seen.length;
+    try {
+      const res = await fetch(`${webServer.url}/iam`);
+      expect(res.status).toBe(status);
+      const body = await res.text();
+      if (status === 403) {
+        expect(body).toBe('{"Message":"Forbidden"}');
+        expect(seen.length).toBe(before);
+      } else {
+        expect(seen.length).toBe(before + 1);
+      }
+    } finally {
+      webServer.update(webDistribution());
+    }
   });
 
   it("applies the origin's OriginReadTimeout (504 past it)", async () => {

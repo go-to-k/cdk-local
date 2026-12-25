@@ -97,6 +97,28 @@ describe('attachAuthorizers — OAC-fronted Function URL relaxation', () => {
   });
 });
 
+describe('attachAuthorizers — SigV4 credential scope', () => {
+  const resources = {
+    FnUrl: { Type: 'AWS::Lambda::Url', Properties: { AuthType: 'AWS_IAM' } },
+    RestMethod: { Type: 'AWS::ApiGateway::Method', Properties: { AuthorizationType: 'AWS_IAM' } },
+  };
+  it.each([
+    ['a Function URL', 'FnUrl', 'lambda'],
+    ['a REST method', 'RestMethod', 'execute-api'],
+  ] as const)('%s expects service %s, and the stack region when it has one', (_n, id, service) => {
+    const route = id === 'FnUrl' ? fnUrlRoute(id) : restV1IamRoute(id);
+    const [agnostic] = attachAuthorizers([stack(resources)], [route]);
+    expect(agnostic?.authorizer).toMatchObject({ kind: 'iam', signingService: service });
+    expect(agnostic?.authorizer && 'region' in agnostic.authorizer).toBe(false);
+    const [pinned] = attachAuthorizers([{ ...stack(resources), region: 'eu-west-1' }], [route]);
+    expect(pinned?.authorizer).toMatchObject({ signingService: service, region: 'eu-west-1' });
+    for (const region of ['unknown-region', '']) {
+      const [envAgnostic] = attachAuthorizers([{ ...stack(resources), region }], [route]);
+      expect(envAgnostic?.authorizer && 'region' in envAgnostic.authorizer).toBe(false);
+    }
+  });
+});
+
 // go-to-k/cdk-local#758: a ProviderARNs entry is template-chosen, so a quote
 // in it must not close a boundary of the refusal's own.
 describe('resolveRestV1Authorizer — a malformed Cognito ARN renders display-safe', () => {

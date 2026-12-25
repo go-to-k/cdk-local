@@ -2806,3 +2806,63 @@ describe('parsePublishedHostEndpoint accepts a plain bare container name (#761)'
     ).toBe('http://127.0.0.1:54321');
   });
 });
+
+describe('createStudioServeManager — a child gated by inbound SigV4', () => {
+  async function boot(studioHost?: string): Promise<{
+    configs: Array<{ upstream: string; signer?: unknown }>;
+    endpoints: string[] | undefined;
+    signerArgs: Array<{ service: string; region: string }>;
+    warnings: string[];
+  }> {
+    const bus = new StudioEventBus();
+    const child = makeFakeChild();
+    const configs: Array<{ upstream: string; signer?: unknown }> = [];
+    const signerArgs: Array<{ service: string; region: string }> = [];
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => {});
+    const mgr = createStudioServeManager({
+      cliEntry: '/path/to/cli.js',
+      bus,
+      nodeBin: '/usr/bin/node',
+      spawnFn: vi.fn(() => child as never) as never,
+      clock: fixedClock(),
+      ...(studioHost !== undefined && { studioHost }),
+      signerFactory: (opts) => {
+        signerArgs.push(opts);
+        return async () => ({});
+      },
+      proxyFactory: (config) => {
+        configs.push(config as { upstream: string; signer?: unknown });
+        const u = new URL(config.upstream);
+        return Promise.resolve({
+          url: `http://127.0.0.1:${Number(u.port) + 1000}`,
+          port: 1,
+          close: vi.fn(async () => undefined),
+        });
+      },
+    });
+    const p = mgr.start({ targetId: 'IamAgent', kind: 'agentcore-ws' });
+    child.stdout.emit('data', 'Inbound SigV4 gate: service bedrock-agentcore, region us-east-1\n');
+    child.stdout.emit('data', 'Server listening on ws://127.0.0.1:49160/ws  (IamAgent (AgentCore WebSocket))\n');
+    await p;
+    child.stdout.emit('data', 'HTTP contract served on http://127.0.0.1:49160 — POST http://127.0.0.1:49160/invocations\n');
+    await new Promise((r) => setTimeout(r, 0));
+    const warnings = warn.mock.calls.map((c) => String(c[0]));
+    warn.mockRestore();
+    return { configs, endpoints: mgr.list().find((s) => s.targetId === 'IamAgent')?.endpoints, signerArgs, warnings };
+  }
+
+  it('fronts both the ws and the http endpoint with one signing proxy for the announced scope', async () => {
+    const r = await boot();
+    expect(r.configs.map((c) => c.upstream)).toEqual(['http://127.0.0.1:49160']);
+    expect(r.configs[0]!.signer).toBeDefined();
+    expect(r.signerArgs).toEqual([{ service: 'bedrock-agentcore', region: 'us-east-1' }]);
+    expect(r.endpoints).toEqual(['ws://127.0.0.1:50160/ws', 'http://127.0.0.1:50160']);
+  });
+
+  it('does not sign, and warns, while studio binds a non-loopback host', async () => {
+    const r = await boot('0.0.0.0');
+    expect(r.configs[0]!.signer).toBeUndefined();
+    expect(r.signerArgs).toEqual([]);
+    expect(r.warnings.join('\n')).toMatch(/does not sign requests to IamAgent/);
+  });
+});

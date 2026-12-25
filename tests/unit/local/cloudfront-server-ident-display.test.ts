@@ -1,3 +1,4 @@
+import { request } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import type { ResolvedDistribution } from '../../../src/local/cloudfront-resolver.js';
 import {
@@ -174,5 +175,42 @@ describe('cloudfront-server Lambda@Edge not-booted warn (#761)', () => {
     expect(await warnFor("a' b")).toBe(
       'Lambda@Edge viewer-request function "a\' b" was not booted (it failed to boot at start-up, see the boot warning, or was added after start-up); skipping. Restart start-cloudfront.'
     );
+  });
+});
+
+describe('cloudfront-server restricted viewer access', () => {
+  it('answers 403 MissingKey before any origin or function runs', async () => {
+    server = await startCloudFrontServer({
+      distribution: {
+        logicalId: 'Dist',
+        stackName: 'Stack',
+        customErrorResponses: [],
+        behaviors: [
+          { targetOriginId: 'o1', pathPattern: '/private/*', restrictedViewerAccess: true },
+          { targetOriginId: 'o1' },
+        ],
+        origins: new Map(),
+      } as ResolvedDistribution,
+      host: '127.0.0.1',
+      port: 0,
+    });
+    const denied = await fetch(`${server.url}/private/a?Key-Pair-Id=K&Signature=s&Expires=1`);
+    expect(denied.status).toBe(403);
+    expect(await denied.text()).toContain('<Code>MissingKey</Code>');
+    for (const variant of ['//private/a', '/%70rivate/a', '/x/../private/a']) {
+      const r = await new Promise<number>((resolve, reject) => {
+        const u = new URL(server!.url);
+        const req = request({ host: u.hostname, port: u.port, path: variant }, (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      expect([variant, r]).toEqual([variant, 403]);
+    }
+    const open = await fetch(`${server.url}/public`);
+    expect(open.status).toBe(502);
+    await open.text();
   });
 });

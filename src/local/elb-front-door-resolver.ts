@@ -1387,3 +1387,20 @@ export function pendingAuthGuardStackNames(
   }
   return [...names];
 }
+
+/** Startup warnings for the authenticate-* guards, whose session cookie is never validated. */
+export function describeUnvalidatedSessionCookieGuards(
+  listeners: ReadonlyArray<{
+    defaultAuthGuard?: FrontDoorAuthGuard;
+    rules: ReadonlyArray<{ authGuard?: FrontDoorAuthGuard }>;
+  }>
+): string[] {
+  const guards = listeners.flatMap((l) => [
+    ...(l.defaultAuthGuard ? [l.defaultAuthGuard] : []),
+    ...l.rules.flatMap((r) => (r.authGuard ? [r.authGuard] : [])),
+  ]);
+  return [...new Set(guards.map((g) => g.label))].map((label) => {
+    const g = guards.find((x) => x.label === label)!;
+    return `${label}: ${g.kind} admits a request carrying a ${displayIdent(g.sessionCookieName)} session cookie without validating the cookie (the deployed ALB decrypts and checks it), and does not apply OnUnauthenticatedRequest: a request with neither a cookie nor a valid Bearer token gets 401.`;
+  });
+}
