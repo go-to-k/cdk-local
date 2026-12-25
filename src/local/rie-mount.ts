@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path';
 import { displayUntrustedValue } from '../utils/assembly-path.js';
 import { userCacheHome } from '../utils/cache-home.js';
 import { runDockerStreaming } from '../utils/docker-cmd.js';
-import { dockerImageOperand } from '../utils/docker-image-operand.js';
+import { DockerImageReferenceError, dockerImageOperand } from '../utils/docker-image-operand.js';
 import { displayToolOutput } from '../utils/ident-display.js';
 import { getLogger } from '../utils/logger.js';
 import { getEmbedConfig } from './embed-config.js';
@@ -64,6 +64,7 @@ export async function resolveRieWrap(input: RieWrapInput): Promise<RieWrap | und
     const cmd = nonEmpty(input.command) ? [...input.command] : own.cmd;
     program = [...entryPoint, ...cmd];
   } catch (err) {
+    if (err instanceof DockerImageReferenceError) throw err;
     logger.warn(
       `Could not read the ENTRYPOINT / CMD of image ${displayUntrustedValue(input.image)} ` +
         `(${messageOf(err)}), so no Lambda Runtime Interface Emulator is mounted into it; it runs as built.`

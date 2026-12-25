@@ -101,7 +101,7 @@ export async function pullEcrImage(imageUri: string, options: EcrPullOptions): P
     );
   }
 
-  const canonicalUri = parsed.canonicalUri;
+  const canonicalUri = dockerImageOperand(parsed.canonicalUri);
 
   const callerRegion =
     options.region ?? process.env['AWS_REGION'] ?? process.env['AWS_DEFAULT_REGION'];

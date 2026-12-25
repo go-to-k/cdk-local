@@ -861,6 +861,7 @@ export async function resolveAgentCoreImage(
       'LOCAL_INVOKE_AGENTCORE_NO_ARTIFACT'
     );
   }
+  dockerImageOperand(containerUri, `AgentCore Runtime ${displayIdent(resolved.logicalId)}`);
 
   const manifestPath = resolved.stack.assetManifestPath;
   if (manifestPath) {
@@ -898,7 +899,6 @@ export async function resolveAgentCoreImage(
     });
   }
 
-  dockerImageOperand(containerUri, `AgentCore Runtime ${displayIdent(resolved.logicalId)}`);
   await pullImage(containerUri, options.pull === false, platform);
   return containerUri;
 }

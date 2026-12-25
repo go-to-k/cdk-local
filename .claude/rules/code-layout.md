@@ -143,7 +143,7 @@ accept both forms (#761).
 
 **An image in a docker argv goes through `dockerImageOperand`**
 (`docker-image-operand.ts`): docker reads a bare positional led by `-` as an
-option. A new `run` / `pull` / `create` / `tag` / `image inspect` argv calls it
+option. A new `run` / `pull` / `create` / `tag` / `image inspect` / `image rm` argv calls it
 on the image and is added to `tests/unit/local/docker-image-operand-fence.test.ts`.
 
 **aws-proxy — two seams, both mandatory.** Neither the AWS SDK nor the global

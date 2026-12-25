@@ -7,7 +7,7 @@ const REPO_ROOT = join(import.meta.dirname, '..', '..', '..');
 
 /** Docker subcommands whose argv carries an image as a positional operand. */
 const IMAGE_ARGV_START =
-  /(?<=(?:[=(,?:{]|\breturn)\s*)\[\s*(?:'(?:pull|run|create|push|tag|save|history)'|'image',\s*'(?:inspect|pull|push|tag|save|history)'|'container',\s*'(?:run|create)')\s*[,\]]/g;
+  /(?<=(?:[=(,?:{]|\breturn)\s*)\[\s*(?:'(?:pull|run|create|push|tag|save|history)'|'image',\s*'(?:inspect|pull|push|tag|save|history|rm)'|'rmi'|'container',\s*'(?:run|create)')\s*[,\]]/g;
 
 /** Literal on purpose: a new site must be added here, after it routes its image through the helper. */
 const EXPECTED_SITES: Record<string, number> = {
@@ -16,6 +16,7 @@ const EXPECTED_SITES: Record<string, number> = {
   'src/local/ecr-puller.ts': 3,
   'src/local/ecs-network.ts': 1,
   'src/local/ecs-task-runner.ts': 3,
+  'src/local/image-override-engine.ts': 1,
   'src/local/loopback-forwarder.ts': 3,
   'src/local/microvm-runner.ts': 1,
   'src/local/rie-mount.ts': 3,
@@ -77,6 +78,8 @@ function callArgs(text: string, name: string): string[] {
  */
 function siteGuarded(src: string, index: number): boolean {
   const literal = matched(src, src.indexOf('[', index));
+  // `tag` carries two image operands, so each needs its own guard.
+  if (/^\[\s*(?:'image',\s*)?'tag'/.test(literal)) return literal.split(GUARD).length - 1 >= 2;
   if (literal.includes(GUARD)) return true;
   const head = src.slice(src.lastIndexOf('\n', index) + 1, index);
   const argv = /(?:const|let)\s+([\w$]+)\s*(?::[^=]+)?=\s*$/.exec(head)?.[1];
@@ -142,6 +145,10 @@ describe('every docker argv with an image positional refuses an option-shaped im
     ],
     ['a returned argv', 'function f(image) {\n  return [\'image\', \'pull\', image];\n}\n'],
     ['a one-element argv', "function f(image) {\n  const args = ['run'];\n  args.push(image);\n}\n"],
+    [
+      'a tag with one of its two images unguarded',
+      "function f(a, b) {\n  const args = ['tag', dockerImageOperand(a), b];\n}\n",
+    ],
   ])('sees an unguarded site in %s', (_, src) => {
     const sites = sitesIn(src);
     expect(sites.length).toBeGreaterThanOrEqual(1);
