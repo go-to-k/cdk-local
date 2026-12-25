@@ -154,6 +154,7 @@ describe('runDetached under finch on macOS (issue #749)', () => {
     const err = await runDetached({ ...withSecret, image }).catch((e: unknown) => e as Error);
     expect(err).toBeInstanceOf(DockerImageReferenceError);
     expect(err.message).not.toMatch(/[\u001b\n]/);
+    expect(err.message).toContain('has the image reference "');
     expect(execFileMock).not.toHaveBeenCalled();
   });
 
