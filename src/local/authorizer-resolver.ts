@@ -1,4 +1,5 @@
 import type { StackInfo } from '../synthesis/assembly-reader.js';
+import { firstUsableRegion } from './dynamic-reference-resolver.js';
 import type { CloudFormationTemplate, TemplateResource } from '../types/resource.js';
 import { RouteDiscoveryError } from '../utils/error-handler.js';
 import { getLogger } from '../utils/logger.js';
@@ -982,6 +983,10 @@ function detectAuthorizer(
   return undefined;
 }
 
+function usableRegion(stack: StackInfo): string | undefined {
+  return firstUsableRegion(stack.region);
+}
+
 function detectFunctionUrlAuthorizer(
   urlResource: TemplateResource,
   urlLogicalId: string,
@@ -996,7 +1001,7 @@ function detectFunctionUrlAuthorizer(
     declaredAt: `${stack.stackName}/${urlLogicalId}`,
     ...(isFunctionUrlOacFronted(stack.template, urlLogicalId) && { oacFronted: true }),
     signingService: 'lambda',
-    ...(stack.region !== undefined && { region: stack.region }),
+    ...(usableRegion(stack) !== undefined && { region: usableRegion(stack)! }),
   };
 }
 
@@ -1015,7 +1020,7 @@ function detectRestV1Authorizer(
       logicalId: 'AWS_IAM',
       declaredAt: `${stack.stackName}/${methodLogicalId}`,
       signingService: 'execute-api',
-      ...(stack.region !== undefined && { region: stack.region }),
+      ...(usableRegion(stack) !== undefined && { region: usableRegion(stack)! }),
     };
   }
 

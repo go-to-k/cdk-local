@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { firstUsableRegion } from './dynamic-reference-resolver.js';
 import { createServer as createHttpsServer } from 'node:https';
 import type { TLSSocket, PeerCertificate, DetailedPeerCertificate } from 'node:tls';
 import { readFileSync } from 'node:fs';
@@ -740,7 +741,7 @@ async function runAuthorizerPass(
       return { result: { allow: false }, denyKind: 'policy-deny' };
     }
     const oacFronted = authorizer.oacFronted === true;
-    const signingRegion = authorizer.region ?? opts.sigV4Region;
+    const signingRegion = firstUsableRegion(authorizer.region, opts.sigV4Region);
     const sigResult = await verifySigV4(
       {
         method: snapshot.method,

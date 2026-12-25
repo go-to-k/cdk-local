@@ -112,6 +112,10 @@ describe('attachAuthorizers — SigV4 credential scope', () => {
     expect(agnostic?.authorizer && 'region' in agnostic.authorizer).toBe(false);
     const [pinned] = attachAuthorizers([{ ...stack(resources), region: 'eu-west-1' }], [route]);
     expect(pinned?.authorizer).toMatchObject({ signingService: service, region: 'eu-west-1' });
+    for (const region of ['unknown-region', '']) {
+      const [envAgnostic] = attachAuthorizers([{ ...stack(resources), region }], [route]);
+      expect(envAgnostic?.authorizer && 'region' in envAgnostic.authorizer).toBe(false);
+    }
   });
 });
 

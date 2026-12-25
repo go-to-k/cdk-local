@@ -1508,6 +1508,9 @@ describe('startApiServer — Function URL AWS_IAM (#621)', () => {
     ['lambda', 'us-east-1', 'us-east-1', undefined, 200],
     ['lambda', 'eu-west-1', undefined, 'us-east-1', 403],
     ['lambda', 'eu-west-1', undefined, undefined, 200],
+    ['lambda', 'eu-west-1', 'unknown-region', undefined, 200],
+    ['lambda', 'eu-west-1', 'unknown-region', 'us-east-1', 403],
+    ['lambda', 'us-east-1', 'unknown-region', 'us-east-1', 200],
   ] as const)(
     'signed for %s / %s (stack region %s, --region %s) → %i',
     async (service, region, stackRegion, sigV4Region, status) => {

@@ -1,4 +1,5 @@
 import { Command, InvalidArgumentError, Option } from 'commander';
+import { firstUsableRegion } from '../../local/dynamic-reference-resolver.js';
 import {
   addAwsEndpointOptions,
   emulateRoleViaOption,
@@ -152,7 +153,7 @@ async function localStartWebFunctionCommand(
   const iamGated =
     resolved.endpoint !== undefined && webFunctionEndpointRequiresIam(resolved.endpoint.authType);
   if (iamGated) logger.warn(webFunctionIamGateWarning(resolved.endpoint!));
-  const signingRegion = resolved.stack.region ?? options.region;
+  const signingRegion = firstUsableRegion(resolved.stack.region, options.region);
   const serve = new WebFunctionServe(prepared, {
     envOptions: options,
     ...(profileCredentials !== undefined && { profileCredentials }),
